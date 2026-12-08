@@ -1,4 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
+1.41 [2026-12-08]
+ * maintenance release, no code changes: first release uploaded to CPAN
+   automatically by the GitHub Actions release workflow
 1.40 [2026-12-08]
  * add support for TIMESTAMP WITH TIME ZONE and TIME WITH TIME ZONE
    (Firebird 4.0+) (gh#63)
