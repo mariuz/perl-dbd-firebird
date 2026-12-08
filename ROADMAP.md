@@ -1,0 +1,131 @@
+# DBD::Firebird roadmap
+
+What Firebird 3, 4, 5 and 6 offer that DBD::Firebird does not support yet,
+in the order we plan to work on it. Items are checked off with the release
+that ships them. Suggestions and pull requests are welcome:
+<https://github.com/mariuz/perl-dbd-firebird/issues>.
+
+Legend: **[x]** done, **[ ]** to do. *FBn* = first Firebird version with the feature.
+
+Most SQL-level features (window functions, `MERGE`, `RETURNING`, packages,
+`SKIP LOCKED`, partial indexes, ...) need nothing from the driver: they are
+plain SQL and already work. This list is about what the *driver* has to do.
+
+## 1. Data types
+
+- [x] **BOOLEAN** *(FB3)*, 1.35
+- [x] **TIMESTAMP / TIME WITH TIME ZONE** *(FB4)*, 1.40
+- [x] **INT128**, **NUMERIC / DECIMAL with precision 19..38** and
+      **DECFLOAT(16) / DECFLOAT(34)** *(FB4)*, 1.42: fetched as exact decimal
+      strings; strings, numbers and `Math::BigInt` / `Math::BigFloat` objects
+      can be bound. Before this, fetching them returned `** unknown **` and
+      binding failed.
+- [x] `type_info` lists BIGINT, INT128 and DECFLOAT, 1.42
+- [ ] Optional native objects: return `Math::BigInt` / `Math::BigFloat`
+      (or a 64-bit IV where it fits) instead of strings, e.g. with an
+      `ib_bignum => 1` attribute
+- [ ] `type_info`: NUMERIC/DECIMAL precision is 38 on FB4+ (still reports 18)
+- [ ] Arrays (`SQL_ARRAY`): never supported
+
+## 2. Statement metadata and DBI conformance
+
+- [ ] `PRECISION` returns the byte length and `SCALE` is negative
+      (Firebird's `sqlscale`); DBI expects digits and a non-negative scale.
+      Needs a compatibility switch, as applications may rely on the old values.
+- [ ] `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE` should be available
+      right after `prepare`, not only after `execute`
+- [ ] `column_info`, `foreign_key_info`, `statistics_info`
+      (`table_info` and `primary_key_info` exist)
+- [ ] `last_insert_id` for identity columns *(FB3)* (via `RETURNING`)
+- [ ] Column and alias names longer than 31 bytes *(FB4: 63 characters)*:
+      the legacy XSQLDA API truncates them. Needs the OO API
+      (`IMessageMetadata`), see section 6.
+
+## 3. Connection options (DPB)
+
+All of these exist in the FB4+ client headers; they only need a DSN or
+`connect` attribute that passes them on:
+
+- [ ] `ib_session_time_zone` → `isc_dpb_session_time_zone` *(FB4)*
+- [ ] `ib_set_bind` → `isc_dpb_set_bind` (e.g. `INT128 TO VARCHAR`) *(FB4)*
+- [ ] `ib_decfloat_round` / `ib_decfloat_traps` *(FB4)*
+- [ ] `ib_parallel_workers` → `isc_dpb_parallel_workers` *(FB5)*
+- [ ] `ib_config` → `isc_dpb_config`: per-connection `firebird.conf`
+      settings such as `WireCrypt`, `WireCompression`, `AuthClient` *(FB3)*
+- [ ] `ib_max_inline_blob_size` → `isc_dpb_max_inline_blob_size` *(FB5)*
+- [ ] `ib_search_path` → `isc_dpb_search_path` *(FB6)*
+
+## 4. Statement and connection control
+
+- [ ] Statement timeout: `$sth->{ib_timeout}` via `fb_dsql_set_timeout` *(FB4)*
+- [ ] Cancel a running statement from another thread / signal handler:
+      `fb_cancel_operation` *(FB2.5+)*
+- [ ] Cheaper `ping` with `fb_ping` *(FB2.5+)* instead of a query
+- [ ] `ib_database_info` / `ib_tx_info`: new items such as `fb_info_wire_crypt`,
+      `fb_info_creation_timestamp_tz` *(FB4)*, statement info
+      `isc_info_sql_stmt_timeout_*`, `isc_info_sql_exec_path_blr_text`
+- [ ] Streaming BLOB read/write (chunked, without holding the whole BLOB in
+      memory)
+- [ ] Multi-row `RETURNING` from `INSERT/UPDATE/DELETE/MERGE` *(FB5)*:
+      verify and add tests
+
+## 5. Firebird 6
+
+- [x] Test against Firebird 6 snapshots in CI, 1.42
+- [x] Binding a date / time zone value as text no longer marks the parameter
+      with character set 119, which FB6 rejects
+      ("Implementation of text subtype 119 not located"), 1.42
+- [ ] **SQL schemas**: `table_info`, `tables`, `primary_key_info` and the
+      new catalog methods must report `TABLE_SCHEM` (`RDB$SCHEMA_NAME`) and
+      quote schema-qualified names; statement metadata via
+      `isc_info_sql_relation_schema`
+- [ ] Search path connection option (section 3)
+
+## 6. Services API (backup, restore, users, statistics)
+
+Not supported today (`BUGS/LIMITATIONS` in the POD). Add a
+`DBD::Firebird::Services` (or `$dbh->func(..)`) wrapper for:
+
+- [ ] backup / restore, including parallel workers *(FB5)*
+- [ ] user management (`CREATE USER` in SQL already works on FB3+)
+- [ ] database statistics (`gstat`), validation, sweep, shutdown / online
+- [ ] trace sessions
+
+## 7. Modern client API
+
+The driver uses the legacy ISC API (`isc_dsql_*`, XSQLDA). The OO API
+(`IMaster`, `IStatement`, `IMessageMetadata`, `IBatch`) is needed for:
+
+- [ ] long identifiers (section 2)
+- [ ] scrollable cursors *(FB3)*
+- [ ] batch execution (`IBatch`) for `execute_array` / `bind_param_array`
+      *(FB4)*: one round trip for many rows
+
+This is the largest item; it can be done step by step behind the current
+interface.
+
+## 8. Installation without a C compiler: pure-Perl driver (optional)
+
+Today DBD::Firebird needs a C compiler, the Firebird client library and its
+headers. A pure-Perl backend would let it install anywhere Perl runs:
+
+- [ ] Implement the Firebird wire protocol in Perl (protocol 13+, SRP
+      authentication, wire encryption, optional zlib compression), the way
+      [node-firebird](https://github.com/hgourvest/node-firebird) does for
+      Node.js and `firebirdsql` does for Python and Go
+- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdPP` /
+      `dbi:FirebirdPP:` with the same DSN attributes and `ib_*` methods
+- [ ] `Makefile.PL`: when no compiler or client library is found, offer to
+      install only the pure-Perl backend instead of failing
+- [ ] Run the existing test suite against both backends in CI
+
+## 9. Project and documentation
+
+- [x] GitHub Actions CI: Firebird 3, 4, 5, 6 × several Perl versions, 1.40
+- [x] Releases to CPAN from version tags, 1.40
+- [x] README rewritten (requirements, installation, quick start), 1.42
+- [ ] Windows (Strawberry Perl) and macOS jobs in CI
+- [ ] POD: split the long `DBD::Firebird` page (DBI basics duplicated from
+      the DBI docs) into a short reference and a `DBD::Firebird::Cookbook`
+- [x] Bug tracker: GitHub issues in the POD and in the CPAN metadata
+      (MetaCPAN linked to rt.cpan.org), 1.42

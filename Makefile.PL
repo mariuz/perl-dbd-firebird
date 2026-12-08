@@ -248,8 +248,10 @@ qq(*.xsi *.old t/*.old *~ t/*~ trace.txt t/trace.txt lib/DBD/Firebird/*~ lib/DBD
     LICENSE            => 'perl',
     MIN_PERL_VERSION   => '5.008001',
     META_MERGE         => {
-        resources =>
-          { repository => 'https://github.com/mariuz/perl-dbd-firebird', },
+        resources => {
+            repository => 'https://github.com/mariuz/perl-dbd-firebird',
+            bugtracker => 'https://github.com/mariuz/perl-dbd-firebird/issues',
+        },
     },
 );
 

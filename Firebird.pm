@@ -1127,6 +1127,52 @@ Bind string values containing a timestamp and timezone identifier:
 Firebird's server-side parser interprets the timezone identifier.
 
 
+=head1 INT128, NUMERIC(38) and DECFLOAT (Firebird 4.0+)
+
+Firebird 4.0 added C<INT128>, raised the maximum precision of C<NUMERIC> and
+C<DECIMAL> to 38 digits (values with more than 18 digits are stored as
+128-bit integers), and added the decimal floating point types
+C<DECFLOAT(16)> and C<DECFLOAT(34)>.
+
+Perl has no native type for these values, so DBD::Firebird exchanges them
+with the server as text and Firebird does the conversion. No precision is
+lost in either direction.
+
+=head2 Reading (fetching)
+
+Values are returned as exact decimal strings:
+
+  my ($i, $n, $d) = $dbh->selectrow_array(q{
+      SELECT CAST(170141183460469231731687303715884105727 AS INT128),
+             CAST(12345678901234567890.12345 AS NUMERIC(38,5)),
+             CAST(1.5E+300 AS DECFLOAT(34))
+      FROM RDB$DATABASE });
+  # $i = '170141183460469231731687303715884105727'
+  # $n = '12345678901234567890.12345'
+  # $d = '1.5E+300'
+
+Use L<Math::BigInt> or L<Math::BigFloat> to calculate with them in Perl:
+
+  my $big = Math::BigInt->new($i);
+
+The C<TYPE> attribute reports C<SQL_DECIMAL> for all of these columns.
+
+=head2 Writing (binding)
+
+Bind strings, Perl numbers or C<Math::BigInt> / C<Math::BigFloat> objects:
+
+  $sth->execute('-170141183460469231731687303715884105728');
+  $sth->execute(Math::BigInt->new(2) ** 100);
+  $sth->execute('9.999999999999999999999999999999999E+6144');
+
+A value that Firebird cannot convert fails with a conversion error. Values
+longer than 64 characters are rejected with a "String truncation" error.
+
+Note that a large integer written as a Perl number literal (without quotes)
+is already rounded by Perl before it reaches the driver; quote it or use
+C<Math::BigInt>.
+
+
 =head1 EVENT ALERT SUPPORT
 
 Event alerter is used to notify client applications whenever something is
@@ -1547,13 +1593,12 @@ C<set_tx_param()> is obsoleted by C<ib_set_tx_param()>.
 
 =head2 Servers
 
-=over 4
+Every change is tested on Linux (x86_64) against Firebird 3.0, 4.0, 5.0 and
+6.0 development snapshots, with several Perl versions, see
+L<https://github.com/mariuz/perl-dbd-firebird/actions>.
 
-=item Firebird 2.5.x SS , SC and Classic for Linux (32 bits and 64)
-
-=item Firebird 2.5.x for Windows, FreeBSD, Solaris
-
-=back
+Firebird 2.5 (SuperServer, SuperClassic and Classic on Linux, Windows,
+FreeBSD and Solaris) was tested in the past and is expected to keep working.
 
 =head1 AUTHORS
 
@@ -1570,8 +1615,10 @@ This module is originally based on the work of Bill Karwin's IBPerl.
 
 =head1 BUGS/LIMITATIONS
 
-Please report bugs and feature suggestions using 
-http://rt.cpan.org/Public/Dist/Display.html?Name=DBD-Firebird .
+Please report bugs and feature suggestions at
+L<https://github.com/mariuz/perl-dbd-firebird/issues>. Planned work is listed
+in F<ROADMAP.md> in the distribution and at
+L<https://github.com/mariuz/perl-dbd-firebird/blob/master/ROADMAP.md>.
 
 This module doesn't work with MSWin32 ActivePerl iThreads, and its emulated
 fork. Tested with MSWin32 ActivePerl build 809 (Perl 5.8.3). The whole
@@ -1593,10 +1640,14 @@ Limitations:
 
 =item * Arrays are not (yet) supported
 
-=item * Read/Write BLOB fields block by block not (yet) supported. The
-maximum size of a BLOB read/write is hardcoded to about 1 MB.
+=item * BLOBs are always read and written as a whole; reading or writing
+them piece by piece (streaming) is not (yet) supported.
 
-=item * service manager API is not supported.
+=item * The services API (backup, restore, user management, statistics) is
+not supported.
+
+=item * Column and alias names are limited to 31 bytes; longer names
+(possible since Firebird 4.0) are truncated.
 
 =back
 
