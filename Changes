@@ -1,4 +1,14 @@
 Revision history for Perl extension DBD::Firebird.
+1.40 [2026-12-08]
+ * add support for TIMESTAMP WITH TIME ZONE and TIME WITH TIME ZONE
+   (Firebird 4.0+) (gh#63)
+ * ib_database_info: add support for the firebird_version item
+ * ib_database_info: use correct key length when filling the "site" member
+   of the "db_id" hash
+ * 90-dbinfo.t: show the result of ib_database_info with all supported items
+ * add t/46-timestamp-tz.t to MANIFEST
+ * CI: test with GitHub Actions against Firebird 3, 4 and 5 servers and
+   several Perl versions; release to CPAN from tags
 1.39 [2025-01-19]
  * adapt checks for Firebird headers to Firebird 4.0.5 (gh#54)
 1.38 [2024-05-21]

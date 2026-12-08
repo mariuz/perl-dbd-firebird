@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Perl ${{ matrix.perl }} / Firebird ${{ matrix.firebird }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: [ '5.32', '5.36', '5.40' ]
+        firebird: [ '3', '4', '5' ]
+
+    env:
+      ISC_USER: SYSDBA
+      ISC_PASSWORD: masterkey
+      DBI_PASS: masterkey
+      FIREBIRD_DATABASE: /firebird/data/dbd-fb-test.fdb
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup FirebirdSQL ${{ matrix.firebird }} container
+      run: |
+        sudo mkdir -p /firebird/data
+        sudo chmod 777 /firebird/data
+
+        IMAGE=firebirdsql/firebird:${{ matrix.firebird }}
+        for i in 1 2 3; do
+          docker pull $IMAGE && break
+          [ "$i" -eq 3 ] && { echo "ERROR: failed to pull $IMAGE"; exit 1; }
+          echo "docker pull failed (attempt $i/3), retrying in 10 seconds..."
+          sleep 10
+        done
+
+        # RemoteAuxPort is pinned and published so that the event tests work
+        docker run -d \
+          --name firebird \
+          -e FIREBIRD_ROOT_PASSWORD="masterkey" \
+          -e FIREBIRD_CONF_WireCrypt="Enabled" \
+          -e FIREBIRD_CONF_AuthServer="Legacy_Auth;Srp;Win_Sspi" \
+          -e FIREBIRD_CONF_RemoteAuxPort="3051" \
+          -p 3050:3050 -p 3051:3051 \
+          -v /firebird/data:/firebird/data \
+          $IMAGE
+
+        echo "Waiting for Firebird to start..."
+        for i in $(seq 1 30); do
+          if docker exec firebird /opt/firebird/bin/isql -user SYSDBA -password masterkey -z 2>&1 | grep -q "ISQL Version"; then
+            echo "Firebird is ready!"
+            break
+          fi
+          [ "$i" -eq 30 ] && { echo "ERROR: Firebird did not start"; docker logs firebird; exit 1; }
+          sleep 2
+        done
+        docker ps -a
+
+    - name: Install Firebird ${{ matrix.firebird }} client library and headers
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Client library and headers matching the server version, from the
+        # official Firebird release tarball (the docker image has no headers).
+        FB=$HOME/firebird
+        bash .github/scripts/install-fbclient.sh ${{ matrix.firebird }} $FB
+        # libfbclient needs libtommath (and libncurses for Firebird 3)
+        sudo apt-get update
+        sudo apt-get install -y libtommath1 libncurses6
+        LD_LIBRARY_PATH=$FB/lib ldd $FB/lib/libfbclient.so
+        ls -l $FB/lib
+        echo "FIREBIRD_HOME=$FB" >> $GITHUB_ENV
+        echo "LD_LIBRARY_PATH=$FB/lib" >> $GITHUB_ENV
+
+    - name: Setup Perl ${{ matrix.perl }}
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: ${{ matrix.perl }}
+        multi-thread: true
+
+    - name: Install Perl dependencies
+      run: |
+        perl -V
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+
+    - name: Configure
+      run: perl Makefile.PL
+
+    - name: Build
+      run: make
+
+    - name: Test
+      run: make test TEST_VERBOSE=1
+
+    - name: Check distribution
+      if: matrix.perl == '5.40' && matrix.firebird == '5'
+      run: |
+        make distcheck
+        make dist
+
+    - name: Show Firebird log on failure
+      if: failure()
+      run: |
+        docker exec firebird tail -n 100 /opt/firebird/firebird.log || \
+          docker exec firebird sh -c 'tail -n 100 /var/firebird/log/firebird.log' || true
+        docker ps -a
+        docker logs firebird --tail 50

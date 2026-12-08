@@ -32,6 +32,7 @@ t/43-cursor.t
 t/44-cursoron.t
 t/45-datetime.t
 t/46-listfields.t
+t/46-timestamp-tz.t
 t/47-nulls.t
 t/48-numeric.t
 t/49-scale.t

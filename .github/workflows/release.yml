@@ -1,0 +1,98 @@
+name: Release
+
+# Push a tag named after the version in Firebird.pm (e.g. "1.40") to build the
+# CPAN distribution, attach it to a GitHub release and upload it to PAUSE.
+#
+# Repository secrets used for the PAUSE upload (the upload is skipped when
+# they are not set):
+#   PAUSE_USERNAME  PAUSE id (e.g. MARIUZ)
+#   PAUSE_PASSWORD  PAUSE password
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)release'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.TAG }}
+
+    - name: Install Firebird client (needed by Makefile.PL)
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        bash .github/scripts/install-fbclient.sh 5 $HOME/firebird
+        sudo apt-get update
+        sudo apt-get install -y libtommath1
+        echo "FIREBIRD_HOME=$HOME/firebird" >> $GITHUB_ENV
+        echo "LD_LIBRARY_PATH=$HOME/firebird/lib" >> $GITHUB_ENV
+
+    - name: Setup Perl
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: '5.40'
+        multi-thread: true
+
+    - name: Install Perl dependencies
+      run: cpanm --notest DBI File::Which CPAN::Uploader
+
+    - name: Check that the tag matches $VERSION
+      run: |
+        VERSION=$(perl -ne 'print $1 if /^\$VERSION\s*=\s*.([0-9._]+)./' Firebird.pm)
+        echo "Firebird.pm version: $VERSION, tag: $TAG"
+        [ "${TAG#v}" = "$VERSION" ] || { echo "::error::tag $TAG does not match \$VERSION $VERSION"; exit 1; }
+        grep -q "^$VERSION " Changes || { echo "::error::no $VERSION entry in Changes"; exit 1; }
+        echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+    - name: Build distribution
+      run: |
+        perl Makefile.PL
+        make distcheck
+        make dist
+        ls -l DBD-Firebird-$VERSION.tar.gz
+        echo "DIST=DBD-Firebird-$VERSION.tar.gz" >> $GITHUB_ENV
+
+    - name: Release notes from Changes
+      run: |
+        perl -ne 'if (/^\Q$ENV{VERSION}\E /) { $p = 1; next } last if $p && /^\d/; print if $p' Changes > notes.md
+        cat notes.md
+
+    - name: Create or update GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release upload "$TAG" "$DIST" --clobber
+        else
+          gh release create "$TAG" "$DIST" --title "DBD::Firebird $VERSION" --notes-file notes.md
+        fi
+
+    - name: Upload to PAUSE
+      env:
+        PAUSE_USERNAME: ${{ secrets.PAUSE_USERNAME }}
+        PAUSE_PASSWORD: ${{ secrets.PAUSE_PASSWORD }}
+      run: |
+        if [ -z "$PAUSE_USERNAME" ] || [ -z "$PAUSE_PASSWORD" ]; then
+          echo "::warning::PAUSE_USERNAME / PAUSE_PASSWORD secrets not set, skipping PAUSE upload"
+          exit 0
+        fi
+        printf 'user %s\npassword %s\n' "$PAUSE_USERNAME" "$PAUSE_PASSWORD" > ~/.pause
+        chmod 600 ~/.pause
+        cpan-upload --config ~/.pause "$DIST"
+        rm -f ~/.pause
