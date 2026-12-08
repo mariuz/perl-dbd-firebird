@@ -1,81 +1,160 @@
-DBD::Firebird 
-==========================
+# DBD::Firebird
 
-DBI driver for the Firebird RDBMS server.
+[![CI](https://github.com/mariuz/perl-dbd-firebird/actions/workflows/ci.yml/badge.svg)](https://github.com/mariuz/perl-dbd-firebird/actions/workflows/ci.yml)
+[![CPAN version](https://badge.fury.io/pl/DBD-Firebird.svg)](https://metacpan.org/dist/DBD-Firebird)
+
+[DBI](https://metacpan.org/pod/DBI) driver for the
+[Firebird](https://firebirdsql.org/) relational database.
+
+```perl
+use DBI;
+
+my $dbh = DBI->connect(
+    'dbi:Firebird:db=/srv/db/employee.fdb;host=localhost;ib_charset=UTF8',
+    'SYSDBA', 'masterkey',
+    { RaiseError => 1, AutoCommit => 1, ib_enable_utf8 => 1 },
+);
+
+my $sth = $dbh->prepare('SELECT emp_no, first_name FROM employee WHERE dept_no = ?');
+$sth->execute(600);
+while (my $row = $sth->fetchrow_hashref) {
+    print "$row->{EMP_NO} $row->{FIRST_NAME}\n";
+}
+```
+
+## Features
+
+- Firebird **3, 4, 5 and 6** (tested in CI); older servers back to 2.5 are
+  expected to work but are no longer tested
+- All Firebird data types except arrays, including `BOOLEAN`, `INT128`,
+  `NUMERIC/DECIMAL(38)`, `DECFLOAT`, `TIMESTAMP/TIME WITH TIME ZONE` and BLOBs
+- Transactions with full control of isolation level, lock resolution and
+  table reservation (`ib_set_tx_param`), soft commits
+- Database events (`POST_EVENT`): blocking waits and callbacks
+- Database and transaction information (`ib_database_info`, `ib_tx_info`),
+  query plans (`ib_plan`)
+- Creating and dropping databases, `gfix`-style settings
+- `DBD::FirebirdEmbedded` for the embedded engine (no server needed)
+
+See the [roadmap](ROADMAP.md) for what is planned next, and the full
+documentation with `perldoc DBD::Firebird` or on
+[MetaCPAN](https://metacpan.org/pod/DBD::Firebird).
+
+## Installation
+
+From CPAN:
+
+```sh
+cpanm DBD::Firebird
+```
+
+DBD::Firebird is an XS module. Building it needs:
+
+- Perl 5.8.1 or newer (threaded Perl on FreeBSD) and DBI 1.41 or newer
+- A C compiler
+- The Firebird client library (`libfbclient`) and its headers (`ibase.h`)
+
+### Linux
+
+| Distribution | Packages |
+| --- | --- |
+| Debian, Ubuntu | `sudo apt-get install firebird-dev libdbi-perl` |
+| Fedora, RHEL and derivatives | `sudo dnf install firebird-devel perl-DBI` |
+| openSUSE | `sudo zypper install firebird-devel perl-DBI` |
+
+The Debian and Ubuntu packages also provide the `libdbd-firebird-perl`
+package if you do not need the latest version.
+
+### macOS
+
+Install Firebird with the official installer. `Makefile.PL` finds
+`/Library/Frameworks/Firebird.framework` on its own.
+
+### Windows
+
+Use [Strawberry Perl](https://strawberryperl.com/), which includes a
+compiler, and install Firebird (the client components are enough). Then run
+`cpanm DBD::Firebird`, or `perl Makefile.PL` and `gmake` in a source checkout.
+
+### Firebird installed in a custom location
+
+`Makefile.PL` looks for Firebird in the usual places and with `fb_config`.
+Otherwise point it to the installation:
+
+```sh
+FIREBIRD_HOME=/opt/firebird perl Makefile.PL
+# or separately
+FIREBIRD_INCLUDE=/opt/firebird/include FIREBIRD_LIB=/opt/firebird/lib perl Makefile.PL
+```
+
+### From a source checkout
+
+```sh
+perl Makefile.PL
+make
+make test      # see "Running the tests"
+make install
+```
+
+## Running the tests
+
+The tests need a running Firebird server and a user allowed to create a
+database. Without a password in the environment they are skipped.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `DBI_PASS` or `ISC_PASSWORD` | password (required) | |
+| `DBI_USER` or `ISC_USER` | user name | `SYSDBA` |
+| `FIREBIRD_DATABASE` | path of the test database (on the server at `localhost`) | `dbd-fb-testdb.fdb` in the temporary directory |
+
+```sh
+ISC_PASSWORD=masterkey make test
+```
+
+The easiest way to get a server is the official Docker image. Mount a
+directory at the same path inside the container, so that the database path is
+the same for the tests and for the server:
+
+```sh
+mkdir -p /tmp/fbtest && chmod 777 /tmp/fbtest
+docker run -d --name firebird -p 3050:3050 \
+    -e FIREBIRD_ROOT_PASSWORD=masterkey \
+    -v /tmp/fbtest:/tmp/fbtest firebirdsql/firebird:5
+FIREBIRD_DATABASE=/tmp/fbtest/test.fdb ISC_PASSWORD=masterkey make test
+```
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) shows the complete
+setup used in CI, including the matching client library for each Firebird
+version.
+
+## Releasing
+
+1. Update `$VERSION` in `Firebird.pm` and add an entry for it at the top of
+   `Changes`.
+2. Commit, then tag and push the version: `git tag 1.42 && git push origin 1.42`.
+
+The [release workflow](.github/workflows/release.yml) checks the tag against
+`$VERSION` and `Changes`, builds the distribution, creates the GitHub
+release and uploads it to PAUSE (with the `PAUSE_USERNAME` and
+`PAUSE_PASSWORD` repository secrets).
+
+## Support
+
+- Bugs and feature requests: <https://github.com/mariuz/perl-dbd-firebird/issues>
+- Firebird documentation: <https://firebirdsql.org/en/documentation/>
+
+## Copyright and license
 
 - Copyright © 2015  Stefan Roas
 - Copyright © 2014  H.Merijn Brand - Tux
-- Copyright © 2010-2020  Popa Adrian Marius
+- Copyright © 2010-2026  Popa Adrian Marius
 - Copyright © 2011-2013  Stefan Suciu
-- Copyright © 2011-2015, 2024  Damyan Ivanov
+- Copyright © 2011-2015, 2017, 2024, 2025  Damyan Ivanov
 - Copyright © 2011  Alexandr Ciornii
 - Copyright © 2010-2014  Mike Pomraning
 - Copyright © 1999-2005  Edwin Pratomo
 - Portions Copyright © 2001-2005  Daniel Ritz
 
-License
--------
-
 You may distribute under the terms of either the GNU General Public
-License or the Artistic License, as specified in the Perl README file.
-(https://dev.perl.org/licenses/artistic.html)
-
-
-Installation
-------------
-
-Requirements:
-
-- Perl (Threaded and version 5.8.1 or higher)
-- Perl DBI (1.41 or higher)
-- Firebird (2.5.1 or higher)
-- A C compiler
-  * UN*X
-    GCC or Clang
-    
-
-  * Windows
-    - Strawberry perl (https://strawberryperl.com/) comes with it's own compiler (mingw)
-    - Visual Studio C++ (https://visualstudio.com) 
-    - Cygwin
-  * Freebsd
-    - Threaded Perl is required (You have to re-install Perl from
-    ports and you have to select the config option that says 'build a
-    Perl with threads')
-
-
-*BEFORE* BUILDING, TESTING AND INSTALLING this you will need to:
-
-- Build, test and install Perl 5 (at least 5.8.1).
-
-- Build, test and install the DBI module (at least DBI 1.41).
-
-  On Debian/Ubuntu you can do a simple:
-    sudo apt-get install firebird3.0-dev libdbi-perl
-
-- Remember to *read* the DBI README file if you installed it from source
-
-- Make sure that Firebird server is running (for testing telnet localhost 3050)
-
-
-BUILDING:
-  Win32/Win64 with Strawberry
-    type 'dmake' from the console
-
-  Win32/Win64 with MS compiler:
-    type 'nmake', not just 'make'
-
-  To Configure and build the DBD:
-    perl Makefile.PL
-    make
-
-TESTING
-  To run tests module Test::Exception is required on Debian/Ubuntu systems:
-     sudo apt-get install libtest-exception-perl
-
-  Please, set at least DBI_PASS (or ISC_PASSWORD), before 'make test'.
-  The default for DBI_USER is 'SYSDBA'.(masterkey password is given here as example only)
-    ISC_PASSWORD=masterkey make test
-
-INSTALLING:
-    make install
+License or the Artistic License, as specified in the Perl README file
+(<https://dev.perl.org/licenses/artistic.html>).

@@ -101,10 +101,37 @@ void dbd_init(dbistate_t *dbistate)
 }
 
 
+/*
+ * Firebird 4.0+ INT128 (incl. NUMERIC/DECIMAL(19..38)) and DECFLOAT: ask the
+ * server to send/accept these as VARCHAR. Firebird converts exactly in both
+ * directions (respecting the scale of NUMERIC/DECIMAL), so values are fetched
+ * as exact decimal strings and any string (or Math::BigInt / Math::BigFloat
+ * object) the server can parse can be bound.
+ * Returns 1 if the XSQLVAR was changed.
+ */
+static int ib_coerce_to_text(XSQLVAR *var)
+{
+    switch (var->sqltype & ~1)
+    {
+        case SQL_INT128:
+        case SQL_DEC16:
+        case SQL_DEC34:
+            var->sqltype    = SQL_VARYING | (var->sqltype & 1);
+            var->sqllen     = IB_NUMERIC_TEXT_LEN;
+            var->sqlscale   = 0;
+            var->sqlsubtype = 0;    /* character set NONE: plain ASCII digits */
+            return 1;
+    }
+    return 0;
+}
+
+
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth)
 {
     FREE_SETNULL(imp_sth->in_sqlda);
     FREE_SETNULL(imp_sth->out_sqlda);
+    FREE_SETNULL(imp_sth->out_desc);
+    FREE_SETNULL(imp_sth->in_desc);
     FREE_SETNULL(imp_sth->dateformat);
     FREE_SETNULL(imp_sth->timeformat);
     FREE_SETNULL(imp_sth->timestampformat);
@@ -252,6 +279,12 @@ static int ib2sql_type(int ibtype)
         case SQL_TIME_TZ:
         case SQL_TIME_TZ_EX:
             return DBI_SQL_TYPE_TIME;
+
+        /* exact decimal values, fetched as strings */
+        case SQL_INT128:
+        case SQL_DEC16:
+        case SQL_DEC34:
+            return DBI_SQL_DECIMAL;
     }
     /* else map type into DBI reserved standard range */
     return -9000 - ibtype;
@@ -826,6 +859,24 @@ void dbd_preparse(SV *sth, imp_sth_t *imp_sth, char *statement)
         }
     }
 
+    /* bind INT128 / DECFLOAT parameters as text */
+    {
+        int i;
+        for (i = 0; i < imp_sth->in_sqlda->sqld; i++)
+            if (ib_coerce_to_text(&imp_sth->in_sqlda->sqlvar[i]))
+                DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth),
+                    "dbd_preparse: param %d (INT128/DECFLOAT) bound as text\n", i + 1));
+    }
+
+    /* remember the parameter description; see ib_fill_isqlda */
+    FREE_SETNULL(imp_sth->in_desc);
+    if (imp_sth->in_sqlda->sqld > 0)
+    {
+        Newx(imp_sth->in_desc, imp_sth->in_sqlda->sqld, XSQLVAR);
+        Copy(imp_sth->in_sqlda->sqlvar, imp_sth->in_desc,
+             imp_sth->in_sqlda->sqld, XSQLVAR);
+    }
+
     DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_preparse: describe_bind passed.\n"
                   "dbd_preparse: exit; in_sqlda: sqld: %d, sqln: %d.\n",
                       imp_sth->in_sqlda->sqld, imp_sth->in_sqlda->sqln));
@@ -858,6 +909,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->affected    = -1;
     imp_sth->in_sqlda    = NULL;
     imp_sth->out_sqlda   = NULL;
+    imp_sth->out_desc    = NULL;
+    imp_sth->in_desc     = NULL;
     imp_sth->cursor_name = NULL;
 
     imp_sth->dateformat      = NULL;
@@ -1054,10 +1107,19 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
 
     if (imp_sth->out_sqlda)
     {
+        /* keep the server's description for the TYPE/SCALE/PRECISION
+           attributes before changing any column to text */
+        Newx(imp_sth->out_desc, imp_sth->out_sqlda->sqld, XSQLVAR);
+        Copy(imp_sth->out_sqlda->sqlvar, imp_sth->out_desc,
+             imp_sth->out_sqlda->sqld, XSQLVAR);
+
         for (i = 0, var = imp_sth->out_sqlda->sqlvar;
              i < imp_sth->out_sqlda->sqld;
              i++, var++)
         {
+            /* fetch INT128 / DECFLOAT as text */
+            ib_coerce_to_text(var);
+
             dtype = (var->sqltype & ~1);
             var->sqlind = NULL;
 
@@ -2122,6 +2184,8 @@ void dbd_st_destroy(SV *sth, imp_sth_t *imp_sth)
         Safefree(imp_sth->out_sqlda);
         imp_sth->out_sqlda = NULL;
     }
+    FREE_SETNULL(imp_sth->out_desc);
+    FREE_SETNULL(imp_sth->in_desc);
 
     /* free all other resources */
     FREE_SETNULL(imp_sth->dateformat);
@@ -2198,7 +2262,7 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
             av_store(av, i,
-                     newSViv(ib2sql_type(imp_sth->out_sqlda->sqlvar[i].sqltype)));
+                     newSViv(ib2sql_type(OUT_DESC(imp_sth, i).sqltype)));
     }
     /**************************************************************************/
     else if (kl==5 && strEQ(key, "SCALE"))
@@ -2211,7 +2275,7 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         av = newAV();
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
-            av_store(av, i, newSViv(imp_sth->out_sqlda->sqlvar[i].sqlscale));
+            av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqlscale));
 
     }
     /**************************************************************************/
@@ -2225,7 +2289,7 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         av = newAV();
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
-            av_store(av, i, newSViv(imp_sth->out_sqlda->sqlvar[i].sqllen));
+            av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqllen));
     }
     /**************************************************************************/
     else if (kl==4 && strEQ(key, "NAME"))
@@ -2490,15 +2554,29 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
         (void)hv_store( imp_sth->param_values, p, len, newSVsv(value), 0 );
     } while (0);
 
+    /*
+     * A previous bind may have coerced this XSQLVAR (e.g. a DATE bound from a
+     * string becomes SQL_TEXT): start again from the server's description,
+     * dropping a data buffer that was sized for the coerced type.
+     * (This replaces the old "sqlsubtype = 0x77" marker, which Firebird 6
+     * rejects as an unknown character set: "text subtype 119 not located".)
+     */
+    if (imp_sth->in_desc)
+    {
+        XSQLVAR *desc = &(imp_sth->in_desc[i]);
+
+        if (ivar->sqltype != desc->sqltype || ivar->sqllen != desc->sqllen)
+        {
+            FREE_SETNULL(ivar->sqldata);
+            ivar->sqltype = desc->sqltype;
+            ivar->sqllen  = desc->sqllen;
+        }
+        ivar->sqlsubtype = desc->sqlsubtype;
+        ivar->sqlscale   = desc->sqlscale;
+    }
+
     /* data type minus nullable flag */
     dtype = ivar->sqltype & ~1;
-
-    /* workaround for date problem (bug #429820) */
-    if (dtype == SQL_TEXT)
-    {
-        if (ivar->sqlsubtype == 0x77)
-            dtype = SQL_TIMESTAMP;
-    }
 
     switch (dtype)
     {
@@ -2515,6 +2593,8 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
                 char err[ERRBUFSIZE];
                 snprintf(err, sizeof(err), "String truncation (SQL_VARYING): attempted to bind %lu octets to column sized %lu",
                         (long unsigned)len, (long unsigned)(sizeof(char) * (ivar->sqllen)));
+                do_error(sth, 2, err);
+                retval = FALSE;
                 break;
             }
 
@@ -2538,6 +2618,8 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
                 char err[ERRBUFSIZE];
                 snprintf(err, sizeof(err), "String truncation (SQL_TEXT): attempted to bind %lu octets to column sized %lu",
                         (long unsigned)len, (long unsigned)(sizeof(char) * (ivar->sqllen)));
+                do_error(sth, 2, err);
+                retval = FALSE;
                 break;
             }
 
@@ -2833,9 +2915,7 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
                     len = 100;
                 }
 
-                /* workaround for date problem (bug #429820) */
-                ivar->sqlsubtype = 0x77; /* (0x77 is a random value) */
-
+                ivar->sqlsubtype = 0;   /* character set NONE */
                 ivar->sqllen = len;
                 /*
                  * I should not allocate based on len, I should allocate
@@ -2960,7 +3040,7 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
                     break;
                 }
 
-                ivar->sqlsubtype = 0x77; /* workaround for date problem (bug #429820) */
+                ivar->sqlsubtype = 0;   /* character set NONE */
                 ivar->sqllen = len;
                 if (!(ivar->sqldata))
                     Newx(ivar->sqldata, MAX_DATETIME_CHAR_LEN + 1, ISC_SCHAR);

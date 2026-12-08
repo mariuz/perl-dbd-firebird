@@ -25,7 +25,7 @@ else {
     my $orig_ver = $dbh->func(version => 'ib_database_info')->{version};
     (my $ver = $orig_ver) =~ s/.*\bFirebird\s*//;
 
-    if ($ver =~ /^(\d+)\.(\d+)$/) {
+    if ($ver =~ /^(\d+)\.(\d+)/) {    # e.g. "5.0" or "6.0 d4b7172" (snapshot)
         if ($1 > 2 or $1 == 2 and $2 >= 1) {
             plan tests => 15;
         }

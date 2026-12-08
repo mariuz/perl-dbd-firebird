@@ -3,24 +3,35 @@
 # (3, 4, 5, ...) from the official FirebirdSQL/firebird GitHub release
 # tarball into a directory usable as FIREBIRD_HOME.
 #
-# usage: install-fbclient.sh <major> <dest-dir>
+# A version with a "-snapshot" suffix (e.g. "6-snapshot", matching the
+# firebirdsql/firebird docker tag) takes the latest development snapshot
+# of the master branch from FirebirdSQL/snapshots instead.
+#
+# usage: install-fbclient.sh <major>[-snapshot] <dest-dir>
 # needs: gh (authenticated, e.g. GH_TOKEN), tar
 set -euo pipefail
 
-MAJOR=${1:?major version}
+VER=${1:?major version}
 DEST=${2:?destination directory}
-REPO=FirebirdSQL/firebird
+MAJOR=${VER%%-*}
 
-TAG=$(gh release list -R "$REPO" -L 100 --exclude-drafts --exclude-pre-releases \
-        --json tagName --jq '.[].tagName' | grep -E "^v${MAJOR}\.[0-9]+\.[0-9]+$" \
-        | sort -V | tail -1)
-[ -n "$TAG" ] || { echo "no release found for Firebird $MAJOR" >&2; exit 1; }
+if [ "$VER" != "$MAJOR" ]; then
+    # development snapshot; "snapshot-master" carries the next major version
+    REPO=FirebirdSQL/snapshots
+    TAG=snapshot-master
+else
+    REPO=FirebirdSQL/firebird
+    TAG=$(gh release list -R "$REPO" -L 100 --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName' | grep -E "^v${MAJOR}\.[0-9]+\.[0-9]+$" \
+            | sort -V | tail -1 || true)
+fi
+[ -n "$TAG" ] || { echo "no release found for Firebird $VER" >&2; exit 1; }
 
 ASSET=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' \
-        | grep -E '(amd64|linux-x64)\.tar\.gz$' | grep -v -i debug | head -1)
-[ -n "$ASSET" ] || { echo "no linux x64 tarball in $TAG" >&2; exit 1; }
+        | grep -E "^Firebird-${MAJOR}\..*(amd64|linux-x64)\.tar\.gz$" | grep -v -i debug | head -1 || true)
+[ -n "$ASSET" ] || { echo "no Firebird $MAJOR linux x64 tarball in $REPO $TAG" >&2; exit 1; }
 
-echo "Firebird $MAJOR: using $TAG / $ASSET"
+echo "Firebird $VER: using $REPO $TAG / $ASSET"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

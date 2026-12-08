@@ -151,6 +151,33 @@ typedef struct {
  */
 #define MAX_DATETIME_CHAR_LEN 100
 
+/*
+ * Firebird 4.0+: INT128 (also used for NUMERIC/DECIMAL with precision
+ * 19..38) and DECFLOAT(16) / DECFLOAT(34).  Defined here so that the driver
+ * also builds with older client headers; values from Firebird's sqlda_pub.h.
+ *
+ * These columns and parameters are exchanged with the server as text (see
+ * ib_coerce_to_text): Firebird converts exactly, and Perl has no native
+ * 128-bit integer or decimal floating point type anyway.
+ */
+#ifndef SQL_INT128
+#  define SQL_INT128 32752
+#endif
+#ifndef SQL_DEC16
+#  define SQL_DEC16  32760
+#endif
+#ifndef SQL_DEC34
+#  define SQL_DEC34  32762
+#endif
+
+/* longest text form: DECFLOAT(34) "-1.234567890123456789012345678901234E-6143"
+ * is 42 characters, NUMERIC(38,38) "-0.<38 digits>" is 41 */
+#define IB_NUMERIC_TEXT_LEN 64
+
+/* i-th select-list item as described by the server (before coercion) */
+#define OUT_DESC(imp_sth, i) \
+    ((imp_sth)->out_desc ? (imp_sth)->out_desc[i] : (imp_sth)->out_sqlda->sqlvar[i])
+
 #ifndef ISC_STATUS_LENGTH
 #  define ISC_STATUS_LENGTH 20
 #endif
@@ -334,6 +361,13 @@ struct imp_sth_st
     isc_stmt_handle stmt;
     XSQLDA          *out_sqlda;         /* for storing select-list items */
     XSQLDA          *in_sqlda;          /* for storing placeholder values */
+    XSQLVAR         *out_desc;          /* select-list items as described by
+                                           the server, before any coercion
+                                           (used for TYPE, SCALE, PRECISION) */
+    XSQLVAR         *in_desc;           /* parameters as described by the
+                                           server; binding a value may coerce
+                                           an XSQLVAR (e.g. a date to text),
+                                           the next bind starts from this */
     char            *cursor_name;
     long            type;               /* statement type */
     char            count_item;

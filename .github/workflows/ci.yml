@@ -10,12 +10,17 @@ jobs:
   test:
     name: Perl ${{ matrix.perl }} / Firebird ${{ matrix.firebird }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Firebird 6 is not released yet: its snapshot jobs are reported but do
+    # not fail the workflow
+    continue-on-error: ${{ endsWith(matrix.firebird, '-snapshot') }}
 
     strategy:
       fail-fast: false
       matrix:
         perl: [ '5.32', '5.36', '5.40' ]
-        firebird: [ '3', '4', '5' ]
+        # '6-snapshot' is both the docker tag and the client snapshot to use
+        firebird: [ '3', '4', '5', '6-snapshot' ]
 
     env:
       ISC_USER: SYSDBA

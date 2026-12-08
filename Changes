@@ -1,4 +1,21 @@
 Revision history for Perl extension DBD::Firebird.
+1.42 [unreleased]
+ * support INT128, NUMERIC/DECIMAL with precision up to 38 and
+   DECFLOAT(16/34) (Firebird 4.0+): values are fetched as exact decimal
+   strings and can be bound as strings, numbers or Math::BigInt /
+   Math::BigFloat objects (previously "** unknown **" / bind error)
+ * type_info: add BIGINT, INT128 and DECFLOAT
+ * Firebird 6: binding a date/time or time zone value as text no longer sets
+   sqlsubtype 0x77, which Firebird 6 rejects as an unknown character set
+   ("Implementation of text subtype 119 not located")
+ * binding a string longer than a CHAR/VARCHAR parameter now fails with a
+   "String truncation" error instead of a confusing server error
+ * tests: accept Firebird snapshot version strings in 96-boolean.t and
+   97-db-triggers.t
+ * CI: test against Firebird 6 snapshots
+ * docs: new ROADMAP.md, rewritten README and README.md, POD section on
+   INT128/DECFLOAT, current tested servers, GitHub issues as bug tracker
+   (also in the CPAN metadata)
 1.41 [2026-12-08]
  * maintenance release, no code changes: first release uploaded to CPAN
    automatically by the GitHub Actions release workflow
