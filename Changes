@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.42 [unreleased]
+1.42 [2026-12-09]
  * support INT128, NUMERIC/DECIMAL with precision up to 38 and
    DECFLOAT(16/34) (Firebird 4.0+): values are fetched as exact decimal
    strings and can be bound as strings, numbers or Math::BigInt /
