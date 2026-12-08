@@ -281,7 +281,36 @@ sub type_info_all
 {
     my ($dbh) = @_;
     require DBD::Firebird::TypeInfo;
-    return [ @$DBD::Firebird::TypeInfo::type_info_all ];
+    my @info = @$DBD::Firebird::TypeInfo::type_info_all;
+
+    # Firebird 4.0+ stores NUMERIC/DECIMAL with precision 19..38 as INT128
+    my ($major) = ( _engine_version($dbh) || '' ) =~ /^(\d+)/;
+    if ( $major && $major >= 4 ) {
+        my $size = $info[0]{COLUMN_SIZE};
+        @info = map {
+            ( ref $_ eq 'ARRAY' && $_->[0] =~ /^(?:NUMERIC|DECIMAL)$/ )
+              ? do { my @row = @$_; $row[$size] = 38; \@row }
+              : $_
+        } @info;
+    }
+    return \@info;
+}
+
+# server engine version, e.g. "5.0.4" (cached per connection)
+sub _engine_version
+{
+    my ($dbh) = @_;
+    return $dbh->{private_dbd_firebird_engine_version}
+      if exists $dbh->{private_dbd_firebird_engine_version};
+
+    my $version = eval {
+        local $dbh->{RaiseError} = 1;
+        local $dbh->{PrintError} = 0;
+        my ($v) = $dbh->selectrow_array(
+            "SELECT rdb\$get_context('SYSTEM', 'ENGINE_VERSION') FROM rdb\$database");
+        $v;
+    };
+    return $dbh->{private_dbd_firebird_engine_version} = $version;
 }
 
 1;
@@ -778,6 +807,13 @@ Example:
     $dbh = DBI->connect( 'dbi:Firebird:db=database.fdb;ib_charset=UTF8',
         { ib_enable_utf8 => 1 } );
 
+=item B<ib_bignum>  (driver-specific, boolean)
+
+When TRUE, INT128, NUMERIC/DECIMAL with precision 19..38 and DECFLOAT values
+(Firebird 4.0+) are fetched as C<Math::BigInt> (integers) or
+C<Math::BigFloat> objects instead of decimal strings. Default FALSE. See
+L</"INT128, NUMERIC(38) and DECFLOAT (Firebird 4.0+)">.
+
 =back
 
 =head1 STATEMENT HANDLE OBJECTS
@@ -1154,6 +1190,19 @@ Values are returned as exact decimal strings:
 Use L<Math::BigInt> or L<Math::BigFloat> to calculate with them in Perl:
 
   my $big = Math::BigInt->new($i);
+
+or let the driver do it by setting the B<ib_bignum> database handle
+attribute (also accepted by C<connect>):
+
+  $dbh->{ib_bignum} = 1;
+  my ($i, $n, $d) = $dbh->selectrow_array(...);   # same query as above
+  # $i is a Math::BigInt (INT128, NUMERIC/DECIMAL(19..38) with scale 0)
+  # $n and $d are Math::BigFloat (scaled NUMERIC/DECIMAL, DECFLOAT)
+  print $i + 1;    # exact
+
+DECFLOAT C<Infinity> and C<NaN> become the C<Math::BigFloat> infinity and
+NaN values. NULL is still C<undef>, and columns of other types are not
+affected.
 
 The C<TYPE> attribute reports C<SQL_DECIMAL> for all of these columns.
 

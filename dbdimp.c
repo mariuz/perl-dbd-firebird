@@ -126,6 +126,31 @@ static int ib_coerce_to_text(XSQLVAR *var)
 }
 
 
+/*
+ * ib_bignum: replace the decimal string in sv with CLS->new(string),
+ * i.e. a Math::BigInt or Math::BigFloat object.
+ */
+static void ib_make_bignum(SV *sv, const char *cls)
+{
+    dSP;
+    int count;
+
+    ENTER;
+    SAVETMPS;
+    PUSHMARK(SP);
+    XPUSHs(sv_2mortal(newSVpv(cls, 0)));
+    XPUSHs(sv_2mortal(newSVsv(sv)));
+    PUTBACK;
+    count = call_method("new", G_SCALAR);
+    SPAGAIN;
+    if (count == 1)
+        sv_setsv(sv, POPs);
+    PUTBACK;
+    FREETMPS;
+    LEAVE;
+}
+
+
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth)
 {
     FREE_SETNULL(imp_sth->in_sqlda);
@@ -355,6 +380,7 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     imp_dbh->soft_commit = 0; /* use soft commit (isc_commit_retaining)? */
 
     imp_dbh->ib_enable_utf8 = FALSE;
+    imp_dbh->ib_bignum = FALSE;
 
     /* default date/time formats
        +     *
@@ -758,6 +784,14 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
             return TRUE;
         }
     }
+    else if ((kl==9) && strEQ(key, "ib_bignum")) {
+        if (on) {
+            /* Math::BigFloat loads Math::BigInt; croaks if missing */
+            load_module(PERL_LOADMOD_NOIMPORT, newSVpvs("Math::BigFloat"), NULL);
+        }
+        imp_dbh->ib_bignum = on ? TRUE : FALSE;
+        return TRUE;
+    }
     else if ((kl==11) && strEQ(key, "ib_time_all"))
         set_frmts = 1;
 
@@ -798,6 +832,8 @@ SV *dbd_db_FETCH_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv)
         result = boolSV(imp_dbh->soft_commit);
     else if ((kl==14) && strEQ(key, "ib_enable_utf8"))
         result = boolSV(imp_dbh->ib_enable_utf8);
+    else if ((kl==9) && strEQ(key, "ib_bignum"))
+        result = boolSV(imp_dbh->ib_bignum);
     else if ((kl==13) && strEQ(key, "ib_dateformat"))
         result = newSVpvn(imp_dbh->dateformat, strlen(imp_dbh->dateformat));
     else if ((kl==13) && strEQ(key, "ib_timeformat"))
@@ -1643,6 +1679,22 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
                     DBD_VARY *vary = (DBD_VARY *) var->sqldata;
                     sv_setpvn(sv, vary->vary_string, vary->vary_length);
                     /* Note that sqllen for VARCHARs is the max length */
+                    if (imp_dbh->ib_bignum && imp_sth->out_desc)
+                    {
+                        /* INT128 / DECFLOAT coerced to text, see
+                           ib_coerce_to_text(); the original type is in
+                           out_desc */
+                        XSQLVAR *orig = &imp_sth->out_desc[i];
+                        int otype = orig->sqltype & ~1;
+                        if (otype == SQL_INT128 || otype == SQL_DEC16
+                            || otype == SQL_DEC34)
+                        {
+                            ib_make_bignum(sv,
+                                (otype == SQL_INT128 && orig->sqlscale == 0)
+                                    ? "Math::BigInt" : "Math::BigFloat");
+                            break;
+                        }
+                    }
                     maybe_upgrade_to_utf8(imp_dbh, sv);
                     break;
                 }
