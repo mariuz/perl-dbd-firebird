@@ -725,6 +725,67 @@ static int ib_sql_type(imp_sth_t *imp_sth, char *name, int sql_type)
 }
 #endif
 
+/*
+ * Connection options passed on as DPB items. The tag numbers are part of the
+ * wire protocol, so they are defined here when the client headers are older
+ * than the server; a server that does not know an item ignores it.
+ */
+#ifndef isc_dpb_config
+#define isc_dpb_config               87
+#endif
+#ifndef isc_dpb_session_time_zone
+#define isc_dpb_session_time_zone    91
+#endif
+#ifndef isc_dpb_set_bind
+#define isc_dpb_set_bind             93
+#endif
+#ifndef isc_dpb_decfloat_round
+#define isc_dpb_decfloat_round       94
+#endif
+#ifndef isc_dpb_decfloat_traps
+#define isc_dpb_decfloat_traps       95
+#endif
+#ifndef isc_dpb_parallel_workers
+#define isc_dpb_parallel_workers     100
+#endif
+#ifndef isc_dpb_max_inline_blob_size
+#define isc_dpb_max_inline_blob_size 104
+#endif
+#ifndef isc_dpb_search_path
+#define isc_dpb_search_path          105
+#endif
+
+#define IB_DPB_OPT(name, code, is_int) { name, sizeof(name) - 1, code, is_int }
+
+static const struct {
+    const char *name;
+    I32         len;
+    char        code;
+    char        is_int;
+} ib_dpb_options[] = {
+    IB_DPB_OPT("ib_session_time_zone",    isc_dpb_session_time_zone,    0),
+    IB_DPB_OPT("ib_set_bind",             isc_dpb_set_bind,             0),
+    IB_DPB_OPT("ib_decfloat_round",       isc_dpb_decfloat_round,       0),
+    IB_DPB_OPT("ib_decfloat_traps",       isc_dpb_decfloat_traps,       0),
+    IB_DPB_OPT("ib_parallel_workers",     isc_dpb_parallel_workers,     1),
+    IB_DPB_OPT("ib_config",               isc_dpb_config,               0),
+    IB_DPB_OPT("ib_max_inline_blob_size", isc_dpb_max_inline_blob_size, 1),
+    IB_DPB_OPT("ib_search_path",          isc_dpb_search_path,          0)
+};
+
+#define IB_DPB_OPTIONS (sizeof(ib_dpb_options) / sizeof(ib_dpb_options[0]))
+
+/* a connection option from the DSN, else from the connect() attributes */
+static SV *ib_login_option(HV *dsn, SV *attr, const char *name, I32 len)
+{
+    SV **svp = hv_fetch(dsn, name, len, FALSE);
+
+    if (!svp && attr && SvROK(attr) && SvTYPE(SvRV(attr)) == SVt_PVHV)
+        svp = hv_fetch((HV *) SvRV(attr), name, len, FALSE);
+
+    return (svp && SvOK(*svp)) ? *svp : NULL;
+}
+
 int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
                   char *pwd, SV *attr)
 {
@@ -741,6 +802,8 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     char *ib_role;
     char ISC_FAR *dpb_buffer, *dpb;
     int connect_timeout = 0;
+    SV *dpb_opt[IB_DPB_OPTIONS];
+    unsigned int i;
 
     char ISC_FAR *database;
 
@@ -869,22 +932,29 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
         DPB_PREP_INTEGER(buflen);
     }
 
-    if ((svp = hv_fetch(hv, "ib_db_triggers", 14, FALSE)))
+    if ((sv = ib_login_option(hv, attr, "ib_db_triggers", 14)))
     {
-        ib_db_triggers = SvTRUE(*svp);
+        ib_db_triggers = SvTRUE(sv);
         if (!ib_db_triggers)
             DPB_PREP_BYTE(buflen);
     }
-    else {
-        if (SvOK(attr)) {
-            HV *attr_h = (HV*) SvRV(attr);
-            if (SvTYPE(hv) == SVt_PVHV) {
-                if (svp = hv_fetch(attr_h, "ib_db_triggers", 14, FALSE)) {
-                    ib_db_triggers = SvTRUE(*svp);
-                    if (!ib_db_triggers)
-                        DPB_PREP_BYTE(buflen);
-                }
-            }
+
+    for (i = 0; i < IB_DPB_OPTIONS; i++)
+    {
+        dpb_opt[i] = ib_login_option(hv, attr, ib_dpb_options[i].name,
+                                     ib_dpb_options[i].len);
+        if (!dpb_opt[i])
+            continue;
+
+        if (ib_dpb_options[i].is_int)
+            DPB_PREP_INTEGER(buflen);
+        else
+        {
+            (void) SvPV(dpb_opt[i], len);
+            if (len > 255)
+                croak("%s: value too long (%lu bytes, at most 255)",
+                      ib_dpb_options[i].name, (unsigned long) len);
+            DPB_PREP_STRING_LEN(buflen, len);
         }
     }
 
@@ -942,6 +1012,22 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     if (!ib_db_triggers)
     {
         DPB_FILL_BYTE(dpb, isc_dpb_no_db_triggers, 1);
+    }
+
+    for (i = 0; i < IB_DPB_OPTIONS; i++)
+    {
+        if (!dpb_opt[i])
+            continue;
+
+        if (ib_dpb_options[i].is_int)
+        {
+            DPB_FILL_INTEGER(dpb, ib_dpb_options[i].code, SvIV(dpb_opt[i]));
+        }
+        else
+        {
+            char *p = SvPV(dpb_opt[i], len);
+            DPB_FILL_STRING_LEN(dpb, ib_dpb_options[i].code, p, len);
+        }
     }
 
     dpb_length = dpb - dpb_buffer;

@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+1.49 [unreleased]
+ * new connection options, in the DSN or as connect() attributes:
+   ib_session_time_zone, ib_set_bind, ib_decfloat_round, ib_decfloat_traps
+   (FB4), ib_parallel_workers, ib_max_inline_blob_size (FB5), ib_config
+   (per-connection firebird.conf settings, FB3) and ib_search_path (FB6);
+   older servers ignore them
 1.48 [2026-12-09]
  * last_insert_id: returns a value of the last INSERT ... RETURNING on the
    database handle (per connection, so safe with concurrent inserts)

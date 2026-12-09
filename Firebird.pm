@@ -147,7 +147,11 @@ sub connect
     DBD::Firebird->_OdbcParse($dsn, $private_attr_hash,
                                ['database', 'host', 'port', 'ib_role', 'ib_dbkey_scope',
                                 'ib_charset', 'ib_dialect', 'ib_cache', 'ib_lc_time',
-                                'ib_db_triggers']);
+                                'ib_db_triggers', 'ib_session_time_zone',
+                                'ib_set_bind', 'ib_decfloat_round',
+                                'ib_decfloat_traps', 'ib_parallel_workers',
+                                'ib_config', 'ib_max_inline_blob_size',
+                                'ib_search_path']);
     $private_attr_hash->{database} ||= $ENV{ISC_DATABASE}; #"employee.fdb"
 
     my ($dbh_name) = ($dsn =~ /(db=[^;]+)/);
@@ -775,6 +779,72 @@ respective meanings:
     ib_dbkey_scope  change default duration of RDB$DB_KEY   optional
     ib_db_triggers  enable/disable database-level triggers  optional
                     defaults to 1 (enabled)
+    ib_session_time_zone    session time zone (FB4)         optional
+    ib_set_bind             SET BIND OF rules (FB4)         optional
+    ib_decfloat_round       DECFLOAT rounding mode (FB4)    optional
+    ib_decfloat_traps       DECFLOAT traps (FB4)            optional
+    ib_parallel_workers     parallel workers (FB5)          optional
+    ib_config               firebird.conf settings (FB3)    optional
+    ib_max_inline_blob_size inline BLOB limit (FB5)         optional
+    ib_search_path          schema search path (FB6)        optional
+
+The B<ib_db_triggers> and B<ib_session_time_zone> to B<ib_search_path>
+parameters can also be given as C<connect> attributes, which is the only
+way to pass a value that contains a semicolon:
+
+ $dbh = DBI->connect( $dsn, $user, $password, {
+     ib_session_time_zone => 'Europe/Bucharest',
+     ib_set_bind          => 'INT128 TO VARCHAR; DECFLOAT TO DOUBLE PRECISION',
+     ib_config            => "WireCompression = true\nWireCrypt = Required",
+ } );
+
+A value in the DSN takes precedence over the attribute. These options are
+passed to the server as they are; a server older than the version shown
+ignores them. A string value can be at most 255 bytes long.
+
+=over
+
+=item B<ib_session_time_zone>
+
+The session time zone, a region such as C<Europe/Bucharest> or an offset
+such as C<+02:00>, as with C<SET TIME ZONE>. An unknown time zone makes the
+connect fail.
+
+=item B<ib_set_bind>
+
+Rules in the form of C<SET BIND OF>, such as C<INT128 TO VARCHAR> or
+C<TIME ZONE TO LEGACY>, separated by semicolons, that change the data type
+the server sends for columns and expects for parameters.
+
+=item B<ib_decfloat_round>, B<ib_decfloat_traps>
+
+The DECFLOAT rounding mode (for example C<HALF_EVEN>) and the
+comma-separated list of exceptions that raise an error (for example
+C<Division_by_zero,Invalid_operation>), as with C<SET DECFLOAT>.
+
+=item B<ib_parallel_workers>
+
+The number of parallel workers the server may use for this connection, for
+example for index creation or sweep. It is limited by C<MaxParallelWorkers>
+in F<firebird.conf>.
+
+=item B<ib_config>
+
+F<firebird.conf> settings for this connection only, one C<Name = Value>
+per line, for example C<WireCrypt>, C<WireCompression>, C<AuthClient> or
+C<ConnectionTimeout>. Only one line fits in the DSN.
+
+=item B<ib_max_inline_blob_size>
+
+The largest BLOB, in bytes, the server sends together with the row instead
+of on request; 0 turns inline BLOBs off.
+
+=item B<ib_search_path>
+
+The list of SQL schemas searched for unqualified names, for example
+C<SYSTEM, PUBLIC>.
+
+=back
 
 B<database> could be used interchangebly with B<dbname> and B<db>. 
 To connect to a remote host, use the B<host> parameter. 

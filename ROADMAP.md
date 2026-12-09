@@ -47,17 +47,16 @@ plain SQL and already work. This list is about what the *driver* has to do.
 
 ## 3. Connection options (DPB)
 
-All of these exist in the FB4+ client headers; they only need a DSN or
-`connect` attribute that passes them on:
+DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 
-- [ ] `ib_session_time_zone` → `isc_dpb_session_time_zone` *(FB4)*
-- [ ] `ib_set_bind` → `isc_dpb_set_bind` (e.g. `INT128 TO VARCHAR`) *(FB4)*
-- [ ] `ib_decfloat_round` / `ib_decfloat_traps` *(FB4)*
-- [ ] `ib_parallel_workers` → `isc_dpb_parallel_workers` *(FB5)*
-- [ ] `ib_config` → `isc_dpb_config`: per-connection `firebird.conf`
+- [x] `ib_session_time_zone` → `isc_dpb_session_time_zone` *(FB4)*
+- [x] `ib_set_bind` → `isc_dpb_set_bind` (e.g. `INT128 TO VARCHAR`) *(FB4)*
+- [x] `ib_decfloat_round` / `ib_decfloat_traps` *(FB4)*
+- [x] `ib_parallel_workers` → `isc_dpb_parallel_workers` *(FB5)*
+- [x] `ib_config` → `isc_dpb_config`: per-connection `firebird.conf`
       settings such as `WireCrypt`, `WireCompression`, `AuthClient` *(FB3)*
-- [ ] `ib_max_inline_blob_size` → `isc_dpb_max_inline_blob_size` *(FB5)*
-- [ ] `ib_search_path` → `isc_dpb_search_path` *(FB6)*
+- [x] `ib_max_inline_blob_size` → `isc_dpb_max_inline_blob_size` *(FB5)*
+- [x] `ib_search_path` → `isc_dpb_search_path` *(FB6)*
 
 ## 4. Statement and connection control
 
@@ -83,7 +82,7 @@ All of these exist in the FB4+ client headers; they only need a DSN or
       new catalog methods must report `TABLE_SCHEM` (`RDB$SCHEMA_NAME`) and
       quote schema-qualified names; statement metadata via
       `isc_info_sql_relation_schema`
-- [ ] Search path connection option (section 3)
+- [x] Search path connection option (section 3), 1.49
 
 ## 6. Services API (backup, restore, users, statistics)
 
