@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.48 [unreleased]
+1.48 [2026-12-09]
  * last_insert_id: returns a value of the last INSERT ... RETURNING on the
    database handle (per connection, so safe with concurrent inserts)
  * new database handle attribute ib_auto_returning: adds
