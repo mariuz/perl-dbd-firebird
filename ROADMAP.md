@@ -21,10 +21,9 @@ plain SQL and already work. This list is about what the *driver* has to do.
       can be bound. Before this, fetching them returned `** unknown **` and
       binding failed.
 - [x] `type_info` lists BIGINT, INT128 and DECFLOAT, 1.42
-- [ ] Optional native objects: return `Math::BigInt` / `Math::BigFloat`
-      (or a 64-bit IV where it fits) instead of strings, e.g. with an
-      `ib_bignum => 1` attribute
-- [ ] `type_info`: NUMERIC/DECIMAL precision is 38 on FB4+ (still reports 18)
+- [x] Optional native objects: `$dbh->{ib_bignum} = 1` returns
+      `Math::BigInt` / `Math::BigFloat` objects instead of strings, 1.43
+- [x] `type_info`: NUMERIC/DECIMAL precision is 38 on FB4+ (was 18), 1.43
 - [ ] Arrays (`SQL_ARRAY`): never supported
 
 ## 2. Statement metadata and DBI conformance

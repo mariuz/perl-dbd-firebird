@@ -88,6 +88,15 @@ for my $expr ( sort keys %literal ) {
 
     my %types = map { $_->{TYPE_NAME} => $_ } $dbh->type_info(SQL_ALL_TYPES);
     ok( $types{$_}, "type_info knows $_" ) for qw(BIGINT INT128 DECFLOAT);
+    is( $types{$_}{COLUMN_SIZE}, 38, "type_info: $_ precision is 38" )
+        for qw(NUMERIC DECIMAL);
+
+    # the shared type_info_all data must not be changed by the FB4+ patch
+    require DBD::Firebird::TypeInfo;
+    no warnings 'once';
+    my ($num) = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'NUMERIC' }
+        @$DBD::Firebird::TypeInfo::type_info_all;
+    is( $num->[2], 18, 'type_info default data is untouched' );
 }
 
 # ------- binding ----------------------------------------------------------- #
@@ -153,6 +162,67 @@ for my $id ( sort keys %expected ) {
     ($got) = $dbh->selectrow_array(
         "SELECT COUNT(*) FROM $table WHERE DF34 > ?", undef, '1E-6001' );
     is( $got, 2, 'DECFLOAT(34) as a WHERE parameter' );
+}
+
+# ------- ib_bignum: Math::BigInt / Math::BigFloat objects ------------------ #
+
+{
+    ok( !$dbh->{ib_bignum}, 'ib_bignum is off by default' );
+    $dbh->{ib_bignum} = 1;
+    ok( $dbh->{ib_bignum}, 'ib_bignum can be switched on' );
+
+    $sel->execute(1);
+    my $row = $sel->fetchrow_arrayref;
+    $sel->finish;
+
+    is_deeply(
+        [ map { ref } @$row ],
+        [ qw(Math::BigInt Math::BigFloat Math::BigInt Math::BigFloat Math::BigFloat) ],
+        'INT128 and DECIMAL(38,0) as Math::BigInt, scaled and DECFLOAT as Math::BigFloat'
+    );
+    is( "$row->[0]", '-170141183460469231731687303715884105728', 'INT128 value' );
+    ok( $row->[1] == Math::BigFloat->new('1234567890123456789012345678901234.5678'),
+        'NUMERIC(38,4) value' );
+    ok( $row->[2] == Math::BigInt->new('99999999999999999999999999999999999999'),
+        'DECIMAL(38,0) value' );
+    ok( $row->[3] == Math::BigFloat->new('1.234567890123456E+384'), 'DECFLOAT(16) value' );
+    ok( $row->[4] == Math::BigFloat->new('-9.999999999999999999999999999999999E+6144'),
+        'DECFLOAT(34) value' );
+
+    # exact arithmetic in Perl
+    $sel->execute(3);
+    $row = $sel->fetchrow_arrayref;
+    $sel->finish;
+    is( $row->[0] + 1, '1267650600228229401496703205377', 'Math::BigInt arithmetic' );
+
+    $sel->execute(4);
+    $row = $sel->fetchrow_arrayref;
+    $sel->finish;
+    is_deeply( [@$row], [ (undef) x 5 ], 'NULL stays undef' );
+
+    my ( $int, $str, $inf ) = $dbh->selectrow_array(
+        "SELECT CAST(1 AS INTEGER), CAST('x' AS VARCHAR(5)), "
+      . "CAST('Infinity' AS DECFLOAT(34)) FROM RDB\$DATABASE");
+    ok( !ref $int && !ref $str, 'other types are not affected' );
+    ok( ref $inf && $inf->is_inf('+'), 'DECFLOAT Infinity becomes +inf' );
+
+    # objects can be bound back
+    ok( $ins->execute( 7, Math::BigInt->new(2)**120, undef, undef, undef, undef ),
+        'bind a Math::BigInt' );
+    my ($back) = $dbh->selectrow_array("SELECT I128 FROM $table WHERE ID = 7");
+    is( "$back", '1329227995784915872903807060280344576', '... round trip' );
+
+    $dbh->{ib_bignum} = 0;
+    ($back) = $dbh->selectrow_array("SELECT I128 FROM $table WHERE ID = 7");
+    ok( !ref $back, 'ib_bignum off: plain strings again' );
+}
+
+{
+    my ( $dbh2, $err ) = $T->connect_to_database( { ib_bignum => 1 } );
+    ok( $dbh2 && $dbh2->{ib_bignum}, 'ib_bignum as a connect attribute' );
+    my ($v) = $dbh2->selectrow_array("SELECT CAST(5 AS INT128) FROM RDB\$DATABASE");
+    isa_ok( $v, 'Math::BigInt' );
+    $dbh2->disconnect;
 }
 
 # errors

@@ -337,6 +337,7 @@ struct imp_dbh_st
     char            soft_commit;        /* use soft commit ? */
     char            *ib_charset;
     bool            ib_enable_utf8;
+    bool            ib_bignum;          /* INT128/DECFLOAT as Math::Big* */
 
     unsigned int    sth_ddl;            /* number of open DDL statments */
     imp_sth_t       *first_sth;         /* pointer to first statement */
