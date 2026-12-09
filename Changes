@@ -1,4 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
+1.47 [unreleased]
+ * new catalog methods column_info, foreign_key_info and statistics_info
+   (DBI specification; column defaults, comments, character sets,
+   domains, computed and identity columns, foreign key rules, descending,
+   expression and partial indexes)
 1.46 [2026-12-09]
  * ib_dbi_metadata: PRECISION of NUMERIC/DECIMAL table, view and
    selectable procedure columns is the declared precision (from
