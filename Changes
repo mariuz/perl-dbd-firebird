@@ -1,4 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
+1.44 [unreleased]
+ * tests: 80-event-ithreads.t could hang forever: it waited for exactly six
+   ib_wait_event wakeups, but Firebird merges events posted between two
+   waits; it also busy-waited for the async callback without a timeout
 1.43 [2026-12-09]
  * new database handle attribute ib_bignum: fetch INT128, NUMERIC/DECIMAL(38)
    and DECFLOAT values (Firebird 4.0+) as Math::BigInt / Math::BigFloat
