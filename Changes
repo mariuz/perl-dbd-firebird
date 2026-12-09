@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+1.45 [unreleased]
+ * new database handle attribute ib_dbi_metadata: statement attributes
+   TYPE, PRECISION and SCALE as DBI defines them (digits, non-negative
+   scale, SQL_NUMERIC/SQL_DECIMAL, SQL_TYPE_DATE/TIME/TIMESTAMP, time zone
+   and LONGVARCHAR/LONGVARBINARY type codes); off by default, so existing
+   applications see the same values as before
 1.44 [2026-12-09]
  * statement attributes NUM_OF_FIELDS, NAME, TYPE, PRECISION, SCALE and
    NULLABLE are available right after prepare (before, they were empty

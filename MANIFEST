@@ -35,6 +35,7 @@ t/45-datetime.t
 t/46-listfields.t
 t/46-timestamp-tz.t
 t/47-nulls.t
+t/48-dbi-metadata.t
 t/48-numeric.t
 t/49-scale.t
 t/50-chopblanks.t

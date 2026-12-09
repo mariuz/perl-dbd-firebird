@@ -814,6 +814,48 @@ When TRUE, INT128, NUMERIC/DECIMAL with precision 19..38 and DECFLOAT values
 C<Math::BigFloat> objects instead of decimal strings. Default FALSE. See
 L</"INT128, NUMERIC(38) and DECFLOAT (Firebird 4.0+)">.
 
+=item B<ib_dbi_metadata>  (driver-specific, boolean)
+
+When TRUE, the statement attributes C<TYPE>, C<PRECISION> and C<SCALE>
+follow the DBI specification. Default FALSE, which keeps the historical
+values: C<PRECISION> is the column's length in bytes, C<SCALE> is
+Firebird's negative scale and NUMERIC/DECIMAL columns report the type
+they are stored as (C<SQL_INTEGER>, C<SQL_BIGINT>, ...).
+
+  $dbh = DBI->connect( $dsn, $user, $pass, { ib_dbi_metadata => 1 } );
+  my $sth = $dbh->prepare('SELECT price FROM items');  # NUMERIC(9,2)
+  # $sth->{TYPE}[0]      == SQL_NUMERIC   (legacy: SQL_INTEGER)
+  # $sth->{PRECISION}[0] == 9             (legacy: 4)
+  # $sth->{SCALE}[0]     == 2             (legacy: -2)
+
+With B<ib_dbi_metadata>:
+
+=over 4
+
+=item * C<TYPE>: NUMERIC and DECIMAL columns are C<SQL_NUMERIC> /
+C<SQL_DECIMAL>; DATE, TIME and TIMESTAMP are C<SQL_TYPE_DATE>,
+C<SQL_TYPE_TIME>, C<SQL_TYPE_TIMESTAMP>; the time zone types are
+C<SQL_TYPE_TIME_WITH_TIMEZONE> / C<SQL_TYPE_TIMESTAMP_WITH_TIMEZONE>;
+BLOB SUB_TYPE TEXT is C<SQL_LONGVARCHAR> and other BLOBs
+C<SQL_LONGVARBINARY>.
+
+=item * C<PRECISION>: the number of digits for numeric types. Firebird does
+not report the declared precision of NUMERIC/DECIMAL columns, only the
+storage type, so the maximum for that storage is returned: 4 (SMALLINT),
+9 (INTEGER), 18 (BIGINT) or 38 (INT128). Plain SMALLINT, INTEGER, BIGINT
+and INT128 give 5, 10, 19 and 39, FLOAT 7, DOUBLE PRECISION 15, DECFLOAT
+16 or 34. CHAR and VARCHAR give their length in bytes (as DBI specifies),
+BLOBs 2147483647, DATE 10, TIME 13, TIMESTAMP 24.
+
+=item * C<SCALE>: the number of digits after the decimal point (0 for
+integers, 4 for the fractional seconds of TIME and TIMESTAMP) and
+C<undef> where scale does not apply (text, BLOB, DATE, FLOAT, DECFLOAT).
+
+=back
+
+The values are taken when an attribute is first read for a statement, so
+set B<ib_dbi_metadata> before preparing (best: as a C<connect> attribute).
+
 =back
 
 =head1 STATEMENT HANDLE OBJECTS

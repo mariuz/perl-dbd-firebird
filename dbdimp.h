@@ -47,6 +47,28 @@ static const int DBI_SQL_ARRAY      = SQL_ARRAY;
 static const int DBI_SQL_BLOB       = SQL_BLOB;
 static const int DBI_SQL_BOOLEAN    = SQL_BOOLEAN;
 
+/* standard SQL/ODBC type codes used by ib_dbi_metadata */
+#ifndef SQL_LONGVARCHAR
+#  define SQL_LONGVARCHAR  (-1)
+#endif
+#ifndef SQL_LONGVARBINARY
+#  define SQL_LONGVARBINARY (-4)
+#endif
+#ifndef SQL_TYPE_TIMESTAMP
+#  define SQL_TYPE_TIMESTAMP 93
+#endif
+#ifndef SQL_TYPE_TIME_WITH_TIMEZONE
+#  define SQL_TYPE_TIME_WITH_TIMEZONE 94
+#endif
+#ifndef SQL_TYPE_TIMESTAMP_WITH_TIMEZONE
+#  define SQL_TYPE_TIMESTAMP_WITH_TIMEZONE 95
+#endif
+static const int DBI_SQL_LONGVARCHAR   = SQL_LONGVARCHAR;
+static const int DBI_SQL_LONGVARBINARY = SQL_LONGVARBINARY;
+static const int DBI_SQL_TYPE_TIMESTAMP = SQL_TYPE_TIMESTAMP;
+static const int DBI_SQL_TYPE_TIME_TZ  = SQL_TYPE_TIME_WITH_TIMEZONE;
+static const int DBI_SQL_TYPE_TIMESTAMP_TZ = SQL_TYPE_TIMESTAMP_WITH_TIMEZONE;
+
 /* conflicts */
 
 #undef  SQL_CHAR
@@ -175,8 +197,9 @@ typedef struct {
 #define IB_NUMERIC_TEXT_LEN 64
 
 /* i-th select-list item as described by the server (before coercion) */
-#define OUT_DESC(imp_sth, i) \
-    ((imp_sth)->out_desc ? (imp_sth)->out_desc[i] : (imp_sth)->out_sqlda->sqlvar[i])
+#define OUT_DESC_P(imp_sth, i) \
+    ((imp_sth)->out_desc ? &(imp_sth)->out_desc[i] : &(imp_sth)->out_sqlda->sqlvar[i])
+#define OUT_DESC(imp_sth, i) (*OUT_DESC_P(imp_sth, i))
 
 #ifndef ISC_STATUS_LENGTH
 #  define ISC_STATUS_LENGTH 20
@@ -338,6 +361,7 @@ struct imp_dbh_st
     char            *ib_charset;
     bool            ib_enable_utf8;
     bool            ib_bignum;          /* INT128/DECFLOAT as Math::Big* */
+    bool            ib_dbi_metadata;    /* DBI-style TYPE/PRECISION/SCALE */
 
     unsigned int    sth_ddl;            /* number of open DDL statments */
     imp_sth_t       *first_sth;         /* pointer to first statement */
