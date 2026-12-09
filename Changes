@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.47 [unreleased]
+1.47 [2026-12-09]
  * new catalog methods column_info, foreign_key_info and statistics_info
    (DBI specification; column defaults, comments, character sets,
    domains, computed and identity columns, foreign key rules, descending,
