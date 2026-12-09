@@ -38,8 +38,7 @@ plain SQL and already work. This list is about what the *driver* has to do.
       procedure columns (expressions still report the storage maximum), 1.46
 - [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
       available right after `prepare`, not only after `execute`, 1.44
-- [ ] `column_info`, `foreign_key_info`, `statistics_info`
-      (`table_info` and `primary_key_info` exist)
+- [x] `column_info`, `foreign_key_info`, `statistics_info`, 1.47
 - [ ] `last_insert_id` for identity columns *(FB3)* (via `RETURNING`)
 - [ ] Column and alias names longer than 31 bytes *(FB4: 63 characters)*:
       the legacy XSQLDA API truncates them. Needs the OO API

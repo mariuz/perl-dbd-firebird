@@ -252,6 +252,285 @@ sub table_info
     }
 }
 
+# ------- catalog methods: column_info, foreign_key_info, statistics_info --- #
+
+# run a catalog query and return all rows (BLOB text such as descriptions
+# and default sources is read whole)
+sub _catalog_rows
+{
+    my ($dbh, $sql, @bind) = @_;
+
+    local $dbh->{LongReadLen} = 1 << 20;
+    local $dbh->{LongTruncOk} = 1;
+    my $sth = $dbh->prepare($sql) or return;
+    $sth->{ChopBlanks} = 1;
+    $sth->execute(@bind) or return;
+    return $sth->fetchall_arrayref;
+}
+
+# a statement handle that returns the given rows
+sub _catalog_sth
+{
+    my ($dbh, $name, $cols, $rows) = @_;
+
+    my $sponge = DBI->connect('dbi:Sponge:', '', '', { RaiseError => 1, PrintError => 0 })
+      or return $dbh->set_err($DBI::err, "DBD::Sponge: $DBI::errstr");
+    return $sponge->prepare( $name, {
+        rows          => $rows,
+        NUM_OF_FIELDS => scalar @$cols,
+        NAME          => $cols,
+    } ) || $dbh->set_err( $sponge->err, $sponge->errstr );
+}
+
+# WHERE conditions for optional search patterns on CHAR catalog columns
+sub _catalog_like
+{
+    my ($cond, $bind, %pattern) = @_;
+    for my $col ( sort keys %pattern ) {
+        my $p = $pattern{$col};
+        next if !defined $p || $p eq '' || $p eq '%';
+        push @$cond, "TRIM($col) LIKE ? ESCAPE '\\'";    # get_info(14)
+        push @$bind, $p;
+    }
+}
+
+# RDB$FIELDS type -> [ DATA_TYPE, TYPE_NAME, COLUMN_SIZE, DECIMAL_DIGITS,
+#                      NUM_PREC_RADIX, SQL_DATA_TYPE, SQL_DATETIME_SUB ]
+sub _catalog_type
+{
+    my ($type, $sub, $prec, $scale, $chars) = @_;
+    $sub ||= 0;
+    $scale ||= 0;
+
+    my %int = ( 7 => [ SMALLINT => 5, 4 ], 8 => [ INTEGER => 10, 9 ],
+                16 => [ BIGINT => 19, 18 ], 26 => [ INT128 => 39, 38 ] );
+    if ( my $i = $int{$type} ) {
+        my %code = ( SMALLINT => DBI::SQL_SMALLINT(), INTEGER => DBI::SQL_INTEGER(),
+                     BIGINT => DBI::SQL_BIGINT(), INT128 => DBI::SQL_DECIMAL() );
+        if ( $sub == 1 || $sub == 2 || $scale < 0 ) {
+            my ( $name, $code ) = $sub == 2
+              ? ( DECIMAL => DBI::SQL_DECIMAL() ) : ( NUMERIC => DBI::SQL_NUMERIC() );
+            return [ $code, $name, $prec || $i->[2], -$scale, 10, $code, undef ];
+        }
+        return [ $code{ $i->[0] }, $i->[0], $i->[1], 0, 10, $code{ $i->[0] }, undef ];
+    }
+    if ( $type == 27 && $scale < 0 ) {    # dialect 1 NUMERIC/DECIMAL
+        my $code = $sub == 2 ? DBI::SQL_DECIMAL() : DBI::SQL_NUMERIC();
+        return [ $code, $sub == 2 ? 'DECIMAL' : 'NUMERIC', $prec || 15, -$scale, 10, $code, undef ];
+    }
+
+    my $date = 9;    # SQL_DATETIME
+    my %t = (
+        10  => [ DBI::SQL_FLOAT(),   'FLOAT',             24, undef, 2 ],
+        27  => [ DBI::SQL_DOUBLE(),  'DOUBLE PRECISION',  53, undef, 2 ],
+        24  => [ DBI::SQL_DECIMAL(), 'DECFLOAT',          16, undef, 10 ],
+        25  => [ DBI::SQL_DECIMAL(), 'DECFLOAT',          34, undef, 10 ],
+        23  => [ DBI::SQL_BOOLEAN(), 'BOOLEAN',           1,  undef, undef ],
+        14  => [ DBI::SQL_CHAR(),    'CHARACTER',         $chars, undef, undef ],
+        37  => [ DBI::SQL_VARCHAR(), 'CHARACTER VARYING', $chars, undef, undef ],
+        12  => [ 91, 'DATE',                     10, undef, undef, $date, 1 ],
+        13  => [ 92, 'TIME',                     13, 4,     undef, $date, 2 ],
+        35  => [ 93, 'TIMESTAMP',                24, 4,     undef, $date, 3 ],
+        28  => [ 94, 'TIME WITH TIME ZONE',      21, 4,     undef, $date, 4 ],
+        29  => [ 95, 'TIMESTAMP WITH TIME ZONE', 32, 4,     undef, $date, 5 ],
+    );
+    if ( $type == 261 ) {
+        return $sub == 1
+          ? [ DBI::SQL_LONGVARCHAR(),   'BLOB SUB_TYPE TEXT', 2147483647, undef, undef, DBI::SQL_LONGVARCHAR(),   undef ]
+          : [ DBI::SQL_LONGVARBINARY(), 'BLOB',               2147483647, undef, undef, DBI::SQL_LONGVARBINARY(), undef ];
+    }
+    my $r = $t{$type} or return [ undef, "UNKNOWN($type)", undef, undef, undef, undef, undef ];
+    return [ @$r[ 0 .. 4 ], ( defined $r->[5] ? $r->[5] : $r->[0] ), $r->[6] ];
+}
+
+sub _catalog_default
+{
+    my ($src) = @_;
+    return undef unless defined $src;
+    $src =~ s/^\s*DEFAULT\s+//i;
+    $src =~ s/\s+$//;
+    return $src;
+}
+
+my @COLUMN_INFO = qw(
+  TABLE_CAT TABLE_SCHEM TABLE_NAME COLUMN_NAME DATA_TYPE TYPE_NAME COLUMN_SIZE
+  BUFFER_LENGTH DECIMAL_DIGITS NUM_PREC_RADIX NULLABLE REMARKS COLUMN_DEF
+  SQL_DATA_TYPE SQL_DATETIME_SUB CHAR_OCTET_LENGTH ORDINAL_POSITION IS_NULLABLE
+  CHAR_SET_CAT CHAR_SET_SCHEM CHAR_SET_NAME COLLATION_CAT COLLATION_SCHEM
+  COLLATION_NAME UDT_CAT UDT_SCHEM UDT_NAME DOMAIN_CAT DOMAIN_SCHEM DOMAIN_NAME
+  SCOPE_CAT SCOPE_SCHEM SCOPE_NAME MAX_CARDINALITY DTD_IDENTIFIER IS_SELF_REF
+  IB_COMPUTED_SOURCE IB_IDENTITY
+);
+
+sub column_info
+{
+    my ($dbh, $cat, $schem, $table, $column) = @_;
+
+    my ($major) = ( _engine_version($dbh) || '' ) =~ /^(\d+)/;
+    my $identity = ( $major && $major >= 3 ) ? 'rf.rdb$identity_type' : 'CAST(NULL AS SMALLINT)';
+
+    my ( @cond, @bind );
+    _catalog_like( \@cond, \@bind,
+        'rf.rdb$relation_name' => $table, 'rf.rdb$field_name' => $column );
+    my $where = @cond ? 'WHERE ' . join( ' AND ', @cond ) : '';
+
+    my $rows = _catalog_rows( $dbh, <<"__eosql", @bind ) or return;
+SELECT TRIM(rf.rdb\$relation_name), TRIM(rf.rdb\$field_name),
+       f.rdb\$field_type, f.rdb\$field_sub_type, f.rdb\$field_precision,
+       f.rdb\$field_scale, f.rdb\$character_length, f.rdb\$field_length,
+       COALESCE(rf.rdb\$null_flag, f.rdb\$null_flag, 0),
+       rf.rdb\$description,
+       COALESCE(rf.rdb\$default_source, f.rdb\$default_source),
+       TRIM(cs.rdb\$character_set_name), TRIM(co.rdb\$collation_name),
+       TRIM(rf.rdb\$field_source), f.rdb\$computed_source, $identity
+  FROM rdb\$relation_fields rf
+       JOIN rdb\$fields f ON f.rdb\$field_name = rf.rdb\$field_source
+       LEFT JOIN rdb\$character_sets cs
+         ON cs.rdb\$character_set_id = f.rdb\$character_set_id
+       LEFT JOIN rdb\$collations co
+         ON co.rdb\$character_set_id = f.rdb\$character_set_id
+        AND co.rdb\$collation_id = COALESCE(rf.rdb\$collation_id, f.rdb\$collation_id)
+ $where
+ ORDER BY 1, rf.rdb\$field_position
+__eosql
+
+    my ( @out, %pos );
+    for my $r (@$rows) {
+        my ( $tab, $col, $type, $sub, $prec, $scale, $chars, $octets, $notnull,
+             $remarks, $default, $charset, $collation, $source, $computed,
+             $ident ) = @$r;
+        my $t = _catalog_type( $type, $sub, $prec, $scale,
+                               defined $chars ? $chars : $octets );
+        my $text = defined $t->[0]
+          && ( $t->[0] == DBI::SQL_CHAR() || $t->[0] == DBI::SQL_VARCHAR() );
+        $charset = undef unless $text || ( $type == 261 && ( $sub || 0 ) == 1 );
+        $collation = undef unless defined $charset;
+        push @out, [
+            undef, undef, $tab, $col,
+            $t->[0], $t->[1], $t->[2], $octets, $t->[3], $t->[4],
+            $notnull ? 0 : 1, $remarks, _catalog_default($default),
+            $t->[5], $t->[6], $text ? $octets : undef,
+            ++$pos{$tab}, $notnull ? 'NO' : 'YES',
+            undef, undef, $charset, undef, undef, $collation,
+            undef, undef, undef,
+            undef, undef, ( $source =~ /^RDB\$/ ? undef : $source ),
+            undef, undef, undef, undef, undef, undef,
+            $computed,
+            ( !defined $ident ? undef : $ident == 0 ? 'ALWAYS' : 'BY DEFAULT' ),
+        ];
+    }
+    return _catalog_sth( $dbh, 'column_info', \@COLUMN_INFO, \@out );
+}
+
+my %FK_RULE = ( 'CASCADE' => 0, 'RESTRICT' => 1, 'SET NULL' => 2,
+                'NO ACTION' => 3, 'SET DEFAULT' => 4 );
+
+my @FOREIGN_KEY_INFO = qw(
+  UK_TABLE_CAT UK_TABLE_SCHEM UK_TABLE_NAME UK_COLUMN_NAME
+  FK_TABLE_CAT FK_TABLE_SCHEM FK_TABLE_NAME FK_COLUMN_NAME
+  ORDINAL_POSITION UPDATE_RULE DELETE_RULE FK_NAME UK_NAME
+  DEFERABILITY UNIQUE_OR_PRIMARY
+);
+
+sub foreign_key_info
+{
+    my ( $dbh, $uk_cat, $uk_schem, $uk_table, $fk_cat, $fk_schem, $fk_table ) = @_;
+
+    my ( @cond, @bind );
+    if ( defined $uk_table && $uk_table ne '' ) {
+        push @cond, 'uk.rdb$relation_name = ?';
+        push @bind, $uk_table;
+    }
+    if ( defined $fk_table && $fk_table ne '' ) {
+        push @cond, 'fk.rdb$relation_name = ?';
+        push @bind, $fk_table;
+    }
+    my $where = join '', map { " AND $_" } @cond;
+
+    # only the referenced table given: order by the referencing table
+    my $order = ( @bind == 1 && defined $uk_table && $uk_table ne '' )
+      ? '7, 12, 9' : '3, 12, 9';
+
+    my $rows = _catalog_rows( $dbh, <<"__eosql", @bind ) or return;
+SELECT CAST(NULL AS CHAR(1)), CAST(NULL AS CHAR(1)),
+       TRIM(uk.rdb\$relation_name), TRIM(uks.rdb\$field_name),
+       CAST(NULL AS CHAR(1)), CAST(NULL AS CHAR(1)),
+       TRIM(fk.rdb\$relation_name), TRIM(fks.rdb\$field_name),
+       fks.rdb\$field_position + 1,
+       TRIM(rc.rdb\$update_rule), TRIM(rc.rdb\$delete_rule),
+       TRIM(fk.rdb\$constraint_name), TRIM(uk.rdb\$constraint_name),
+       7, TRIM(uk.rdb\$constraint_type)
+  FROM rdb\$relation_constraints fk
+       JOIN rdb\$ref_constraints rc
+         ON rc.rdb\$constraint_name = fk.rdb\$constraint_name
+       JOIN rdb\$relation_constraints uk
+         ON uk.rdb\$constraint_name = rc.rdb\$const_name_uq
+       JOIN rdb\$index_segments fks ON fks.rdb\$index_name = fk.rdb\$index_name
+       JOIN rdb\$index_segments uks ON uks.rdb\$index_name = uk.rdb\$index_name
+                                   AND uks.rdb\$field_position = fks.rdb\$field_position
+ WHERE fk.rdb\$constraint_type = 'FOREIGN KEY'$where
+ ORDER BY $order
+__eosql
+
+    for my $r (@$rows) {
+        $_ = undef for @$r[ 0, 1, 4, 5 ];
+        for my $i ( 9, 10 ) {    # RESTRICT when unknown
+            my $rule = defined $r->[$i] ? $FK_RULE{ $r->[$i] } : undef;
+            $r->[$i] = defined $rule ? $rule : 1;
+        }
+        $r->[14] = $r->[14] eq 'PRIMARY KEY' ? 'PRIMARY' : 'UNIQUE';
+    }
+    return _catalog_sth( $dbh, 'foreign_key_info', \@FOREIGN_KEY_INFO, $rows );
+}
+
+my @STATISTICS_INFO = qw(
+  TABLE_CAT TABLE_SCHEM TABLE_NAME NON_UNIQUE INDEX_QUALIFIER INDEX_NAME TYPE
+  ORDINAL_POSITION COLUMN_NAME ASC_OR_DESC CARDINALITY PAGES FILTER_CONDITION
+  IB_EXPRESSION IB_INACTIVE
+);
+
+sub statistics_info
+{
+    my ( $dbh, $cat, $schem, $table, $unique_only, $quick ) = @_;
+
+    return $dbh->set_err( $DBI::stderr, 'statistics_info: a table name is required' )
+      unless defined $table && $table ne '';
+
+    my ($major) = ( _engine_version($dbh) || '' ) =~ /^(\d+)/;
+    my $condition = ( $major && $major >= 5 )
+      ? 'i.rdb$condition_source' : 'CAST(NULL AS BLOB SUB_TYPE TEXT)';
+    my $unique = $unique_only ? 'AND i.rdb$unique_flag = 1' : '';
+
+    my $rows = _catalog_rows( $dbh, <<"__eosql", $table ) or return;
+SELECT TRIM(i.rdb\$index_name), COALESCE(i.rdb\$unique_flag, 0),
+       COALESCE(i.rdb\$index_type, 0), i.rdb\$statistics,
+       s.rdb\$field_position + 1, TRIM(s.rdb\$field_name),
+       i.rdb\$expression_source, $condition,
+       COALESCE(i.rdb\$index_inactive, 0)
+  FROM rdb\$indices i
+       LEFT JOIN rdb\$index_segments s ON s.rdb\$index_name = i.rdb\$index_name
+ WHERE i.rdb\$relation_name = ? $unique
+ ORDER BY 2 DESC, 1, 5
+__eosql
+
+    my @out;
+    if ( !$quick ) {
+        ( my $q = $table ) =~ s/"/""/g;
+        my ($count) = $dbh->selectrow_array(qq{SELECT COUNT(*) FROM "$q"});
+        push @out, [ undef, undef, $table, undef, undef, undef, 'table',
+                     undef, undef, undef, $count, undef, undef, undef, undef ];
+    }
+    for my $r (@$rows) {
+        my ( $name, $uniq, $desc, $stat, $pos, $col, $expr, $cond, $inactive ) = @$r;
+        my $card = ( $stat && $stat > 0 ) ? int( 1 / $stat + 0.5 ) : undef;
+        $cond =~ s/^\s*WHERE\s+//i if defined $cond;
+        push @out, [ undef, undef, $table, $uniq ? 0 : 1, undef, $name, 'btree',
+                     $pos, $col, $desc ? 'D' : 'A', $card, undef, $cond,
+                     $expr, $inactive ? 1 : 0 ];
+    }
+    return _catalog_sth( $dbh, 'statistics_info', \@STATISTICS_INFO, \@out );
+}
+
 sub ping
 {
     my($dbh) = @_;
@@ -681,6 +960,52 @@ Supported by the driver as proposed by DBI.
 This driver supports the ping-method, which can be used to check the 
 validity of a database-handle. This is especially required by
 C<Apache::DBI>.
+
+=item B<column_info>
+
+  $sth = $dbh->column_info(undef, undef, $table_pattern, $column_pattern);
+
+Supported as proposed by DBI (since 1.46), for tables and views. Table and
+column names are C<LIKE> patterns (C<%>, C<_>, escape character C<\>)
+matched against the names as stored: unquoted identifiers are upper case.
+Catalog and schema are ignored and returned as C<undef>.
+
+C<DATA_TYPE> uses the same codes as the C<TYPE> statement attribute with
+L</ib_dbi_metadata>; C<COLUMN_SIZE> is the declared precision of
+NUMERIC/DECIMAL columns and the length in characters of CHAR/VARCHAR
+columns (C<CHAR_OCTET_LENGTH> is the length in bytes). C<COLUMN_DEF> is
+the default as SQL text (column default, else domain default),
+C<REMARKS> the column comment. Of the extra SQL/CLI columns,
+C<CHAR_SET_NAME>, C<COLLATION_NAME> and C<DOMAIN_NAME> (for user-defined
+domains) are filled in. Driver-specific columns: C<IB_COMPUTED_SOURCE>
+(the expression of a C<COMPUTED BY> column) and C<IB_IDENTITY>
+(C<'BY DEFAULT'> or C<'ALWAYS'> for identity columns, Firebird 3.0+).
+
+=item B<foreign_key_info>
+
+  $sth = $dbh->foreign_key_info(undef, undef, $uk_table,
+                                undef, undef, $fk_table);
+
+Supported as proposed by DBI (since 1.46), with the SQL/CLI column names
+(C<UK_TABLE_NAME>, C<FK_TABLE_NAME>, ...). Give the referenced table, the
+referencing table or both; names are exact, not patterns.
+C<UPDATE_RULE> / C<DELETE_RULE> are 0 (CASCADE), 1 (RESTRICT; Firebird's
+default), 2 (SET NULL), 3 (NO ACTION) or 4 (SET DEFAULT); C<DEFERABILITY>
+is always 7 (not deferrable).
+
+=item B<statistics_info>
+
+  $sth = $dbh->statistics_info(undef, undef, $table, $unique_only, $quick);
+
+Supported as proposed by DBI (since 1.46). Without C<$quick> the first row
+(C<TYPE> C<'table'>) has the row count in C<CARDINALITY>, which runs
+C<SELECT COUNT(*)> on the table. Index rows have C<TYPE> C<'btree'>,
+C<ASC_OR_DESC> C<'A'> or C<'D'> and a C<CARDINALITY> estimated from the
+index selectivity (updated by C<SET STATISTICS INDEX>). C<FILTER_CONDITION>
+is the condition of a partial index (Firebird 5.0+). Driver-specific
+columns: C<IB_EXPRESSION> (the expression of an expression index, which
+has one row with C<COLUMN_NAME> C<undef>) and C<IB_INACTIVE> (1 for an
+inactive index).
 
 =item B<primary_key_info>
 
