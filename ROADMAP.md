@@ -39,7 +39,8 @@ plain SQL and already work. This list is about what the *driver* has to do.
 - [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
       available right after `prepare`, not only after `execute`, 1.44
 - [x] `column_info`, `foreign_key_info`, `statistics_info`, 1.47
-- [ ] `last_insert_id` for identity columns *(FB3)* (via `RETURNING`)
+- [x] `last_insert_id` for identity columns *(FB3)*, from `INSERT ... RETURNING`;
+      opt-in `ib_auto_returning` adds the `RETURNING` to plain INSERTs, 1.48
 - [ ] Column and alias names longer than 31 bytes *(FB4: 63 characters)*:
       the legacy XSQLDA API truncates them. Needs the OO API
       (`IMessageMetadata`), see section 6.

@@ -59,6 +59,7 @@ t/96-boolean.t
 t/97-db-triggers.t
 t/98-int128-decfloat.t
 t/dbi-catalog_info.t
+t/dbi-last_insert_id.t
 t/dbi-primary_key_info.t
 t/dbi-rowcount.t
 t/dbi-table_info.t

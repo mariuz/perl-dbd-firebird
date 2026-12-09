@@ -484,6 +484,154 @@ done:
     return result > 0 ? result : -1;
 }
 
+/*
+ * Name of the identity column of a table (Firebird 3.0+), or undef.
+ * Same transaction handling as ib_declared_precision: nothing is committed
+ * and open cursors are not affected. Errors (e.g. Firebird 2.5, which has
+ * no RDB$IDENTITY_TYPE) give undef and are not reported.
+ */
+SV *dbd_db_identity_column(imp_dbh_t *imp_dbh, const char *table, STRLEN len)
+{
+    static char tpb[] = { isc_tpb_version3, isc_tpb_read,
+                          isc_tpb_read_committed, isc_tpb_rec_version,
+                          isc_tpb_nowait };
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_tr_handle tr = imp_dbh->tr;
+    isc_stmt_handle stmt = 0;
+    int own_tr = 0;
+    SV *result = &PL_sv_undef;
+    char buf[sizeof(short) + 260];      /* VARCHAR(63) in up to 4 bytes/char */
+    short ind = 0;
+    XSQLDA out_da;
+    XSQLDA *out = &out_da;
+    SV *sql;
+
+    if (!imp_dbh->db || len == 0)
+        return newSV(0);
+
+    sql = newSVpvs("SELECT TRIM(RDB$FIELD_NAME) FROM RDB$RELATION_FIELDS"
+                   " WHERE RDB$IDENTITY_TYPE IS NOT NULL"
+                   " AND RDB$RELATION_NAME = ");
+    ib_sv_cat_literal(sql, table, (int) len);
+
+    memset(&out_da, 0, sizeof(out_da));
+    out->version = SQLDA_OK_VERSION;
+    out->sqln = 1;
+
+    if (!tr)
+    {
+        isc_start_transaction(status, &tr, 1, &(imp_dbh->db),
+                              (unsigned short) sizeof(tpb), tpb);
+        if (status[0] == 1 && status[1])
+            goto done;
+        own_tr = 1;
+    }
+
+    isc_dsql_alloc_statement2(status, &(imp_dbh->db), &stmt);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    isc_dsql_prepare(status, &tr, &stmt, 0, SvPV_nolen(sql),
+                     imp_dbh->sqldialect, out);
+    if ((status[0] == 1 && status[1]) || out->sqld != 1)
+        goto done;
+
+    out->sqlvar[0].sqltype = SQL_VARYING | 1;
+    out->sqlvar[0].sqllen = (short) (sizeof(buf) - sizeof(short));
+    out->sqlvar[0].sqldata = buf;
+    out->sqlvar[0].sqlind = &ind;
+
+    isc_dsql_execute(status, &tr, &stmt, 1, NULL);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    if (isc_dsql_fetch(status, &stmt, 1, out) == 0 && ind == 0)
+    {
+        short l = *(short *) buf;
+        if (l > 0 && l <= (short) (sizeof(buf) - sizeof(short)))
+            result = newSVpvn(buf + sizeof(short), l);
+    }
+
+done:
+    if (stmt)
+        isc_dsql_free_statement(status, &stmt, DSQL_drop);
+    if (own_tr)
+        isc_commit_transaction(status, &tr);
+    SvREFCNT_dec(sql);
+
+    return result == &PL_sv_undef ? newSV(0) : result;
+}
+
+/* first keyword of a statement is one of the DML verbs */
+static int ib_is_dml_text(const char *s)
+{
+    static const char *verbs[] = { "INSERT", "UPDATE", "DELETE", "MERGE", NULL };
+    int i;
+
+    while (*s && isSPACE(*s))
+        s++;
+    for (i = 0; verbs[i]; i++)
+    {
+        const char *v = verbs[i], *p = s;
+        while (*v && *p && toUPPER(*p) == *v)
+            v++, p++;
+        if (!*v && !isALNUM(*p))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * After an INSERT/UPDATE/DELETE/MERGE ... RETURNING: remember the integer
+ * columns of the returned row as [table, column, value] for last_insert_id.
+ */
+static void ib_keep_returning(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
+{
+    AV *rows = newAV();
+    int i;
+
+    for (i = 0; i < imp_sth->out_sqlda->sqld; i++)
+    {
+        const XSQLVAR *d = OUT_DESC_P(imp_sth, i);
+        const XSQLVAR *v = &imp_sth->out_sqlda->sqlvar[i];
+        int t = d->sqltype & ~1;
+        SV *value;
+        AV *row;
+
+        if (d->sqlscale != 0 || d->relname_length <= 0 || d->sqlname_length <= 0)
+            continue;
+
+        if ((v->sqltype & 1) && v->sqlind && *v->sqlind == -1)
+            value = newSV(0);
+        else if (t == SQL_SHORT)
+            value = newSViv(*(ISC_SHORT *) v->sqldata);
+        else if (t == SQL_LONG)
+            value = newSViv(*(ISC_LONG *) v->sqldata);
+#ifdef SQL_INT64
+        else if (t == SQL_INT64)
+        {
+            char s[24];
+            snprintf(s, sizeof(s), "%lld", (long long) *(ISC_INT64 *) v->sqldata);
+            value = newSVpv(s, 0);
+        }
+#endif
+        else if (t == SQL_INT128 && (v->sqltype & ~1) == SQL_VARYING)
+            value = newSVpvn(v->sqldata + sizeof(short), *(short *) v->sqldata);
+        else
+            continue;
+
+        row = newAV();
+        av_push(row, newSVpvn(d->relname, d->relname_length));
+        av_push(row, newSVpvn(d->sqlname, d->sqlname_length));
+        av_push(row, value);
+        av_push(rows, newRV_noinc((SV *) row));
+    }
+
+    if (imp_dbh->last_returning)
+        SvREFCNT_dec(imp_dbh->last_returning);
+    imp_dbh->last_returning = newRV_noinc((SV *) rows);
+}
+
 
 static int ib2sql_type(int ibtype)
 {
@@ -612,6 +760,8 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     imp_dbh->ib_enable_utf8 = FALSE;
     imp_dbh->ib_bignum = FALSE;
     imp_dbh->ib_dbi_metadata = FALSE;
+    imp_dbh->ib_auto_returning = FALSE;
+    imp_dbh->last_returning = NULL;
 
     /* default date/time formats
        +     *
@@ -889,6 +1039,11 @@ int dbd_db_disconnect(SV *dbh, imp_dbh_t *imp_dbh)
     FREE_SETNULL(imp_dbh->timeformat);
     FREE_SETNULL(imp_dbh->timestampformat);
     FREE_SETNULL(imp_dbh->charset_bytes_per_char);
+    if (imp_dbh->last_returning)
+    {
+        SvREFCNT_dec(imp_dbh->last_returning);
+        imp_dbh->last_returning = NULL;
+    }
 
     /* detach database */
     isc_detach_database(status, &(imp_dbh->db));
@@ -1027,6 +1182,10 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
         imp_dbh->ib_dbi_metadata = on ? TRUE : FALSE;
         return TRUE;
     }
+    else if ((kl==17) && strEQ(key, "ib_auto_returning")) {
+        imp_dbh->ib_auto_returning = on ? TRUE : FALSE;
+        return TRUE;
+    }
     else if ((kl==11) && strEQ(key, "ib_time_all"))
         set_frmts = 1;
 
@@ -1071,6 +1230,11 @@ SV *dbd_db_FETCH_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv)
         result = boolSV(imp_dbh->ib_bignum);
     else if ((kl==15) && strEQ(key, "ib_dbi_metadata"))
         result = boolSV(imp_dbh->ib_dbi_metadata);
+    else if ((kl==17) && strEQ(key, "ib_auto_returning"))
+        result = boolSV(imp_dbh->ib_auto_returning);
+    else if ((kl==17) && strEQ(key, "ib_last_returning"))
+        result = imp_dbh->last_returning
+               ? newRV_inc(SvRV(imp_dbh->last_returning)) : newSV(0);
     else if ((kl==13) && strEQ(key, "ib_dateformat"))
         result = newSVpvn(imp_dbh->dateformat, strlen(imp_dbh->dateformat));
     else if ((kl==13) && strEQ(key, "ib_timeformat"))
@@ -1185,6 +1349,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->out_desc    = NULL;
     imp_sth->in_desc     = NULL;
     imp_sth->cursor_name = NULL;
+    imp_sth->dml_returning  = FALSE;
+    imp_sth->auto_returning = FALSE;
 
     imp_sth->dateformat      = NULL;
     imp_sth->timestampformat = NULL;
@@ -1214,6 +1380,11 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
 
         if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_timeformat", 13)) != NULL)
             IB_SQLtimeformat(sth, imp_sth->timeformat, *svp);
+
+        /* set by DBD::Firebird::db::prepare when it added the RETURNING */
+        if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_auto_returning", 17)) != NULL
+            && SvTRUE(*svp))
+            imp_sth->auto_returning = TRUE;
     }
 
 
@@ -1335,6 +1506,15 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
             break;
     }
 
+    /* INSERT/UPDATE/DELETE/MERGE ... RETURNING of one row is executed like a
+       procedure (isc_dsql_execute2); the row is kept for last_insert_id */
+    imp_sth->dml_returning =
+        imp_sth->type == isc_info_sql_stmt_exec_procedure && ib_is_dml_text(statement);
+    if (!imp_sth->dml_returning)
+        imp_sth->auto_returning = FALSE;
+    if (imp_sth->auto_returning)
+        count_item = isc_info_req_insert_count;   /* behaves like the INSERT */
+
     imp_sth->count_item = count_item;
 
     /* scan statement for '?', ':1' and/or ':foo' style placeholders    */
@@ -1424,7 +1604,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
 
     /* the columns are described already: make NUM_OF_FIELDS, NAME, TYPE,
        PRECISION, SCALE and NULLABLE available right after prepare */
-    DBIc_NUM_FIELDS(imp_sth) = imp_sth->out_sqlda ? imp_sth->out_sqlda->sqld : 0;
+    DBIc_NUM_FIELDS(imp_sth) = (imp_sth->out_sqlda && !imp_sth->auto_returning)
+                               ? imp_sth->out_sqlda->sqld : 0;
 
     /* tell DBI that we have a real statement handle now */
     DBIc_IMPSET_on(imp_sth);
@@ -1542,10 +1723,19 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
         if (ib_error_check(sth, status))
         {
             ib_cleanup_st_execute(imp_sth);
+
+            /* as for a plain INSERT: end the transaction under AutoCommit */
+            if (imp_sth->auto_returning
+                && DBIc_has(imp_dbh, DBIcf_AutoCommit) && imp_dbh->tr)
+                ib_commit_transaction(sth, imp_dbh);
+
             return result;
         }
 
         DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_st_execute: isc_dsql_execute2 succeed.\n"));
+
+        if (imp_sth->dml_returning && imp_sth->out_sqlda)
+            ib_keep_returning(imp_dbh, imp_sth);
 
         result = row_count = imp_sth->affected = 0;
     }
@@ -1573,6 +1763,13 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
         }
 
         DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_st_execute: isc_dsql_execute succeed.\n"));
+
+        /* an INSERT without RETURNING: no id to report any more */
+        if (imp_sth->type == isc_info_sql_stmt_insert && imp_dbh->last_returning)
+        {
+            SvREFCNT_dec(imp_dbh->last_returning);
+            imp_dbh->last_returning = NULL;
+        }
     }
 
     if (imp_sth->count_item)
@@ -1595,9 +1792,10 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
      * or within finish()
      */
     if (DBIc_has(imp_dbh, DBIcf_AutoCommit)
-        && imp_sth->type != isc_info_sql_stmt_select
-        && imp_sth->type != isc_info_sql_stmt_select_for_upd
-        && imp_sth->type != isc_info_sql_stmt_exec_procedure)
+        && ((imp_sth->type != isc_info_sql_stmt_select
+             && imp_sth->type != isc_info_sql_stmt_select_for_upd
+             && imp_sth->type != isc_info_sql_stmt_exec_procedure)
+            || imp_sth->auto_returning))
     {
         DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_st_execute: calling ib_commit_transaction..\n"));
 
@@ -1627,6 +1825,8 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
         case isc_info_sql_stmt_select:
         case isc_info_sql_stmt_select_for_upd:
         case isc_info_sql_stmt_exec_procedure:
+            if (imp_sth->auto_returning)
+                break;      /* no row for the caller: like a plain INSERT */
             DBIc_NUM_FIELDS(imp_sth) = (imp_sth->out_sqlda)?
                                         imp_sth->out_sqlda->sqld: 0;
             DBIc_ACTIVE_on(imp_sth);
