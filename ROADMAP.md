@@ -28,9 +28,14 @@ plain SQL and already work. This list is about what the *driver* has to do.
 
 ## 2. Statement metadata and DBI conformance
 
-- [ ] `PRECISION` returns the byte length and `SCALE` is negative
+- [x] `PRECISION` returns the byte length and `SCALE` is negative
       (Firebird's `sqlscale`); DBI expects digits and a non-negative scale.
-      Needs a compatibility switch, as applications may rely on the old values.
+      Opt-in switch `ib_dbi_metadata => 1` (also standard `TYPE` codes for
+      NUMERIC/DECIMAL, date/time and BLOB), 1.45
+- [ ] Make `ib_dbi_metadata` the default in a future major version
+- [ ] Declared precision of NUMERIC/DECIMAL columns (only the storage type's
+      maximum is known from the statement description; the declared value is
+      in `RDB$FIELDS.RDB$FIELD_PRECISION`)
 - [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
       available right after `prepare`, not only after `execute`, 1.44
 - [ ] `column_info`, `foreign_key_info`, `statistics_info`

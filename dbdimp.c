@@ -255,6 +255,126 @@ int ib_error_check(SV *h, ISC_STATUS *status)
 }
 
 
+/*
+ * ib_dbi_metadata: TYPE, PRECISION and SCALE as DBI defines them, from the
+ * server's description of a column (before any coercion, see OUT_DESC).
+ * NUMERIC/DECIMAL are stored as SMALLINT/INTEGER/BIGINT/INT128 with
+ * sqlsubtype 1 (NUMERIC) or 2 (DECIMAL) and a negative sqlscale; the
+ * declared precision is not part of the description, so PRECISION is the
+ * largest precision the storage type allows.
+ */
+static int ib2sql_type(int ibtype);
+
+static int ib_is_exact_numeric(const XSQLVAR *var)
+{
+    return var->sqlsubtype == 1 || var->sqlsubtype == 2 || var->sqlscale < 0;
+}
+
+static int ib_dbi_type(const XSQLVAR *var)
+{
+    int t = var->sqltype & ~1;
+
+    switch (t)
+    {
+        case SQL_SHORT:
+        case SQL_LONG:
+#ifdef SQL_INT64
+        case SQL_INT64:
+#endif
+        case SQL_INT128:
+            if (var->sqlsubtype == 2)
+                return DBI_SQL_DECIMAL;
+            if (var->sqlsubtype == 1 || var->sqlscale < 0)
+                return DBI_SQL_NUMERIC;
+            break;
+
+        case SQL_DOUBLE:    /* dialect 1 NUMERIC/DECIMAL */
+            if (var->sqlscale < 0)
+                return var->sqlsubtype == 2 ? DBI_SQL_DECIMAL : DBI_SQL_NUMERIC;
+            break;
+
+        case SQL_TYPE_DATE:
+            return DBI_SQL_TYPE_DATE;
+        case SQL_TYPE_TIME:
+            return DBI_SQL_TYPE_TIME;
+        case SQL_TIMESTAMP:
+            return DBI_SQL_TYPE_TIMESTAMP;
+        case SQL_TIME_TZ:
+        case SQL_TIME_TZ_EX:
+            return DBI_SQL_TYPE_TIME_TZ;
+        case SQL_TIMESTAMP_TZ:
+        case SQL_TIMESTAMP_TZ_EX:
+            return DBI_SQL_TYPE_TIMESTAMP_TZ;
+
+        case SQL_BLOB:
+            return var->sqlsubtype == 1 ? DBI_SQL_LONGVARCHAR : DBI_SQL_LONGVARBINARY;
+    }
+    return ib2sql_type(var->sqltype);
+}
+
+/* returns -1 for "not applicable" (undef) */
+static int ib_dbi_precision(const XSQLVAR *var)
+{
+    int numeric = ib_is_exact_numeric(var);
+
+    switch (var->sqltype & ~1)
+    {
+        case SQL_SHORT:  return numeric ? 4 : 5;
+        case SQL_LONG:   return numeric ? 9 : 10;
+#ifdef SQL_INT64
+        case SQL_INT64:  return numeric ? 18 : 19;
+#endif
+        case SQL_INT128: return numeric ? 38 : 39;
+        case SQL_FLOAT:  return 7;
+        case SQL_DOUBLE: return 15;
+        case SQL_DEC16:  return 16;
+        case SQL_DEC34:  return 34;
+#ifdef SQL_BOOLEAN
+        case SQL_BOOLEAN: return 1;
+#endif
+        case SQL_TEXT:
+        case SQL_VARYING:
+            return var->sqllen;         /* octets, as DBI specifies */
+        case SQL_BLOB:   return 2147483647;
+        case SQL_TYPE_DATE: return 10;  /* YYYY-MM-DD */
+        case SQL_TYPE_TIME: return 13;  /* HH:MM:SS.ffff */
+        case SQL_TIMESTAMP: return 24;  /* YYYY-MM-DD HH:MM:SS.ffff */
+        case SQL_TIME_TZ:
+        case SQL_TIME_TZ_EX:
+            return 21;                  /* as in type_info */
+        case SQL_TIMESTAMP_TZ:
+        case SQL_TIMESTAMP_TZ_EX:
+            return 32;
+    }
+    return -1;
+}
+
+/* returns -1 for "not applicable" (undef) */
+static int ib_dbi_scale(const XSQLVAR *var)
+{
+    switch (var->sqltype & ~1)
+    {
+        case SQL_SHORT:
+        case SQL_LONG:
+#ifdef SQL_INT64
+        case SQL_INT64:
+#endif
+        case SQL_INT128:
+            return -var->sqlscale;
+        case SQL_DOUBLE:
+            return var->sqlscale < 0 ? -var->sqlscale : -1;
+        case SQL_TYPE_TIME:
+        case SQL_TIMESTAMP:
+        case SQL_TIME_TZ:
+        case SQL_TIME_TZ_EX:
+        case SQL_TIMESTAMP_TZ:
+        case SQL_TIMESTAMP_TZ_EX:
+            return 4;                   /* fractional seconds digits */
+    }
+    return -1;
+}
+
+
 static int ib2sql_type(int ibtype)
 {
     /* Firebird Internal (not external) types */
@@ -381,6 +501,7 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
 
     imp_dbh->ib_enable_utf8 = FALSE;
     imp_dbh->ib_bignum = FALSE;
+    imp_dbh->ib_dbi_metadata = FALSE;
 
     /* default date/time formats
        +     *
@@ -792,6 +913,10 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
         imp_dbh->ib_bignum = on ? TRUE : FALSE;
         return TRUE;
     }
+    else if ((kl==15) && strEQ(key, "ib_dbi_metadata")) {
+        imp_dbh->ib_dbi_metadata = on ? TRUE : FALSE;
+        return TRUE;
+    }
     else if ((kl==11) && strEQ(key, "ib_time_all"))
         set_frmts = 1;
 
@@ -834,6 +959,8 @@ SV *dbd_db_FETCH_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv)
         result = boolSV(imp_dbh->ib_enable_utf8);
     else if ((kl==9) && strEQ(key, "ib_bignum"))
         result = boolSV(imp_dbh->ib_bignum);
+    else if ((kl==15) && strEQ(key, "ib_dbi_metadata"))
+        result = boolSV(imp_dbh->ib_dbi_metadata);
     else if ((kl==13) && strEQ(key, "ib_dateformat"))
         result = newSVpvn(imp_dbh->dateformat, strlen(imp_dbh->dateformat));
     else if ((kl==13) && strEQ(key, "ib_timeformat"))
@@ -2295,6 +2422,8 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
     SV      *result = NULL;
     /* Default to caching results for DBI dispatch quick_FETCH  */
     int cacheit = TRUE;
+    D_imp_dbh_from_sth;
+    int dbi_meta = imp_dbh->ib_dbi_metadata;
 
     DBI_TRACE_imp_xxh(imp_sth, 2, (DBIc_LOGPIO(imp_sth), "dbd_st_FETCH - %s\n", key));
 
@@ -2317,8 +2446,9 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         av = newAV();
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
-            av_store(av, i,
-                     newSViv(ib2sql_type(OUT_DESC(imp_sth, i).sqltype)));
+            av_store(av, i, newSViv(dbi_meta
+                     ? ib_dbi_type(OUT_DESC_P(imp_sth, i))
+                     : ib2sql_type(OUT_DESC(imp_sth, i).sqltype)));
     }
     /**************************************************************************/
     else if (kl==5 && strEQ(key, "SCALE"))
@@ -2331,7 +2461,15 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         av = newAV();
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
-            av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqlscale));
+        {
+            if (dbi_meta)
+            {
+                int s = ib_dbi_scale(OUT_DESC_P(imp_sth, i));
+                av_store(av, i, s < 0 ? newSV(0) : newSViv(s));
+            }
+            else
+                av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqlscale));
+        }
 
     }
     /**************************************************************************/
@@ -2345,7 +2483,15 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         av = newAV();
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
-            av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqllen));
+        {
+            if (dbi_meta)
+            {
+                int p = ib_dbi_precision(OUT_DESC_P(imp_sth, i));
+                av_store(av, i, p < 0 ? newSV(0) : newSViv(p));
+            }
+            else
+                av_store(av, i, newSViv(OUT_DESC(imp_sth, i).sqllen));
+        }
     }
     /**************************************************************************/
     else if (kl==4 && strEQ(key, "NAME"))
