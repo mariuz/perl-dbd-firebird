@@ -41,6 +41,10 @@ my @cols = (
     [ N9  => 'NUMERIC(9,3)',          SQL_NUMERIC,       9,  3 ],
     [ N18 => 'NUMERIC(18,4)',         SQL_NUMERIC,       18, 4 ],
     [ D18 => 'DECIMAL(18,2)',         SQL_DECIMAL,       18, 2 ],
+    # declared precision below the storage type's maximum (RDB$FIELDS)
+    [ N52 => 'NUMERIC(5,2)',          SQL_NUMERIC,       5,  2 ],
+    [ D31 => 'DECIMAL(3,1)',          SQL_DECIMAL,       3,  1 ],
+    [ N12 => 'NUMERIC(12,3)',         SQL_NUMERIC,       12, 3 ],
     [ F   => 'FLOAT',                 SQL_FLOAT,         7,  undef ],
     [ DP  => 'DOUBLE PRECISION',      SQL_DOUBLE,        15, undef ],
     [ C   => 'CHAR(10)',              SQL_CHAR,          'octets', undef ],
@@ -58,6 +62,7 @@ if ( $major >= 4 ) {
       [ I128 => 'INT128',                   SQL_DECIMAL, 39, 0 ],
       [ N38  => 'NUMERIC(38,6)',            SQL_NUMERIC, 38, 6 ],
       [ D38  => 'DECIMAL(38,0)',            SQL_DECIMAL, 38, 0 ],
+      [ N20  => 'NUMERIC(20,2)',            SQL_NUMERIC, 20, 2 ],
       [ DF16 => 'DECFLOAT(16)',             SQL_DECIMAL, 16, undef ],
       [ DF34 => 'DECFLOAT(34)',             SQL_DECIMAL, 34, undef ],
       [ TMZ  => 'TIME WITH TIME ZONE',      SQL_TYPE_TIME_WITH_TIMEZONE,      21, 4 ],
@@ -112,7 +117,69 @@ ok( $dbh->{ib_dbi_metadata}, 'ib_dbi_metadata switched on' );
         "SELECT CAST(1.5 AS NUMERIC(5,1)), CAST(1 AS INTEGER), 'abc' FROM RDB\$DATABASE");
     is_deeply( $sth->{TYPE}, [ SQL_NUMERIC, SQL_INTEGER, SQL_CHAR ], 'expression TYPE' );
     is_deeply( $sth->{SCALE}, [ 1, 0, undef ], 'expression SCALE' );
+    # an expression has no declared precision: storage maximum
+    is( $sth->{PRECISION}[0], 9, 'expression NUMERIC(5,1): PRECISION 9 (storage maximum)' );
 }
+
+# ------- declared precision: aliases, views, domains, procedures ------------ #
+
+my $view   = "V_$table";
+my $proc   = "P_$table";
+my $domain = "DM_$table";
+ok( $dbh->do("CREATE DOMAIN $domain AS NUMERIC(6,2)"), 'CREATE DOMAIN' );
+ok( $dbh->do("ALTER TABLE $table ADD DM $domain"), 'column of the domain' );
+ok( $dbh->do("CREATE VIEW $view (VN, VE) AS SELECT N52, N52 * 2 FROM $table"), 'CREATE VIEW' );
+ok( $dbh->do(<<"SQL"), 'CREATE PROCEDURE' );
+CREATE PROCEDURE $proc RETURNS (PN NUMERIC(7,3)) AS
+BEGIN
+  PN = 1.5;
+  SUSPEND;
+END
+SQL
+
+{
+    my $sth = $dbh->prepare("SELECT N52 AS X, T.D31, DM FROM $table T");
+    is_deeply( $sth->{PRECISION}, [ 5, 3, 6 ], 'alias, table alias and domain column' );
+
+    $sth = $dbh->prepare("SELECT VN FROM $view");
+    is( $sth->{PRECISION}[0], 5, 'view column' );
+
+    $sth = $dbh->prepare("SELECT PN FROM $proc");
+    is( $sth->{PRECISION}[0], 7, 'selectable procedure output' );
+    is( $sth->{SCALE}[0],     3, '... SCALE' );
+}
+
+# the lookup must not disturb an open cursor (AutoCommit on)
+{
+    ok( $dbh->{AutoCommit}, 'AutoCommit is on' );
+    $dbh->do("INSERT INTO $table (N52) VALUES ($_)") for 1 .. 3;
+    my $sth = $dbh->prepare("SELECT N52 FROM $table ORDER BY N52");
+    $sth->execute;
+    my @rows = $sth->fetchrow_array;
+    is( $sth->{PRECISION}[0], 5, 'PRECISION read while a cursor is open' );
+    while ( my @r = $sth->fetchrow_array ) { push @rows, @r }
+    is( scalar @rows, 3, '... the cursor still returns all rows' );
+    ok( !$sth->err, '... without error' );
+}
+
+# inside the connection's open transaction (AutoCommit off): the lookup
+# uses that transaction and neither commits nor rolls it back
+{
+    $dbh->{AutoCommit} = 0;
+    $dbh->do("INSERT INTO $table (N52) VALUES (99)");
+    my $sth = $dbh->prepare("SELECT D31 FROM $table");
+    is( $sth->{PRECISION}[0], 3, 'PRECISION inside an open transaction' );
+    undef $sth;
+    $dbh->rollback;
+    $dbh->{AutoCommit} = 1;
+    my ($n) = $dbh->selectrow_array("SELECT COUNT(*) FROM $table WHERE N52 = 99");
+    is( $n, 0, '... and the transaction was not committed' );
+}
+
+ok( $dbh->do("DROP PROCEDURE $proc"), 'DROP PROCEDURE' );
+ok( $dbh->do("DROP VIEW $view"),      'DROP VIEW' );
+ok( $dbh->do("ALTER TABLE $table DROP DM"), 'drop domain column' );
+ok( $dbh->do("DROP DOMAIN $domain"),  'DROP DOMAIN' );
 
 # connect attribute
 {

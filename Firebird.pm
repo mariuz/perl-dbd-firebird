@@ -839,10 +839,15 @@ C<SQL_TYPE_TIME_WITH_TIMEZONE> / C<SQL_TYPE_TIMESTAMP_WITH_TIMEZONE>;
 BLOB SUB_TYPE TEXT is C<SQL_LONGVARCHAR> and other BLOBs
 C<SQL_LONGVARBINARY>.
 
-=item * C<PRECISION>: the number of digits for numeric types. Firebird does
-not report the declared precision of NUMERIC/DECIMAL columns, only the
-storage type, so the maximum for that storage is returned: 4 (SMALLINT),
-9 (INTEGER), 18 (BIGINT) or 38 (INT128). Plain SMALLINT, INTEGER, BIGINT
+=item * C<PRECISION>: the number of digits for numeric types. For a
+NUMERIC/DECIMAL column of a table, view or selectable procedure this is
+the declared precision (C<NUMERIC(5,2)> gives 5), read from
+C<RDB$FIELDS> the first time C<PRECISION> is read (since 1.46). The lookup
+runs in the connection's open transaction, or in a short read-only
+transaction of its own; it does not commit anything or disturb open
+cursors. For expressions (C<CAST(x AS NUMERIC(5,1))>, C<a * b>) Firebird
+reports only the storage type, so the maximum for that storage is
+returned: 4 (SMALLINT), 9 (INTEGER), 18 (BIGINT) or 38 (INT128). Plain SMALLINT, INTEGER, BIGINT
 and INT128 give 5, 10, 19 and 39, FLOAT 7, DOUBLE PRECISION 15, DECFLOAT
 16 or 34. CHAR and VARCHAR give their length in bytes (as DBI specifies),
 BLOBs 2147483647, DATE 10, TIME 13, TIMESTAMP 24.

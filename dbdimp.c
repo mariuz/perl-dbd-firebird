@@ -260,8 +260,9 @@ int ib_error_check(SV *h, ISC_STATUS *status)
  * server's description of a column (before any coercion, see OUT_DESC).
  * NUMERIC/DECIMAL are stored as SMALLINT/INTEGER/BIGINT/INT128 with
  * sqlsubtype 1 (NUMERIC) or 2 (DECIMAL) and a negative sqlscale; the
- * declared precision is not part of the description, so PRECISION is the
- * largest precision the storage type allows.
+ * declared precision is not part of the description: it is looked up in
+ * the system tables for table/view/procedure columns (ib_declared_precision),
+ * otherwise PRECISION is the largest precision the storage type allows.
  */
 static int ib2sql_type(int ibtype);
 
@@ -372,6 +373,115 @@ static int ib_dbi_scale(const XSQLVAR *var)
             return 4;                   /* fractional seconds digits */
     }
     return -1;
+}
+
+/* append a name as an SQL string literal ('' for each quote) */
+static void ib_sv_cat_literal(SV *sql, const char *s, int len)
+{
+    int i;
+
+    sv_catpvs(sql, "'");
+    for (i = 0; i < len; i++)
+    {
+        if (s[i] == '\'')
+            sv_catpvs(sql, "'");
+        sv_catpvn(sql, s + i, 1);
+    }
+    sv_catpvs(sql, "'");
+}
+
+/*
+ * Declared precision of a NUMERIC/DECIMAL select-list item that comes
+ * straight from a table, view or selectable procedure column, read from
+ * RDB$FIELDS.RDB$FIELD_PRECISION. Runs in the connection's transaction when
+ * one is active (so uncommitted DDL is visible and nothing is committed),
+ * otherwise in a short read-only transaction of its own, never through the
+ * DBI layer: AutoCommit and open cursors are not affected.
+ * Returns -1 when unknown (expression, no match, more than one different
+ * match, any error); errors are not reported.
+ */
+static int ib_declared_precision(imp_dbh_t *imp_dbh, const XSQLVAR *var)
+{
+    static char tpb[] = { isc_tpb_version3, isc_tpb_read,
+                          isc_tpb_read_committed, isc_tpb_rec_version,
+                          isc_tpb_nowait };
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_tr_handle tr = imp_dbh->tr;
+    isc_stmt_handle stmt = 0;
+    int own_tr = 0;
+    int result = -1;
+    ISC_SHORT prec = 0;
+    ISC_SHORT ind = 0;
+    XSQLDA out_da;                  /* room for one XSQLVAR */
+    XSQLDA *out = &out_da;
+    SV *sql;
+
+    if (var->relname_length <= 0 || var->sqlname_length <= 0 || !imp_dbh->db)
+        return -1;
+
+    sql = newSVpvs("SELECT F.RDB$FIELD_PRECISION FROM RDB$RELATION_FIELDS RF"
+                   " JOIN RDB$FIELDS F ON F.RDB$FIELD_NAME = RF.RDB$FIELD_SOURCE"
+                   " WHERE RF.RDB$RELATION_NAME = ");
+    ib_sv_cat_literal(sql, var->relname, var->relname_length);
+    sv_catpvs(sql, " AND RF.RDB$FIELD_NAME = ");
+    ib_sv_cat_literal(sql, var->sqlname, var->sqlname_length);
+    sv_catpvs(sql, " UNION ALL SELECT F.RDB$FIELD_PRECISION"
+                   " FROM RDB$PROCEDURE_PARAMETERS PP"
+                   " JOIN RDB$FIELDS F ON F.RDB$FIELD_NAME = PP.RDB$FIELD_SOURCE"
+                   " WHERE PP.RDB$PARAMETER_TYPE = 1 AND PP.RDB$PROCEDURE_NAME = ");
+    ib_sv_cat_literal(sql, var->relname, var->relname_length);
+    sv_catpvs(sql, " AND PP.RDB$PARAMETER_NAME = ");
+    ib_sv_cat_literal(sql, var->sqlname, var->sqlname_length);
+
+    memset(&out_da, 0, sizeof(out_da));
+    out->version = SQLDA_OK_VERSION;
+    out->sqln = 1;
+
+    if (!tr)
+    {
+        isc_start_transaction(status, &tr, 1, &(imp_dbh->db),
+                              (unsigned short) sizeof(tpb), tpb);
+        if (status[0] == 1 && status[1])
+            goto done;
+        own_tr = 1;
+    }
+
+    isc_dsql_alloc_statement2(status, &(imp_dbh->db), &stmt);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    isc_dsql_prepare(status, &tr, &stmt, 0, SvPV_nolen(sql),
+                     imp_dbh->sqldialect, out);
+    if ((status[0] == 1 && status[1]) || out->sqld != 1)
+        goto done;
+
+    out->sqlvar[0].sqltype = SQL_SHORT | 1;
+    out->sqlvar[0].sqlscale = 0;
+    out->sqlvar[0].sqldata = (char *)&prec;
+    out->sqlvar[0].sqlind = &ind;
+
+    isc_dsql_execute(status, &tr, &stmt, 1, NULL);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    while (isc_dsql_fetch(status, &stmt, 1, out) == 0)
+    {
+        if (ind != 0 || prec <= 0 || (result > 0 && result != prec))
+        {
+            result = -2;            /* unknown or ambiguous */
+            break;
+        }
+        result = prec;
+    }
+
+done:
+    if (stmt)
+        isc_dsql_free_statement(status, &stmt, DSQL_drop);
+    if (own_tr)
+        isc_commit_transaction(status, &tr);
+    SvREFCNT_dec(sql);
+
+    return result > 0 ? result : -1;
 }
 
 
@@ -2486,7 +2596,20 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         {
             if (dbi_meta)
             {
-                int p = ib_dbi_precision(OUT_DESC_P(imp_sth, i));
+                const XSQLVAR *d = OUT_DESC_P(imp_sth, i);
+                int p = ib_dbi_precision(d);
+                int t = d->sqltype & ~1;
+
+                if (ib_is_exact_numeric(d) && (t == SQL_SHORT || t == SQL_LONG
+#ifdef SQL_INT64
+                    || t == SQL_INT64
+#endif
+                    || t == SQL_INT128 || t == SQL_DOUBLE))
+                {
+                    int declared = ib_declared_precision(imp_dbh, d);
+                    if (declared > 0)
+                        p = declared;
+                }
                 av_store(av, i, p < 0 ? newSV(0) : newSViv(p));
             }
             else

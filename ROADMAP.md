@@ -33,9 +33,9 @@ plain SQL and already work. This list is about what the *driver* has to do.
       Opt-in switch `ib_dbi_metadata => 1` (also standard `TYPE` codes for
       NUMERIC/DECIMAL, date/time and BLOB), 1.45
 - [ ] Make `ib_dbi_metadata` the default in a future major version
-- [ ] Declared precision of NUMERIC/DECIMAL columns (only the storage type's
-      maximum is known from the statement description; the declared value is
-      in `RDB$FIELDS.RDB$FIELD_PRECISION`)
+- [x] Declared precision of NUMERIC/DECIMAL columns with `ib_dbi_metadata`,
+      looked up in `RDB$FIELDS.RDB$FIELD_PRECISION` for table, view and
+      procedure columns (expressions still report the storage maximum), 1.46
 - [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
       available right after `prepare`, not only after `execute`, 1.44
 - [ ] `column_info`, `foreign_key_info`, `statistics_info`
