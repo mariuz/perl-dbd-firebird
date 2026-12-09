@@ -31,8 +31,8 @@ plain SQL and already work. This list is about what the *driver* has to do.
 - [ ] `PRECISION` returns the byte length and `SCALE` is negative
       (Firebird's `sqlscale`); DBI expects digits and a non-negative scale.
       Needs a compatibility switch, as applications may rely on the old values.
-- [ ] `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE` should be available
-      right after `prepare`, not only after `execute`
+- [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
+      available right after `prepare`, not only after `execute`, 1.44
 - [ ] `column_info`, `foreign_key_info`, `statistics_info`
       (`table_info` and `primary_key_info` exist)
 - [ ] `last_insert_id` for identity columns *(FB3)* (via `RETURNING`)
