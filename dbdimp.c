@@ -1185,6 +1185,10 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
 
     DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_st_prepare: sth inserted into linked list.\n"));
 
+    /* the columns are described already: make NUM_OF_FIELDS, NAME, TYPE,
+       PRECISION, SCALE and NULLABLE available right after prepare */
+    DBIc_NUM_FIELDS(imp_sth) = imp_sth->out_sqlda ? imp_sth->out_sqlda->sqld : 0;
+
     /* tell DBI that we have a real statement handle now */
     DBIc_IMPSET_on(imp_sth);
     return TRUE;

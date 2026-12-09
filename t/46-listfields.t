@@ -27,9 +27,6 @@ if ($error_str) {
 unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
-else {
-    plan tests => 15;
-}
 
 ok($dbh, 'Connected to the database');
 
@@ -56,22 +53,57 @@ DEF
 ok($dbh->do($def), "CREATE TABLE $table");
 
 my $sql_sele = qq{SELECT * FROM $table};
-ok( my $cursor = $dbh->prepare($sql_sele), 'PREPARE SELECT' );
-ok($cursor->execute, 'EXECUTE SELECT');
 
-my ($types, $names, $fields, $nullable) = @{$cursor}{qw(TYPE NAME NUM_OF_FIELDS NULLABLE)};
+# the attributes are available right after prepare, and again after execute
+for my $when (qw(prepare execute)) {
+    ok( my $cursor = $dbh->prepare($sql_sele), "PREPARE SELECT ($when)" );
+    if ( $when eq 'execute' ) {
+        ok( $cursor->execute, 'EXECUTE SELECT' );
+    }
 
-is( $fields,     2,      'CHECK FIELDS NUMBER' );       # 2 fields
-is( $names->[0], 'ID',   'CHECK NAME for field 1' );    # id
-is( $names->[1], 'NAME', 'CHECK NAME for field 1' );    # name
+    my ( $types, $names, $fields, $nullable, $prec, $scale ) =
+      @{$cursor}{qw(TYPE NAME NUM_OF_FIELDS NULLABLE PRECISION SCALE)};
 
-is( $nullable->[0], q{}, 'CHECK NULLABLE for field 1' );    # id
-is( $nullable->[1], 1,   'CHECK NULLABLE for field 2' );    # name
+    is( $fields,     2,      "after $when: CHECK FIELDS NUMBER" );
+    is( $names->[0], 'ID',   "after $when: CHECK NAME for field 1" );
+    is( $names->[1], 'NAME', "after $when: CHECK NAME for field 2" );
 
-is( $types->[0], SQL_INTEGER, 'CHECK TYPE for field 1' );    # id
-is( $types->[1], SQL_VARCHAR, 'CHECK TYPE for field 2' );    # name
+    is( $nullable->[0], q{}, "after $when: CHECK NULLABLE for field 1" );
+    is( $nullable->[1], 1,   "after $when: CHECK NULLABLE for field 2" );
 
-ok($cursor->finish, 'FINISH');
+    is( $types->[0], SQL_INTEGER, "after $when: CHECK TYPE for field 1" );
+    is( $types->[1], SQL_VARCHAR, "after $when: CHECK TYPE for field 2" );
+
+    is( scalar @$prec,  2, "after $when: PRECISION has 2 entries" );
+    is( scalar @$scale, 2, "after $when: SCALE has 2 entries" );
+    is_deeply( $cursor->{NAME_lc}, [qw(id name)], "after $when: NAME_lc" );
+
+    ok( $cursor->finish, "FINISH ($when)" );
+}
+
+# statements without a result set
+{
+    my $ins = $dbh->prepare("INSERT INTO $table (id, name) VALUES (?, ?)");
+    is( $ins->{NUM_OF_FIELDS}, 0, 'INSERT: NUM_OF_FIELDS is 0 after prepare' );
+    is( $ins->{NUM_OF_PARAMS}, 2, 'INSERT: NUM_OF_PARAMS is 2' );
+    ok( $ins->execute( 1, 'one' ), 'INSERT executes' );
+    is( $ins->{NUM_OF_FIELDS}, 0, 'INSERT: NUM_OF_FIELDS is 0 after execute' );
+
+    my $ret = $dbh->prepare(
+        "INSERT INTO $table (id, name) VALUES (?, ?) RETURNING id, name");
+    is( $ret->{NUM_OF_FIELDS}, 2, 'INSERT .. RETURNING: 2 fields after prepare' );
+    is_deeply( $ret->{NAME}, [qw(ID NAME)], 'INSERT .. RETURNING: NAME' );
+    ok( $ret->execute( 2, 'two' ), 'INSERT .. RETURNING executes' );
+    is_deeply( [ $ret->fetchrow_array ], [ 2, 'two' ], 'INSERT .. RETURNING values' );
+}
+
+# a statement handle prepared but never executed is fine to destroy
+{
+    my $sth = $dbh->prepare($sql_sele);
+    is( $sth->{NUM_OF_FIELDS}, 2, 'prepared only' );
+    undef $sth;
+    pass('destroyed without execute');
+}
 
 #
 #  Drop the test table
@@ -82,3 +114,5 @@ ok($dbh->do("DROP TABLE $table"), "DROP TABLE '$table'");
 #   Finally disconnect.
 #
 ok($dbh->disconnect, 'DISCONNECT');
+
+done_testing;

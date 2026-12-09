@@ -1,5 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
 1.44 [unreleased]
+ * statement attributes NUM_OF_FIELDS, NAME, TYPE, PRECISION, SCALE and
+   NULLABLE are available right after prepare (before, they were empty
+   until execute)
  * tests: 80-event-ithreads.t could hang forever: it waited for exactly six
    ib_wait_event wakeups, but Firebird merges events posted between two
    waits; it also busy-waited for the async callback without a timeout

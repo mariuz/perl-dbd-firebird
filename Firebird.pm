@@ -902,6 +902,10 @@ Implemented by DBI, no driver-specific impact.
 
 =head2 Statement Handle Attributes
 
+The column attributes (C<NUM_OF_FIELDS>, C<NAME>, C<TYPE>, C<PRECISION>,
+C<SCALE>, C<NULLABLE>) are available right after C<prepare>; there is no need
+to call C<execute> first (since 1.44).
+
 =over 4
 
 =item B<NUM_OF_FIELDS>  (integer, read-only)

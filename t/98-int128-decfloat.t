@@ -77,14 +77,12 @@ for my $expr ( sort keys %literal ) {
 
 {
     my $sth = $dbh->prepare("SELECT I128, N38, D38, DF16, DF34 FROM $table");
-    $sth->execute;    # attributes are available after execute
     is_deeply(
         $sth->{TYPE},
         [ (SQL_DECIMAL) x 5 ],
         'TYPE is SQL_DECIMAL for INT128, NUMERIC(38), DECIMAL(38) and DECFLOAT'
     );
     is( $sth->{SCALE}[1], -4, 'SCALE of NUMERIC(38,4) is reported as before (-4)' );
-    $sth->finish;
 
     my %types = map { $_->{TYPE_NAME} => $_ } $dbh->type_info(SQL_ALL_TYPES);
     ok( $types{$_}, "type_info knows $_" ) for qw(BIGINT INT128 DECFLOAT);
