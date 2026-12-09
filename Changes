@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.43 [unreleased]
+1.43 [2026-12-09]
  * new database handle attribute ib_bignum: fetch INT128, NUMERIC/DECIMAL(38)
    and DECFLOAT values (Firebird 4.0+) as Math::BigInt / Math::BigFloat
    objects instead of strings
