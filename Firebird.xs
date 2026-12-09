@@ -248,8 +248,23 @@ _do(dbh, statement, attr=Nullsv)
                     case isc_info_sql_stmt_ddl:
                         imp_dbh->sth_ddl++;
                         break;
+                    case isc_info_sql_stmt_exec_procedure:
+                        /* e.g. INSERT ... RETURNING through do(): the row
+                           is not read here */
+                        if (imp_dbh->last_returning)
+                        {
+                            SvREFCNT_dec(imp_dbh->last_returning);
+                            imp_dbh->last_returning = NULL;
+                        }
+                        break;
                     case isc_info_sql_stmt_insert:
                         count_item = isc_info_req_insert_count;
+                        /* no id for last_insert_id from this INSERT */
+                        if (imp_dbh->last_returning)
+                        {
+                            SvREFCNT_dec(imp_dbh->last_returning);
+                            imp_dbh->last_returning = NULL;
+                        }
                         break;
                     case isc_info_sql_stmt_update:
                         count_item = isc_info_req_update_count;
@@ -293,6 +308,20 @@ _do(dbh, statement, attr=Nullsv)
     else
         XST_mIV(0, retval); /* typically 1, rowcount or -1  */
 }
+
+SV *
+_identity_column(dbh, table)
+    SV *    dbh
+    SV *    table
+    CODE:
+{
+    D_imp_dbh(dbh);
+    STRLEN len;
+    const char *t = SvPV(table, len);
+    RETVAL = dbd_db_identity_column(imp_dbh, t, len);
+}
+    OUTPUT:
+    RETVAL
 
 void
 _ping(dbh)

@@ -170,7 +170,8 @@ sub do
 {
     my($dbh, $statement, $attr, @params) = @_;
     my $rows;
-    if (@params) 
+    if (@params
+        or $statement =~ /^\s*INSERT\b/i && $dbh->FETCH('ib_auto_returning'))
     {
         my $sth = $dbh->prepare($statement, $attr) or return undef;
         defined($sth->execute(@params)) or return undef;
@@ -187,11 +188,77 @@ sub do
 sub prepare 
 {
     my ($dbh, $statement, $attribs) = @_;
-    
+
+    my $sql = $statement;
+    # (the inner handle: driver attributes need FETCH)
+    if ( $statement =~ /^\s*INSERT\b/i && $dbh->FETCH('ib_auto_returning') ) {
+        if ( defined( my $with_returning = _auto_returning_sql( $dbh, $statement ) ) ) {
+            $sql = $with_returning;
+            $attribs = { %{ $attribs || {} }, ib_auto_returning => 1 };
+        }
+    }
+
     my $sth = DBI::_new_sth($dbh, {'Statement' => $statement });
-    DBD::Firebird::st::_prepare($sth, $statement, $attribs)
+    DBD::Firebird::st::_prepare($sth, $sql, $attribs)
         or return undef;
     $sth;
+}
+
+# ib_auto_returning: "INSERT INTO t ... VALUES (...)" into a table with an
+# identity column, without RETURNING -> the same with "RETURNING <identity>"
+sub _auto_returning_sql
+{
+    my ( $dbh, $sql ) = @_;
+
+    return undef unless $sql =~ m{
+        ^ \s* INSERT \s+ INTO \s+
+        ( " (?: [^"] | "" )+ " | [A-Za-z] [\w\$]* )    # table
+        \s* (?: \( [^)]* \) \s* )?                     # column list
+        (?: OVERRIDING \s+ (?: SYSTEM | USER ) \s+ VALUE \s+ )?
+        (?: DEFAULT \s+ )? VALUES \b
+    }six;
+    my $table = $1;
+    return undef if $sql =~ /\bRETURNING\b/i;
+
+    if ( $table =~ /^"(.*)"$/s ) {
+        ( $table = $1 ) =~ s/""/"/g;
+    }
+    else {
+        $table = uc $table;
+    }
+
+    my $column = DBD::Firebird::db::_identity_column( $dbh, $table );
+    return undef unless defined $column;
+
+    ( my $quoted = $column ) =~ s/"/""/g;
+    ( my $stmt = $sql ) =~ s/;\s*\z//;
+    return "$stmt\nRETURNING \"$quoted\"";
+}
+
+sub last_insert_id
+{
+    my ( $dbh, $cat, $schem, $table, $field ) = @_;
+
+    my $rows = $dbh->FETCH('ib_last_returning') or return undef;
+    my @r = @$rows;
+
+    if ( defined $table && length $table ) {
+        @r = grep { $_->[0] eq $table || $_->[0] eq uc $table } @r;
+    }
+    if ( defined $field && length $field ) {
+        @r = grep { $_->[1] eq $field || $_->[1] eq uc $field } @r;
+        return @r ? $r[0][2] : undef;
+    }
+    return undef unless @r;
+    return $r[0][2] if @r == 1;
+
+    # several integer columns returned: take the table's identity column
+    my %tables = map { $_->[0] => 1 } @r;
+    return undef if keys %tables != 1;
+    my $identity = DBD::Firebird::db::_identity_column( $dbh, $r[0][0] );
+    return undef unless defined $identity;
+    my ($hit) = grep { $_->[1] eq $identity } @r;
+    return $hit ? $hit->[2] : undef;
 }
 
 sub primary_key_info
@@ -1007,6 +1074,32 @@ columns: C<IB_EXPRESSION> (the expression of an expression index, which
 has one row with C<COLUMN_NAME> C<undef>) and C<IB_INACTIVE> (1 for an
 inactive index).
 
+=item B<last_insert_id>
+
+  $id = $dbh->last_insert_id(undef, undef, $table, $column);
+
+Supported since 1.48. Firebird has no session-wide "last identity" value,
+so the driver remembers the integer columns returned by the last
+C<INSERT ... RETURNING> executed on the database handle (through
+C<prepare>/C<execute>) and C<last_insert_id> returns one of them:
+C<$column> if given, otherwise the only one, or the table's identity
+column. C<$table> and C<$column> may be omitted; unquoted names may be
+given in lower case. The value belongs to this connection only, so
+concurrent inserts by other connections do not change it.
+
+  my $sth = $dbh->prepare('INSERT INTO orders (item) VALUES (?) RETURNING id');
+  $sth->execute('book');
+  my ($id) = $sth->fetchrow_array;     # or, later:
+  $id = $dbh->last_insert_id(undef, undef, 'ORDERS', 'ID');
+
+An INSERT without C<RETURNING> clears the value (C<last_insert_id> returns
+C<undef>), so a stale id is never reported. Set L</ib_auto_returning> to
+have the driver add C<RETURNING> to plain INSERTs into tables with an
+identity column, which is what generic code (such as C<DBIx::*> modules)
+calling C<last_insert_id> after a plain INSERT needs. Values of
+C<INSERT ... RETURNING> run through C<do> without placeholders are not
+kept (use C<prepare>/C<execute>).
+
 =item B<primary_key_info>
 
   $sth = $dbh->primary_key_info('', '', $table_name);
@@ -1185,6 +1278,25 @@ C<undef> where scale does not apply (text, BLOB, DATE, FLOAT, DECFLOAT).
 
 The values are taken when an attribute is first read for a statement, so
 set B<ib_dbi_metadata> before preparing (best: as a C<connect> attribute).
+
+=item B<ib_auto_returning>  (driver-specific, boolean)
+
+When TRUE, a plain C<INSERT INTO table [(columns)] VALUES (...)> into a
+table that has an identity column (Firebird 3.0+) is sent to the server
+with C<RETURNING> I<identity column> added, so that L</last_insert_id>
+works without changing the SQL (since 1.48). Default FALSE.
+
+  $dbh = DBI->connect( $dsn, $user, $pass, { ib_auto_returning => 1 } );
+  $dbh->do('INSERT INTO orders (item) VALUES (?)', undef, 'book');
+  my $id = $dbh->last_insert_id(undef, undef, 'ORDERS', undef);
+
+The statement otherwise behaves as written: C<execute> and C<do> return
+the row count, C<NUM_OF_FIELDS> is 0, there is nothing to fetch and
+C<AutoCommit> commits as usual; C<< $sth->{Statement} >> is the SQL as
+given. Statements with their own C<RETURNING>, C<INSERT ... SELECT> and
+tables without an identity column are left alone. Each such C<prepare>
+(and C<do>) looks up the identity column in the system tables, one extra
+round trip; C<prepare_cached> avoids repeating it.
 
 =back
 
@@ -1937,7 +2049,14 @@ PRODUCE_ID with increment size of 1.
    NEW.PRODUCE_ID = NEXT VALUE FOR PROD_ID_SEQ;
  END");
 
-From Firebird 3.0 there is Identity support 
+From Firebird 3.0 there are identity columns, which need no sequence or
+trigger:
+
+ $dbh->do("CREATE TABLE ORDERS (ID INTEGER GENERATED BY DEFAULT AS IDENTITY, ITEM VARCHAR(40))");
+
+To get the generated value use C<INSERT ... RETURNING ID>, or
+L</last_insert_id>, which with L</ib_auto_returning> also works after a
+plain INSERT.
 
 =head2 How can I perform LIMIT clause as I usually do in MySQL?
 

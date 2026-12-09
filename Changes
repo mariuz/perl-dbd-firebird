@@ -1,4 +1,11 @@
 Revision history for Perl extension DBD::Firebird.
+1.48 [unreleased]
+ * last_insert_id: returns a value of the last INSERT ... RETURNING on the
+   database handle (per connection, so safe with concurrent inserts)
+ * new database handle attribute ib_auto_returning: adds
+   RETURNING <identity column> to plain INSERT ... VALUES statements into
+   tables with an identity column (Firebird 3.0+), so last_insert_id works
+   after a plain INSERT; off by default
 1.47 [2026-12-09]
  * new catalog methods column_info, foreign_key_info and statistics_info
    (DBI specification; column defaults, comments, character sets,

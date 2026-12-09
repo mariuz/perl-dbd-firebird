@@ -362,6 +362,10 @@ struct imp_dbh_st
     bool            ib_enable_utf8;
     bool            ib_bignum;          /* INT128/DECFLOAT as Math::Big* */
     bool            ib_dbi_metadata;    /* DBI-style TYPE/PRECISION/SCALE */
+    bool            ib_auto_returning;  /* add RETURNING <identity> to INSERT */
+    SV              *last_returning;    /* RV to AV of [table, column, value]
+                                           from the last INSERT/UPDATE/...
+                                           RETURNING (for last_insert_id) */
 
     unsigned int    sth_ddl;            /* number of open DDL statments */
     imp_sth_t       *first_sth;         /* pointer to first statement */
@@ -395,6 +399,11 @@ struct imp_sth_st
                                            the next bind starts from this */
     char            *cursor_name;
     long            type;               /* statement type */
+    bool            dml_returning;      /* INSERT/UPDATE/DELETE/MERGE ...
+                                           RETURNING (one row) */
+    bool            auto_returning;     /* RETURNING added by the driver
+                                           (ib_auto_returning): the row is
+                                           kept for last_insert_id only */
     char            count_item;
     int             affected;           /* number of affected rows */
 
@@ -444,6 +453,7 @@ void    dbd_init     _((dbistate_t *dbistate));
 void    dbd_preparse _((SV *sth, imp_sth_t *imp_sth, char *statement));
 int     dbd_describe _((SV *sth, imp_sth_t *imp_sth));
 int     dbd_db_ping   (SV *dbh);
+SV *    dbd_db_identity_column(imp_dbh_t *imp_dbh, const char *table, STRLEN len);
 
 char* ib_error_decode(const ISC_STATUS *status);
 int ib_error_check(SV *h, ISC_STATUS *status);
