@@ -1,4 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
+1.46 [unreleased]
+ * ib_dbi_metadata: PRECISION of NUMERIC/DECIMAL table, view and
+   selectable procedure columns is the declared precision (from
+   RDB$FIELDS), e.g. 5 for NUMERIC(5,2) instead of the storage maximum 9;
+   expressions still give the storage maximum
 1.45 [2026-12-09]
  * new database handle attribute ib_dbi_metadata: statement attributes
    TYPE, PRECISION and SCALE as DBI defines them (digits, non-negative
