@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.44 [unreleased]
+1.44 [2026-12-09]
  * statement attributes NUM_OF_FIELDS, NAME, TYPE, PRECISION, SCALE and
    NULLABLE are available right after prepare (before, they were empty
    until execute)
