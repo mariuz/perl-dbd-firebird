@@ -119,7 +119,14 @@ SKIP: {
     ok($t, 'thread created');
     ok($t->join, 'thread joined');
 
-    while (not exists $::CNT{'foo_deleted'}) {}
+    # The callback runs in Firebird's event thread. Wait in sleep() rather
+    # than in a busy Perl loop (which races with the callback for the
+    # interpreter), and give up after a while instead of hanging.
+    my $deadline = time + 30;
+    sleep 0.05
+        until ( $::CNT{'foo_inserted'} // 0 ) >= 5
+           && ( $::CNT{'foo_deleted'}  // 0 ) >= 5
+           || time > $deadline;
     ok($dbh->func($evh, 'ib_cancel_callback'), 'callback unregistered');
     is($::CNT{'foo_inserted'}, 5);
     is($::CNT{'foo_deleted'}, 5);
@@ -134,8 +141,13 @@ SKIP: {
     %::CNT = ();
     $t = threads->create($worker, $table, $test_dsn, $test_user, $test_password, 0.2);
     ok($t, "create thread");
-    for (1..6) {
-        my $posted_events = $dbh->func($evh, 'ib_wait_event');
+    # Firebird merges events posted between two waits into one wakeup, so
+    # the number of wakeups varies: wait until every event is counted
+    # (a fixed number of waits could block forever on the last one).
+    until ( ( $::CNT{'foo_inserted'} // 0 ) >= 5
+         && ( $::CNT{'foo_deleted'}  // 0 ) >= 5 ) {
+        my $posted_events = $dbh->func($evh, 'ib_wait_event')
+            or last;
         while (my ($k, $v) = each %$posted_events) {
             $::CNT{$k} += $v;
         }
