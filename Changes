@@ -1,4 +1,14 @@
 Revision history for Perl extension DBD::Firebird.
+1.55 [unreleased]
+ * Streaming BLOBs: with the statement attribute fb_blob_stream, BLOB
+   columns are fetched as DBD::Firebird::Blob objects read piece by piece
+   ($blob->read($len), length, subtype, close), without the LongReadLen
+   limit; UTF-8 text is not split inside a character
+ * $dbh->func('fb_blob_create') makes a BLOB written piece by piece
+   ($blob->write($data)) and bound as a parameter value; a fetched BLOB
+   bound as a parameter value is copied by the server
+ * A NULL fetched into a field that held a reference releases it
+
 1.54 [2026-12-11]
  * fb_database_info: new items from Firebird 2.0 to 5.0, among them
    creation_timestamp_tz, wire_crypt, conn_flags, username, sqlrole,

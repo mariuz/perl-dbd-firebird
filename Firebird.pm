@@ -723,6 +723,13 @@ sub bind_param_array {
 
 1;
 
+package DBD::Firebird::Blob;
+
+# a BLOB handle belongs to its connection: not copied into new threads
+sub CLONE_SKIP { 1 }
+
+1;
+
 __END__
 
 =head1 NAME
@@ -1622,6 +1629,18 @@ on the statement handle at any time before C<execute>:
 Needs a Firebird 4.0 or later client library and server; with an older
 client library only 0 can be set (since 1.50).
 
+=item B<fb_blob_stream>  (driver-specific, boolean)
+
+Fetch BLOB columns as L</STREAMING BLOBS> objects, to be read piece by
+piece, instead of as whole strings (and without the C<LongReadLen> limit).
+Off by default; set it as a C<prepare> attribute or on the statement
+handle before fetching:
+
+  $sth = $dbh->prepare( $sql, { fb_blob_stream => 1 } );
+  $sth->{fb_blob_stream} = 1;
+
+(since 1.55)
+
 =back
 
 =head1 TRANSACTION SUPPORT
@@ -1883,6 +1902,102 @@ longer than 64 characters are rejected with a "String truncation" error.
 Note that a large integer written as a Perl number literal (without quotes)
 is already rounded by Perl before it reaches the driver; quote it or use
 C<Math::BigInt>.
+
+
+=head1 STREAMING BLOBS
+
+Normally a BLOB is fetched as one string (up to C<LongReadLen> bytes) and
+bound as one string. To handle BLOBs too big to hold in memory, read and
+write them piece by piece with C<DBD::Firebird::Blob> objects (since 1.55).
+
+=head2 Reading
+
+With the statement attribute L</fb_blob_stream>, each BLOB column is
+fetched as a C<DBD::Firebird::Blob> object (C<undef> for NULL):
+
+  my $sth = $dbh->prepare( 'SELECT id, data FROM files',
+                           { fb_blob_stream => 1 } );
+  $sth->execute;
+  while ( my ( $id, $blob ) = $sth->fetchrow_array ) {
+      open my $fh, '>:raw', "file$id" or die $!;
+      while ( defined( my $chunk = $blob->read(65536) ) ) {
+          print $fh $chunk;
+      }
+      close $fh;
+  }
+
+=over 4
+
+=item C<< $blob->read($length) >>
+
+The next piece, at most C<$length> bytes (default 65536), or C<undef> at the
+end. The BLOB is opened by the first read. For a text BLOB
+(C<SUB_TYPE TEXT>) with C<fb_enable_utf8>, a read does not split a
+character: pieces are decoded strings, and may be a few bytes shorter than
+asked.
+
+=item C<< $blob->length >>
+
+The BLOB's total length in bytes.
+
+=item C<< $blob->subtype >>
+
+The column's BLOB subtype: 0 binary, 1 text.
+
+=item C<< $blob->close >>
+
+Closes the BLOB before its end. Reading to the end closes it too.
+
+=back
+
+A BLOB is read in the database handle's transaction: under C<AutoCommit>
+read it inside the fetch loop, or after the fetch has ended (a new
+transaction is then started, and committed when the last BLOB open in it
+is closed). Without C<AutoCommit>, read it before the transaction ends:
+after C<commit> or C<rollback> a BLOB that was opened in it can no longer
+be read.
+
+A fetched BLOB can also be bound as a parameter value: the server copies it.
+
+=head2 Writing
+
+C<< $dbh->func('fb_blob_create') >> creates a new BLOB in the database
+handle's transaction; write it in pieces, then bind it as the value of a
+BLOB parameter (binding closes it):
+
+  my $blob = $dbh->func('fb_blob_create');
+  open my $fh, '<:raw', $file or die $!;
+  while ( read $fh, my $chunk, 65536 ) {
+      $blob->write($chunk);
+  }
+  $dbh->do( 'INSERT INTO files (id, data) VALUES (?, ?)', undef, $id, $blob );
+
+=over 4
+
+=item C<< $blob->write($data) >>
+
+Appends C<$data> (bytes; a character string is written as its UTF-8
+encoding).
+
+=item C<< $blob->length >>
+
+The number of bytes written so far.
+
+=item C<< $blob->is_writer >>
+
+True for a BLOB made by C<fb_blob_create>, false for a fetched one.
+
+=back
+
+Bind the new BLOB in the same transaction it was created in; a BLOB that is
+never bound is dropped.
+
+=head2 Errors
+
+The methods report errors on the database handle: C<< $dbh->err >> and
+C<< $dbh->errstr >> are set, C<RaiseError> makes the method die and
+C<PrintError> makes it warn; without C<RaiseError> the method returns
+C<undef>.
 
 
 =head1 EVENT ALERT SUPPORT
@@ -2441,8 +2556,8 @@ Limitations:
 
 =item * Arrays are not (yet) supported
 
-=item * BLOBs are always read and written as a whole; reading or writing
-them piece by piece (streaming) is not (yet) supported.
+=item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
+for reading BLOBs piece by piece.
 
 =item * The services API (backup, restore, user management, statistics) is
 not supported.
