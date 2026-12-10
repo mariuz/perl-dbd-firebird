@@ -1509,7 +1509,33 @@ Supported by the driver as proposed by DBI.
 
   $rows = $sth->dump_results($maxlen, $lsep, $fsep, $fh);
 
-Implemented by DBI, no driver-specific impact. 
+Implemented by DBI, no driver-specific impact.
+
+=item B<cancel>
+
+  $rc = $sth->cancel;
+
+Cancels the operation running on the statement's connection, from a signal
+handler or another thread: the C<execute>, C<fetch> or C<do> that is running
+fails with an "operation was cancelled" error. The connection, the
+transaction and the statement stay usable. Returns true if an operation was
+cancelled, and false (without an error) if nothing was running.
+
+Perl defers ordinary signal handlers (C<%SIG>) until the running C call
+returns, which is too late; install the handler with C<POSIX::sigaction> and
+make it unsafe:
+
+  use POSIX ();
+  my $action = POSIX::SigAction->new( sub { $sth->cancel } );
+  $action->safe(0);
+  POSIX::sigaction( POSIX::SIGALRM(), $action );
+  alarm 10;
+  eval { $sth->execute };
+  alarm 0;
+
+For a time limit, L</fb_timeout> (Firebird 4.0+) needs no signal handler.
+Needs a Firebird 2.5 or later client library and server (since 1.52).
+C<< $dbh->func('fb_cancel') >> does the same on a database handle.
 
 =back
 
@@ -1955,6 +1981,14 @@ Drops the database, associated with the connection. The database handle is no
 longer valid after calling this function.
 
 Caution is advised as the drop is irrevocable.
+
+=item C<fb_cancel>
+
+ $result = $dbh->func('fb_cancel');
+
+Cancels the operation running on the connection, like
+L<< /cancel >> on a statement handle; use it from a signal handler while
+C<< $dbh->do >> runs. Returns true if an operation was cancelled (since 1.52).
 
 =back
 
