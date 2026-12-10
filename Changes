@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.52 [unreleased]
+1.52 [2026-12-10]
  * $sth->cancel and $dbh->func('fb_cancel'): cancel the running execute,
    fetch or do() from a signal handler or another thread
    (fb_cancel_operation, Firebird 2.5+)
