@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+1.53 [unreleased]
+ * $dbh->ping uses fb_ping (Firebird 2.5+ client): one round trip, no SQL,
+   no transaction
+ * ping on a disconnected, killed or lost connection returns false without
+   setting err; it used to die under RaiseError and warn under PrintError
+
 1.52 [2026-12-10]
  * $sth->cancel and $dbh->func('fb_cancel'): cancel the running execute,
    fetch or do() from a signal handler or another thread
