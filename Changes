@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.49 [unreleased]
+1.49 [2026-12-10]
  * driver-specific names now use the fb_ prefix: DSN parameters
    (fb_charset, fb_dialect, ...), attributes ($dbh->{fb_enable_utf8}, ...),
    private methods ($dbh->func('fb_database_info'), ...) and catalog columns
