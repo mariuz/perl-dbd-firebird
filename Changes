@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.50 [unreleased]
+1.50 [2026-12-10]
  * statement timeouts (Firebird 4.0+ client and server): $sth->{fb_timeout}
    in milliseconds, also as a prepare attribute; $dbh->{fb_timeout} (or the
    connect attribute) is the default for new statements and do()
