@@ -41,6 +41,253 @@ static int _fb_cancel(SV *h, imp_dbh_t *imp_dbh)
 #endif
 }
 
+/*
+ * Helpers for the info calls (fb_database_info, fb_tx_info,
+ * fb_statement_info).
+ */
+
+/* little-endian integer of 1..8 bytes, as info replies encode them */
+static SV *_fb_info_int(const char *p, int len)
+{
+    ISC_INT64 v = 0;
+    int i;
+
+    if (len <= 0)
+        return newSViv(0);
+    if (len > 8)
+        len = 8;
+    for (i = len - 1; i >= 0; i--)
+        v = (v << 8) | (unsigned char) p[i];
+    /* sign-extend */
+    if (len < 8 && ((unsigned char) p[len - 1] & 0x80))
+        v -= ((ISC_INT64) 1) << (8 * len);
+#if IVSIZE >= 8
+    return newSViv((IV) v);
+#else
+    if (v >= IV_MIN && v <= IV_MAX)
+        return newSViv((IV) v);
+    return newSVnv((NV) v);
+#endif
+}
+
+/* an ISC_TIMESTAMP (UTC) from an info reply as "YYYY-MM-DD HH:MM:SS.NNNN +00:00" */
+static SV *_fb_info_utc_timestamp(const char *p)
+{
+    ISC_TIMESTAMP ts;
+    struct tm times;
+    char buf[64];
+
+    ts.timestamp_date = isc_vax_integer((ISC_SCHAR *) p, 4);
+    ts.timestamp_time = isc_vax_integer((ISC_SCHAR *) p + 4, 4);
+    Zero(&times, 1, struct tm);
+    isc_decode_timestamp(&ts, &times);
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%04ld +00:00",
+             times.tm_year + 1900, times.tm_mon + 1, times.tm_mday,
+             times.tm_hour, times.tm_min, times.tm_sec,
+             (long) (ts.timestamp_time % 10000));
+    return newSVpv(buf, 0);
+}
+
+/*
+ * Database info items from Firebird 2.0 onwards. They are given as numbers:
+ * newer client headers declare them in an enum, so #ifdef cannot test for
+ * them, and a server that does not know an item answers isc_info_error for
+ * it, which fb_database_info skips.
+ */
+enum {
+    FB_DBI_INT,         /* integer */
+    FB_DBI_STR,         /* string of the item's length */
+    FB_DBI_UTC_TS,      /* ISC_TIMESTAMP in UTC (+ time zone id, ignored) */
+    FB_DBI_CONN_FLAGS,  /* { compressed, encrypted } */
+    FB_DBI_CRYPT_STATE, /* { encrypted, process } */
+    FB_DBI_REPLICA      /* none / read_only / read_write */
+};
+
+typedef struct {
+    const char    *name;
+    unsigned char  code;
+    int            type;
+} fb_db_info_item;
+
+static const fb_db_info_item fb_db_info_items[] = {
+    { "db_size_in_pages",       64, FB_DBI_INT },
+    { "oldest_transaction",    104, FB_DBI_INT },
+    { "oldest_active",         105, FB_DBI_INT },
+    { "oldest_snapshot",       106, FB_DBI_INT },
+    { "next_transaction",      107, FB_DBI_INT },
+    { "pages_used",            124, FB_DBI_INT },   /* FB 3.0 */
+    { "pages_free",            125, FB_DBI_INT },
+    { "ses_idle_timeout_db",   129, FB_DBI_INT },   /* FB 4.0 */
+    { "ses_idle_timeout_att",  130, FB_DBI_INT },
+    { "ses_idle_timeout_run",  131, FB_DBI_INT },
+    { "conn_flags",            132, FB_DBI_CONN_FLAGS },
+    { "crypt_state",           134, FB_DBI_CRYPT_STATE },
+    { "statement_timeout_db",  135, FB_DBI_INT },
+    { "statement_timeout_att", 136, FB_DBI_INT },
+    { "protocol_version",      137, FB_DBI_INT },
+    { "crypt_plugin",          138, FB_DBI_STR },
+    { "creation_timestamp_tz", 139, FB_DBI_UTC_TS },
+    { "wire_crypt",            140, FB_DBI_STR },
+    { "next_attachment",       142, FB_DBI_INT },
+    { "next_statement",        143, FB_DBI_INT },
+    { "db_guid",               144, FB_DBI_STR },
+    { "replica_mode",          146, FB_DBI_REPLICA },
+    { "username",              147, FB_DBI_STR },
+    { "sqlrole",               148, FB_DBI_STR },
+    { "parallel_workers",      149, FB_DBI_INT },   /* FB 5.0 */
+    { "wire_out_packets",      150, FB_DBI_INT },
+    { "wire_in_packets",       151, FB_DBI_INT },
+    { "wire_out_bytes",        152, FB_DBI_INT },
+    { "wire_in_bytes",         153, FB_DBI_INT },
+    { "wire_snd_packets",      154, FB_DBI_INT },
+    { "wire_rcv_packets",      155, FB_DBI_INT },
+    { "wire_snd_bytes",        156, FB_DBI_INT },
+    { "wire_rcv_bytes",        157, FB_DBI_INT },
+    { "wire_roundtrips",       158, FB_DBI_INT },
+    { "max_blob_cache_size",   159, FB_DBI_INT },
+    { "max_inline_blob_size",  160, FB_DBI_INT },
+    { NULL, 0, 0 }
+};
+
+static const fb_db_info_item *_fb_db_info_by_name(const char *name)
+{
+    const fb_db_info_item *it;
+    for (it = fb_db_info_items; it->name; it++)
+        if (strEQ(it->name, name))
+            return it;
+    return NULL;
+}
+
+static const fb_db_info_item *_fb_db_info_by_code(unsigned char code)
+{
+    const fb_db_info_item *it;
+    for (it = fb_db_info_items; it->name; it++)
+        if (it->code == code)
+            return it;
+    return NULL;
+}
+
+static SV *_fb_db_info_value(const fb_db_info_item *it, const char *p, int len)
+{
+    switch (it->type)
+    {
+        case FB_DBI_STR:
+            return newSVpvn(p, len);
+        case FB_DBI_UTC_TS:
+            return len >= 8 ? _fb_info_utc_timestamp(p) : newSV(0);
+        case FB_DBI_CONN_FLAGS:
+        case FB_DBI_CRYPT_STATE:
+        {
+            HV *hv = newHV();
+            IV flags = len > 0 ? (IV) isc_vax_integer((ISC_SCHAR *) p, (short) (len > 4 ? 4 : len)) : 0;
+            if (it->type == FB_DBI_CONN_FLAGS) {
+                (void)hv_store(hv, "compressed", 10, newSViv((flags & 0x01) ? 1 : 0), 0);
+                (void)hv_store(hv, "encrypted",   9, newSViv((flags & 0x02) ? 1 : 0), 0);
+            } else {
+                (void)hv_store(hv, "encrypted",   9, newSViv((flags & 0x01) ? 1 : 0), 0);
+                (void)hv_store(hv, "process",     7, newSViv((flags & 0x02) ? 1 : 0), 0);
+            }
+            return newRV_noinc((SV *) hv);
+        }
+        case FB_DBI_REPLICA:
+        {
+            IV mode = len > 0 ? (IV) isc_vax_integer((ISC_SCHAR *) p, (short) (len > 4 ? 4 : len)) : 0;
+            return newSVpv(mode == 1 ? "read_only" : mode == 2 ? "read_write" : "none", 0);
+        }
+        default:
+            return _fb_info_int(p, len);
+    }
+}
+
+/*
+ * Walk an info reply: returns 1 if it is complete, 0 if the server
+ * truncated it (the buffer was too small).
+ */
+static int _fb_info_complete(const char *buf, int buflen)
+{
+    const char *p = buf, *end = buf + buflen;
+
+    while (p < end)
+    {
+        unsigned char item = (unsigned char) *p++;
+        int len;
+
+        if (item == isc_info_end)
+            return 1;
+        if (item == isc_info_truncated)
+            return 0;
+        if (p + 2 > end)
+            return 0;
+        len = (int) isc_vax_integer((ISC_SCHAR *) p, 2);
+        p += 2 + len;
+    }
+    return 0;
+}
+
+#ifndef isc_info_sql_explain_plan
+#define isc_info_sql_explain_plan 26
+#endif
+
+/*
+ * isc_dsql_sql_info for one item; returns a newly allocated buffer with the
+ * item's value (Safefree it) and its length, or NULL if the server does not
+ * know the item. Grows the buffer while the reply is truncated. On an API
+ * error it records the error on sth, sets *err and returns NULL.
+ */
+static char *_fb_sql_info_item(SV *sth, imp_sth_t *imp_sth, char item, int *out_len, int *err)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    char req[2];
+    int  buflen = 1024;
+    char *buf;
+
+    *err = 0;
+    *out_len = 0;
+    req[0] = item;
+    req[1] = isc_info_end;
+
+    for (;;)
+    {
+        Newxz(buf, buflen, char);
+        isc_dsql_sql_info(status, &(imp_sth->stmt), sizeof(req), req,
+                          (short) buflen, buf);
+        if (ib_error_check(sth, status))
+        {
+            Safefree(buf);
+            *err = 1;
+            return NULL;
+        }
+        if (buf[0] == isc_info_truncated
+            || (buf[0] == item && !_fb_info_complete(buf, buflen)))
+        {
+            Safefree(buf);
+            if (buflen >= 32767)
+                return NULL;
+            buflen = buflen * 4 > 32767 ? 32767 : buflen * 4;
+            continue;
+        }
+        break;
+    }
+
+    if (buf[0] != item)
+    {
+        /* isc_info_error or an empty reply: the server doesn't know it */
+        Safefree(buf);
+        return NULL;
+    }
+
+    {
+        int   len = (int) isc_vax_integer(buf + 1, 2);
+        char *val;
+        Newx(val, len + 1, char);
+        Copy(buf + 3, val, len, char);
+        val[len] = '\0';
+        Safefree(buf);
+        *out_len = len;
+        return val;
+    }
+}
+
 static int _cancel_callback(SV *dbh, IB_EVENT *ev)
 {
     ISC_STATUS status[ISC_STATUS_LENGTH];
@@ -362,27 +609,15 @@ _ping(dbh)
         XST_mIV(0, ret);
 }
 
-#define TX_INFOBUF(name, len) \
-if (strEQ(item, #name)) { \
-    *p++ = (char) isc_info_tra_##name; \
-    res_len += len + 3; \
-    item_buf_len++; \
-    continue; \
-}
-
-#define TX_RESBUF_CASE(name) \
-case isc_info_tra_##name:\
-{\
-    keyname = #name;\
-    /* PerlIO_printf(PerlIO_stderr(), "Got %s\n", keyname); */\
-    p++;\
-    length = isc_vax_integer (p, 2);\
-    p += 2;\
-    (void)hv_store(RETVAL, keyname, strlen(keyname), \
-             newSViv(isc_vax_integer(p, (short) length)), 0);\
-    p += length;\
-    break;\
-}
+#ifndef fb_info_tra_dbpath
+#define fb_info_tra_dbpath          11
+#endif
+#ifndef fb_info_tra_snapshot_number
+#define fb_info_tra_snapshot_number 12
+#endif
+#ifndef isc_info_tra_read_consistency
+#define isc_info_tra_read_consistency 2
+#endif
 
 HV*
 ib_tx_info(dbh)
@@ -390,188 +625,119 @@ ib_tx_info(dbh)
     ALIAS:
     fb_tx_info = 1
     PREINIT:
-    char* p;
-    char* result = NULL;
-    short result_length = 0;
+    char *p, *end;
+    char *result = NULL;
+    int result_length = 512;
     ISC_STATUS status[ISC_STATUS_LENGTH];
     CODE:
 {
     D_imp_dbh(dbh);
+    /* a server that does not know an item answers isc_info_error for it */
     char request[] = {
         isc_info_tra_id,
-#if defined(FB_API_VER) && FB_API_VER >= 20
-        /* FB 2.0: */
         isc_info_tra_oldest_interesting,
         isc_info_tra_oldest_active,
         isc_info_tra_oldest_snapshot,
         isc_info_tra_lock_timeout,
         isc_info_tra_isolation,
         isc_info_tra_access,
-#endif
+        fb_info_tra_dbpath,             /* FB 3.0 */
+        fb_info_tra_snapshot_number,    /* FB 4.0 */
         isc_info_end
     };
-
-    RETVAL = newHV();
-    if (!RETVAL) {
-        if (result) {
-            Safefree(result);
-        }
-        do_error(dbh, 2, "unable to allocate hash return value");
-        XSRETURN_UNDEF;
-    }
 
     if (!imp_dbh->tr) {
         do_error(dbh, 2, "No active transaction");
         XSRETURN_UNDEF;
     }
 
-    /* calc required result buffer size */
-    for (p = request; *p != isc_info_end; p++) {
-        result_length++; /* identifier (1 byte)*/
-        switch (*p) {
-#if defined(FB_API_VER) && FB_API_VER >= 20
+    /* grow the buffer while the reply is truncated */
+    for (;;)
+    {
+        Newxz(result, result_length, char);
+        isc_transaction_info(status, &(imp_dbh->tr),
+                             sizeof(request), request,
+                             (short) result_length, result);
+        if (ib_error_check(dbh, status)) {
+            Safefree(result);
+            XSRETURN_UNDEF;
+        }
+        if (_fb_info_complete(result, result_length) || result_length >= 32767)
+            break;
+        Safefree(result);
+        result_length = result_length * 4 > 32767 ? 32767 : result_length * 4;
+    }
+
+    RETVAL = newHV();
+    end = result + result_length;
+    for (p = result; p + 3 <= end; )
+    {
+        unsigned char item = (unsigned char) *p++;
+        int length;
+        const char *keyname = NULL;
+
+        if (item == isc_info_end || item == isc_info_truncated)
+            break;
+        length = (int) isc_vax_integer(p, 2);
+        p += 2;
+        if (p + length > end)
+            break;
+
+        switch (item)
+        {
+            case isc_info_tra_id:                keyname = "id";                 break;
+            case isc_info_tra_oldest_interesting: keyname = "oldest_interesting"; break;
+            case isc_info_tra_oldest_active:     keyname = "oldest_active";      break;
+            case isc_info_tra_oldest_snapshot:   keyname = "oldest_snapshot";    break;
+            case isc_info_tra_lock_timeout:      keyname = "lock_timeout";       break;
+            case fb_info_tra_snapshot_number:    keyname = "snapshot_number";    break;
+
+            case fb_info_tra_dbpath:
+                (void)hv_store(RETVAL, "dbpath", 6, newSVpvn(p, length), 0);
+                break;
+
             case isc_info_tra_isolation:
-                /* result:
-                length (2 bytes) + first content (1 byte) +
-                length (2 bytes) + second content (2 bytes max)
-                */
-                result_length += 7;
-                break;
-            case isc_info_tra_access:
-                /* result:
-                length (2 bytes) + content (1 byte)
-                */
-                result_length += 3;
-                break;
-#endif
-            default:
-                result_length += 2; /* length (2 bytes) */
-                result_length += 4; /* pessimistic */
-        }
-    }
-
-    result_length += 1; /* add 1 byte for isc_info_end */
-    /* try insufficient result_length:
-    result_length = 40;
-    */
-
-  try_alloc_result_buffer:
-    Newxz(result, result_length, char);
-    /* PerlIO_printf(PerlIO_stderr(), "result_length: %d\n", result_length); */
-
-    /* call */
-    isc_transaction_info(status, &(imp_dbh->tr),
-                         sizeof(request), request,
-                         result_length, result);
-
-    if (ib_error_check(dbh, status)) {
-        XSRETURN_UNDEF;
-    } else {
-        /* detect truncation */
-        for (p = result + result_length - 1; p > result; p--) {
-            if (*p != 0) {
-                break;
-            }
-        }
-        if (p > result) {
-            /* PerlIO_printf(PerlIO_stderr(), "First non-null byte found at: %d\n", (p - result)); */
-            if (*p == isc_info_truncated) {
-                /* PerlIO_printf(PerlIO_stderr(), "Truncation detected.\n"); */
-
-                /* increase result_length, retry allocation */
-                result_length += 10;
-                Safefree(result);
-                result = NULL;
-                goto try_alloc_result_buffer;
-            }
-        }
-
-        /* parse result */
-        for (p = result; p < result + result_length; ) {
-            char *keyname;
-            short length;
-            if (*p == isc_info_end) {
-                /* PerlIO_printf(PerlIO_stderr(), "isc_info_end encountered at byte: %d\n", (p - result)); */
-                break;
-            }
-            switch (*p) {
-                TX_RESBUF_CASE(id)
-#if defined(FB_API_VER) && FB_API_VER >= 20
-                TX_RESBUF_CASE(oldest_interesting)
-                TX_RESBUF_CASE(oldest_active)
-                TX_RESBUF_CASE(oldest_snapshot)
-                TX_RESBUF_CASE(lock_timeout)
-                case isc_info_tra_isolation:
+                if (length >= 1 && p[0] == isc_info_tra_consistency)
+                    (void)hv_store(RETVAL, "isolation", 9, newSVpv("consistency", 0), 0);
+                else if (length >= 1 && p[0] == isc_info_tra_concurrency)
+                    (void)hv_store(RETVAL, "isolation", 9, newSVpv("snapshot (concurrency)", 0), 0);
+                else if (length >= 1 && p[0] == isc_info_tra_read_committed)
                 {
-                    HV* reshv;
-                    short length = isc_vax_integer(++p, 2);
-
-                    /* PerlIO_printf(PerlIO_stderr(), "Content length: %d\n", length); */
-
-                    keyname = "isolation";
-
-                    /* PerlIO_printf(PerlIO_stderr(), "Got 'isolation' at byte: %d\n", (p - 1 - result)); */
-                    p += 2;
-
-                    if (*p == isc_info_tra_consistency) {
-                        (void)hv_store(RETVAL, keyname, strlen(keyname), newSVpv("consistency", 0), 0);
-                    } else if (*p == isc_info_tra_concurrency) {
-                        (void)hv_store(RETVAL, keyname, strlen(keyname), newSVpv("snapshot (concurrency)", 0), 0);
-                    } else if (*p == isc_info_tra_read_committed) {
-                        /* warn("got 'read_committed'"); */
-                        reshv = newHV();
-                        if (!reshv) {
-                            if (result) {
-                                Safefree(result);
-                            }
-                            do_error(dbh, 2, "unable to allocate hash for read_committed rec/no_rec version");
-                            XSRETURN_UNDEF;
-                        }
-                        if (*(p + 1) == isc_info_tra_no_rec_version) {
-                            (void)hv_store(reshv, "read_committed", 14, newSVpv("no_rec_version", 0), 0);
-                        } else if (*(p + 1) == isc_info_tra_rec_version) {
-                            (void)hv_store(reshv, "read_committed", 14, newSVpv("rec_version", 0), 0);
-                        } else {
-                            warn("unrecognized byte");
-                            continue;
-                        }
-                        (void)hv_store(RETVAL, keyname, strlen(keyname),
-                                 newRV_noinc((SV*) reshv), 0);
-
-                    } else {
-                        PerlIO_printf(PerlIO_stderr(), "+2: got unrecognized byte: %d\n", *((char*)p));
+                    HV *reshv = newHV();
+                    const char *rc = "rec_version";
+                    if (length >= 2) {
+                        if (p[1] == isc_info_tra_no_rec_version)
+                            rc = "no_rec_version";
+                        else if (p[1] == isc_info_tra_read_consistency)
+                            rc = "read_consistency";
                     }
-                    p += length;
-                    break;
+                    (void)hv_store(reshv, "read_committed", 14, newSVpv(rc, 0), 0);
+                    (void)hv_store(RETVAL, "isolation", 9, newRV_noinc((SV *) reshv), 0);
                 }
-                case isc_info_tra_access: {
-                    short length = isc_vax_integer(++p, 2);
-                    keyname = "access";
-                    /* PerlIO_printf(PerlIO_stderr(), "Got 'access' at byte: %d\n", (p - 1 - result)); */
-                    p += 2;
-                    if (*p == isc_info_tra_readonly) {
-                        (void)hv_store(RETVAL, keyname, strlen(keyname), newSVpvn("readonly", 8), 0);
-                    } else if (*p == isc_info_tra_readwrite) {
-                        (void)hv_store(RETVAL, keyname, strlen(keyname), newSVpvn("readwrite", 9), 0);
-                    }
-                    p += length;
-                    break;
-                }
-#endif
-                default:
-                    /* PerlIO_printf(PerlIO_stderr(), "now at byte: %d\n", (p - result)); */
-                    p++;
-            }
+                break;
+
+            case isc_info_tra_access:
+                if (length >= 1)
+                    (void)hv_store(RETVAL, "access", 6,
+                        p[0] == isc_info_tra_readonly ? newSVpvn("readonly", 8)
+                                                      : newSVpvn("readwrite", 9), 0);
+                break;
+
+            default: /* isc_info_error and unknown items */
+                break;
         }
+
+        if (keyname)
+            (void)hv_store(RETVAL, keyname, strlen(keyname), _fb_info_int(p, length), 0);
+
+        p += length;
     }
+    Safefree(result);
 }
     OUTPUT:
     RETVAL
     CLEANUP:
     SvREFCNT_dec(RETVAL);
-
-#undef TX_INFOBUF
-#undef TX_RESBUF_CASE
 
 int
 ib_set_tx_param(dbh, ...)
@@ -940,9 +1106,9 @@ ib_database_info(dbh, ...)
     fb_database_info = 1
     PREINIT:
     unsigned int i, count;
-    char  item_buf[30], *p, *old_p;
+    char *item_buf, *p, *old_p, *res_end;
     char *res_buf;
-    short item_buf_len, res_len;
+    int   item_buf_len, res_len;
     AV    *av;
     ISC_STATUS status[ISC_STATUS_LENGTH];
     CODE:
@@ -950,7 +1116,6 @@ ib_database_info(dbh, ...)
     D_imp_dbh(dbh);
 
     /* process input params, count max. result buffer length */
-    p = item_buf;
     res_len = 0;
     item_buf_len = 0;
 
@@ -963,8 +1128,12 @@ ib_database_info(dbh, ...)
     else
     {
         av    = NULL;
-        count = items;
+        count = items - 1;
     }
+
+    /* one byte per item plus the end marker */
+    Newx(item_buf, count + 1, char);
+    p = item_buf;
 
     /* loop thru all elements */
     for (i = 0; i < count; i++)
@@ -1009,6 +1178,17 @@ ib_database_info(dbh, ...)
         DB_INFOBUF(active_tran_count, 4);
         DB_INFOBUF(creation_date,     sizeof(ISC_TIMESTAMP)); /* 2 x 4 bytes */
 #endif
+        /* newer items, by number (see fb_db_info_items) */
+        {
+            const fb_db_info_item *it = _fb_db_info_by_name(item);
+            if (it)
+            {
+                *p++ = (char) it->code;
+                res_len += (it->type == FB_DBI_STR ? 512 : 16) + 3;
+                item_buf_len++;
+                continue;
+            }
+        }
         /* database operation counts */
         /* XXX - not implemented (complicated: returns a descriptor for _each_
            table...how to fetch / store this??) but do we really need these? */
@@ -1018,29 +1198,43 @@ ib_database_info(dbh, ...)
     *p++ = isc_info_end;
     item_buf_len++;
 
-    /* allocate the result buffer */
+    /* allocate the result buffer; grow it while the reply is truncated */
     res_len += 256; /* add some safety...just in case */
-	Newx(res_buf, res_len, char);
-
-    /* call the function */
-    isc_database_info(status, &(imp_dbh->db), item_buf_len, item_buf,
-                      res_len, res_buf);
-
-    if (ib_error_check(dbh, status))
+    if (res_len > 32767)
+        res_len = 32767;
+    for (;;)
     {
+        Newxz(res_buf, res_len, char);
+
+        isc_database_info(status, &(imp_dbh->db), (short) item_buf_len, item_buf,
+                          (short) res_len, res_buf);
+
+        if (ib_error_check(dbh, status))
+        {
+            Safefree(res_buf);
+            Safefree(item_buf);
+            XSRETURN_UNDEF;
+        }
+        if (_fb_info_complete(res_buf, res_len) || res_len >= 32767)
+            break;
         Safefree(res_buf);
-        XSRETURN_UNDEF; // croak("isc_database_info failed!");
+        res_len = res_len * 4 > 32767 ? 32767 : res_len * 4;
     }
+    Safefree(item_buf);
 
     /* fill hash with key/value pairs */
     RETVAL = newHV();
-    for (p = res_buf; *p != isc_info_end; )
+    res_end = res_buf + res_len;
+    for (p = res_buf; p + 3 <= res_end && *p != isc_info_end
+                      && *p != isc_info_truncated; )
     {
         char *keyname;
-        char item   = *p++;
+        unsigned char item = (unsigned char) *p++;
         int  length = isc_vax_integer (p, 2);
         p += 2;
         old_p = p;
+        if (p + length > res_end)
+            break;
 
         switch (item)
         {
@@ -1245,7 +1439,13 @@ ib_database_info(dbh, ...)
 #endif
 
             default:
+            {
+                const fb_db_info_item *it = _fb_db_info_by_code(item);
+                if (it)
+                    (void)hv_store(RETVAL, it->name, strlen(it->name),
+                             _fb_db_info_value(it, p, length), 0);
                 break;
+            }
         }
 
         p = old_p + length;
@@ -1748,37 +1948,115 @@ cancel(sth)
     OUTPUT:
     RETVAL
 
-char*
-ib_plan(sth)
+SV*
+ib_plan(sth, detailed = 0)
     SV *sth
+    int detailed
     ALIAS:
     fb_plan = 1
     CODE:
 {
     D_imp_sth(sth);
-    ISC_STATUS  status[ISC_STATUS_LENGTH];
-    char plan_info[1];
-    char plan_buffer[PLAN_BUFFER_LEN];
+    char *plan;
+    int   len, err;
 
-    RETVAL = NULL;
-	Zero(plan_buffer, sizeof(plan_buffer), char);
-    plan_info[0] = isc_info_sql_get_plan;
+    if (!imp_sth->stmt)
+        XSRETURN_UNDEF;
 
-    if (isc_dsql_sql_info(status, &(imp_sth->stmt), sizeof(plan_info), plan_info,
-                  sizeof(plan_buffer), plan_buffer))
-    {
-        if (ib_error_check(sth, status))
-        {
-            ib_cleanup_st_prepare(imp_sth);
-            XSRETURN_UNDEF;
-        }
-    }
-    if (plan_buffer[0] == isc_info_sql_get_plan) {
-        short l = (short) isc_vax_integer((char *)plan_buffer + 1, 2);
-		Newx(RETVAL, l + 2, char);
-        snprintf(RETVAL, l+2, "%.*s%s", l, plan_buffer + 3, "\n");
-        //PerlIO_printf(PerlIO_stderr(), "Len: %d, orig len: %d\n", strlen(imp_sth->plan), l);
-    }
+    /* the detailed (explained) plan needs Firebird 3.0 */
+    plan = _fb_sql_info_item(sth, imp_sth,
+               detailed ? isc_info_sql_explain_plan : isc_info_sql_get_plan,
+               &len, &err);
+    if (!plan)
+        XSRETURN_UNDEF;
+
+    RETVAL = newSVpvn(plan, len);
+    sv_catpvn(RETVAL, "\n", 1);
+    Safefree(plan);
 }
     OUTPUT:
     RETVAL
+
+#*******************************************************************************
+
+HV*
+fb_statement_info(sth)
+    SV *sth
+    CODE:
+{
+    D_imp_sth(sth);
+    static const char *stmt_types[] = {
+        NULL, "select", "insert", "update", "delete", "ddl", "get_segment",
+        "put_segment", "exec_procedure", "start_trans", "commit", "rollback",
+        "select_for_upd", "set_generator", "savepoint"
+    };
+    char *val;
+    int   len, err;
+
+    if (!imp_sth->stmt)
+        XSRETURN_UNDEF;
+
+    RETVAL = newHV();
+    sv_2mortal((SV *) RETVAL);
+
+    val = _fb_sql_info_item(sth, imp_sth, isc_info_sql_stmt_type, &len, &err);
+    if (err)
+        XSRETURN_UNDEF;
+    if (val)
+    {
+        IV t = len > 0 ? (IV) isc_vax_integer(val, (short) len) : 0;
+        if (t > 0 && t < (IV) (sizeof(stmt_types) / sizeof(stmt_types[0])))
+            (void)hv_store(RETVAL, "type", 4, newSVpv(stmt_types[t], 0), 0);
+        else
+            (void)hv_store(RETVAL, "type", 4, newSViv(t), 0);
+        Safefree(val);
+    }
+
+    val = _fb_sql_info_item(sth, imp_sth, isc_info_sql_get_plan, &len, &err);
+    if (err)
+        XSRETURN_UNDEF;
+    if (val)
+    {
+        /* the server starts plans with a newline */
+        char *s = val;
+        while (len > 0 && *s == '\n') { s++; len--; }
+        (void)hv_store(RETVAL, "plan", 4, newSVpvn(s, len), 0);
+        Safefree(val);
+    }
+
+    /* the rest is ignored by servers that do not know it */
+    {
+        static const struct { char item; const char *key; int is_int; } more[] = {
+            { 26, "explain_plan",       0 },   /* isc_info_sql_explain_plan, FB 3.0 */
+            { 28, "timeout_user",       1 },   /* isc_info_sql_stmt_timeout_user, FB 4.0 */
+            { 29, "timeout_run",        1 },   /* isc_info_sql_stmt_timeout_run */
+            { 32, "exec_path_blr_text", 0 },   /* isc_info_sql_exec_path_blr_text */
+        };
+        unsigned int i;
+        for (i = 0; i < sizeof(more) / sizeof(more[0]); i++)
+        {
+            val = _fb_sql_info_item(sth, imp_sth, more[i].item, &len, &err);
+            if (err)
+                XSRETURN_UNDEF;
+            if (!val)
+                continue;
+            if (more[i].is_int)
+                (void)hv_store(RETVAL, more[i].key, strlen(more[i].key),
+                    _fb_info_int(val, len), 0);
+            else
+            {
+                char *s = val;
+                int   l = len;
+                while (l > 0 && *s == '\n') { s++; l--; }
+                (void)hv_store(RETVAL, more[i].key, strlen(more[i].key),
+                    newSVpvn(s, l), 0);
+            }
+            Safefree(val);
+        }
+    }
+    SvREFCNT_inc((SV *) RETVAL);
+}
+    OUTPUT:
+    RETVAL
+    CLEANUP:
+    SvREFCNT_dec(RETVAL);

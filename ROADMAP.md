@@ -67,9 +67,10 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
       *(FB2.5+)*, 1.52
 - [x] Cheaper `ping` with `fb_ping` *(FB2.5+)* instead of a database info
       request; a failed `ping` no longer dies under `RaiseError`, 1.53
-- [ ] `fb_database_info` / `fb_tx_info`: new items such as `fb_info_wire_crypt`,
+- [x] `fb_database_info` / `fb_tx_info`: new items such as `fb_info_wire_crypt`,
       `fb_info_creation_timestamp_tz` *(FB4)*, statement info
       `isc_info_sql_stmt_timeout_*`, `isc_info_sql_exec_path_blr_text`
+      (`$sth->func('fb_statement_info')`, detailed `fb_plan`), 1.54
 - [ ] Streaming BLOB read/write (chunked, without holding the whole BLOB in
       memory)
 - [ ] Multi-row `RETURNING` from `INSERT/UPDATE/DELETE/MERGE` *(FB5)*:
