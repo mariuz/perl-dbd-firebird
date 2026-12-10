@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.51 [unreleased]
+1.51 [2026-12-10]
  * fb_set_tx_param under AutoCommit no longer drops every prepared
    statement; executing such a statement failed silently (RT#101393)
  * rollback with AutoCommit off keeps the prepared statements (it closes
