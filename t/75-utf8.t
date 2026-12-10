@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 #
-#   Test the ib_enable_utf8 attribute
+#   Test the fb_enable_utf8 attribute
 #
 
 use strict;
@@ -25,26 +25,26 @@ plan tests => 37;
 
 # first connect with charset ASCII
 my $dsn = $T->{tdsn};
-$dsn =~ s/(?<=ib_charset=)[^;]+/ASCII/;
+$dsn =~ s/(?<=fb_charset=)[^;]+/ASCII/;
 my $attr
     = { RaiseError => 1, PrintError => 0, AutoCommit => 1, ChopBlanks => 1 };
 my $dbh = DBI->connect( $dsn, $T->{user}, $T->{pass}, $attr );
 
-# …and try to turn on ib_enable_utf8 (should fail)
+# …and try to turn on fb_enable_utf8 (should fail)
 
 dies_ok(
-   sub { $dbh->{ib_enable_utf8} = 1 },
-   'Setting ib_enable_utf8 on charset ASCII db throws');
+   sub { $dbh->{fb_enable_utf8} = 1 },
+   'Setting fb_enable_utf8 on charset ASCII db throws');
 
 $dbh->disconnect;
 
 # now connect with UTF8 charset
-$dsn =~ s/(?<=ib_charset=)[^;]+/UTF8/;
+$dsn =~ s/(?<=fb_charset=)[^;]+/UTF8/;
 $dbh = DBI->connect( $dsn, $T->{user}, $T->{pass}, $attr );
 
-# …and try to set ib_enable_utf8 again
-ok( $dbh->{ib_enable_utf8} = 1, 'Set ib_enable_utf8' );
-ok( $dbh->{ib_enable_utf8}, 'Get ib_enable_utf8' );
+# …and try to set fb_enable_utf8 again
+ok( $dbh->{fb_enable_utf8} = 1, 'Set fb_enable_utf8' );
+ok( $dbh->{fb_enable_utf8}, 'Get fb_enable_utf8' );
 
 
 # ------- TESTS ------------------------------------------------------------- #
@@ -146,9 +146,9 @@ is( $row->[3], '€÷∞', 'bound unicode blob' );
 # unicode anymore
 #
 
-$dbh->{ib_enable_utf8} = 0;
+$dbh->{fb_enable_utf8} = 0;
 
-ok( !$dbh->{ib_enable_utf8}, 'Turn off ib_enable_utf8' );
+ok( !$dbh->{fb_enable_utf8}, 'Turn off fb_enable_utf8' );
 
 ok( $cursor->execute(4) );
 $row = $cursor->fetchrow_arrayref;

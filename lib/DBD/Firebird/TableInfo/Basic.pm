@@ -193,11 +193,11 @@ __eosql
         next unless $name_ok->($name);
         next unless $type_ok->($type);
 
-        push @data, [undef, undef, $name, $type, $remarks, $owner];
+        push @data, [undef, undef, $name, $type, $remarks, $owner, $owner];
     }
 
 	return $self->sponge($dbh, 'table_info', {
-        NAME => [qw(TABLE_CAT TABLE_SCHEM TABLE_NAME TABLE_TYPE REMARKS ib_owner_name)],
+        NAME => [qw(TABLE_CAT TABLE_SCHEM TABLE_NAME TABLE_TYPE REMARKS fb_owner_name ib_owner_name)],
         rows => \@data
     });
 }

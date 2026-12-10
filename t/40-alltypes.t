@@ -30,7 +30,7 @@ unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 else {
-    my $orig_ver = $dbh->func(version => 'ib_database_info')->{version};
+    my $orig_ver = $dbh->func(version => 'fb_database_info')->{version};
     (my $ver = $orig_ver) =~ s/.*\bFirebird\s*//;
 
     if ($ver =~ /^(\d+)\.(\d+)$/) {
@@ -141,9 +141,9 @@ my $cursor = $dbh->prepare($sql);
 ok($cursor->execute(@{$expected{VALUES}}), "INSERT in $table");
 
 ok(my $cursor2 = $dbh->prepare("SELECT * FROM $table", {
-    ib_timestampformat => '%Y-%m-%d %H:%M',
-    ib_dateformat => '%Y-%m-%d',
-    ib_timeformat => '%H:%M',
+    fb_timestampformat => '%Y-%m-%d %H:%M',
+    fb_dateformat => '%Y-%m-%d',
+    fb_timeformat => '%H:%M',
 }), "PREPARE");
 
 ok($cursor2->execute, "EXECUTE");

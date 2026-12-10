@@ -10,9 +10,9 @@
 use DBI;
 
 my $dbh = DBI->connect(
-    'dbi:Firebird:db=/srv/db/employee.fdb;host=localhost;ib_charset=UTF8',
+    'dbi:Firebird:db=/srv/db/employee.fdb;host=localhost;fb_charset=UTF8',
     'SYSDBA', 'masterkey',
-    { RaiseError => 1, AutoCommit => 1, ib_enable_utf8 => 1 },
+    { RaiseError => 1, AutoCommit => 1, fb_enable_utf8 => 1 },
 );
 
 my $sth = $dbh->prepare('SELECT emp_no, first_name FROM employee WHERE dept_no = ?');
@@ -29,10 +29,10 @@ while (my $row = $sth->fetchrow_hashref) {
 - All Firebird data types except arrays, including `BOOLEAN`, `INT128`,
   `NUMERIC/DECIMAL(38)`, `DECFLOAT`, `TIMESTAMP/TIME WITH TIME ZONE` and BLOBs
 - Transactions with full control of isolation level, lock resolution and
-  table reservation (`ib_set_tx_param`), soft commits
+  table reservation (`fb_set_tx_param`), soft commits
 - Database events (`POST_EVENT`): blocking waits and callbacks
-- Database and transaction information (`ib_database_info`, `ib_tx_info`),
-  query plans (`ib_plan`)
+- Database and transaction information (`fb_database_info`, `fb_tx_info`),
+  query plans (`fb_plan`)
 - Creating and dropping databases, `gfix`-style settings
 - `DBD::FirebirdEmbedded` for the embedded engine (no server needed)
 

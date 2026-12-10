@@ -21,7 +21,7 @@ plain SQL and already work. This list is about what the *driver* has to do.
       can be bound. Before this, fetching them returned `** unknown **` and
       binding failed.
 - [x] `type_info` lists BIGINT, INT128 and DECFLOAT, 1.42
-- [x] Optional native objects: `$dbh->{ib_bignum} = 1` returns
+- [x] Optional native objects: `$dbh->{fb_bignum} = 1` returns
       `Math::BigInt` / `Math::BigFloat` objects instead of strings, 1.43
 - [x] `type_info`: NUMERIC/DECIMAL precision is 38 on FB4+ (was 18), 1.43
 - [ ] Arrays (`SQL_ARRAY`): never supported
@@ -30,17 +30,17 @@ plain SQL and already work. This list is about what the *driver* has to do.
 
 - [x] `PRECISION` returns the byte length and `SCALE` is negative
       (Firebird's `sqlscale`); DBI expects digits and a non-negative scale.
-      Opt-in switch `ib_dbi_metadata => 1` (also standard `TYPE` codes for
+      Opt-in switch `fb_dbi_metadata => 1` (also standard `TYPE` codes for
       NUMERIC/DECIMAL, date/time and BLOB), 1.45
-- [ ] Make `ib_dbi_metadata` the default in a future major version
-- [x] Declared precision of NUMERIC/DECIMAL columns with `ib_dbi_metadata`,
+- [ ] Make `fb_dbi_metadata` the default in a future major version
+- [x] Declared precision of NUMERIC/DECIMAL columns with `fb_dbi_metadata`,
       looked up in `RDB$FIELDS.RDB$FIELD_PRECISION` for table, view and
       procedure columns (expressions still report the storage maximum), 1.46
 - [x] `NUM_OF_FIELDS`, `NAME`, `TYPE`, `PRECISION`, `SCALE`, `NULLABLE`
       available right after `prepare`, not only after `execute`, 1.44
 - [x] `column_info`, `foreign_key_info`, `statistics_info`, 1.47
 - [x] `last_insert_id` for identity columns *(FB3)*, from `INSERT ... RETURNING`;
-      opt-in `ib_auto_returning` adds the `RETURNING` to plain INSERTs, 1.48
+      opt-in `fb_auto_returning` adds the `RETURNING` to plain INSERTs, 1.48
 - [ ] Column and alias names longer than 31 bytes *(FB4: 63 characters)*:
       the legacy XSQLDA API truncates them. Needs the OO API
       (`IMessageMetadata`), see section 6.
@@ -49,22 +49,22 @@ plain SQL and already work. This list is about what the *driver* has to do.
 
 DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 
-- [x] `ib_session_time_zone` → `isc_dpb_session_time_zone` *(FB4)*
-- [x] `ib_set_bind` → `isc_dpb_set_bind` (e.g. `INT128 TO VARCHAR`) *(FB4)*
-- [x] `ib_decfloat_round` / `ib_decfloat_traps` *(FB4)*
-- [x] `ib_parallel_workers` → `isc_dpb_parallel_workers` *(FB5)*
-- [x] `ib_config` → `isc_dpb_config`: per-connection `firebird.conf`
+- [x] `fb_session_time_zone` → `isc_dpb_session_time_zone` *(FB4)*
+- [x] `fb_set_bind` → `isc_dpb_set_bind` (e.g. `INT128 TO VARCHAR`) *(FB4)*
+- [x] `fb_decfloat_round` / `fb_decfloat_traps` *(FB4)*
+- [x] `fb_parallel_workers` → `isc_dpb_parallel_workers` *(FB5)*
+- [x] `fb_config` → `isc_dpb_config`: per-connection `firebird.conf`
       settings such as `WireCrypt`, `WireCompression`, `AuthClient` *(FB3)*
-- [x] `ib_max_inline_blob_size` → `isc_dpb_max_inline_blob_size` *(FB5)*
-- [x] `ib_search_path` → `isc_dpb_search_path` *(FB6)*
+- [x] `fb_max_inline_blob_size` → `isc_dpb_max_inline_blob_size` *(FB5)*
+- [x] `fb_search_path` → `isc_dpb_search_path` *(FB6)*
 
 ## 4. Statement and connection control
 
-- [ ] Statement timeout: `$sth->{ib_timeout}` via `fb_dsql_set_timeout` *(FB4)*
+- [ ] Statement timeout: `$sth->{fb_timeout}` via `fb_dsql_set_timeout` *(FB4)*
 - [ ] Cancel a running statement from another thread / signal handler:
       `fb_cancel_operation` *(FB2.5+)*
 - [ ] Cheaper `ping` with `fb_ping` *(FB2.5+)* instead of a query
-- [ ] `ib_database_info` / `ib_tx_info`: new items such as `fb_info_wire_crypt`,
+- [ ] `fb_database_info` / `fb_tx_info`: new items such as `fb_info_wire_crypt`,
       `fb_info_creation_timestamp_tz` *(FB4)*, statement info
       `isc_info_sql_stmt_timeout_*`, `isc_info_sql_exec_path_blr_text`
 - [ ] Streaming BLOB read/write (chunked, without holding the whole BLOB in

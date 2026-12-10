@@ -107,7 +107,7 @@ sub connect_to_database {
             RaiseError     => 1,
             PrintError     => 0,
             AutoCommit     => 1,
-            ib_enable_utf8 => 1,
+            fb_enable_utf8 => 1,
         };
 
         # Merge attributes
@@ -265,7 +265,7 @@ sub get_dsn {
     my $db = $ENV{FIREBIRD_DATABASE} || File::Spec->catfile( File::Spec->tmpdir(),
         'dbd-fb-testdb.fdb' );
 
-    return "dbi:Firebird:db=$db;host=$host;ib_dialect=3;ib_charset="
+    return "dbi:Firebird:db=$db;host=$host;fb_dialect=3;fb_charset="
         . $self->get_charset;
 }
 
@@ -445,7 +445,7 @@ sub check_database {
     return 0 unless $dbh;
 
     # check the dialect
-    my $info = $dbh->func('db_sql_dialect', 'ib_database_info');
+    my $info = $dbh->func('db_sql_dialect', 'fb_database_info');
 
     $dbh->disconnect;
 
@@ -499,7 +499,7 @@ sub drop_test_database {
 
     return unless $dbh; # nothing to drop
 
-    $dbh->func('ib_drop_database') or return 'Error dropping test database';
+    $dbh->func('fb_drop_database') or return 'Error dropping test database';
 
     diag "Test database dropped";
 

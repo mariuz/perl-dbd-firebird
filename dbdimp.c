@@ -952,8 +952,8 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
         {
             (void) SvPV(dpb_opt[i], len);
             if (len > 255)
-                croak("%s: value too long (%lu bytes, at most 255)",
-                      ib_dpb_options[i].name, (unsigned long) len);
+                croak("fb_%s: value too long (%lu bytes, at most 255)",
+                      ib_dpb_options[i].name + 3, (unsigned long) len);
             DPB_PREP_STRING_LEN(buflen, len);
         }
     }
@@ -1188,10 +1188,31 @@ int dbd_db_rollback(SV *dbh, imp_dbh_t *imp_dbh)
 }
 
 
+/*
+ * Driver attributes are documented with the fb_ prefix; the old ib_ names
+ * still work. Internally they are matched by their ib_ name, so an fb_ key
+ * is rewritten into buf.
+ */
+#define IB_KEYBUF 64
+static char *ib_attr_key(SV *keysv, STRLEN *kl, char *buf)
+{
+    char *key = SvPV(keysv, *kl);
+
+    if (*kl > 3 && *kl < IB_KEYBUF && key[0] == 'f' && key[1] == 'b' && key[2] == '_')
+    {
+        Copy(key, buf, *kl + 1, char);
+        buf[0] = 'i';
+        buf[1] = 'b';
+        return buf;
+    }
+    return key;
+}
+
 int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
 {
     STRLEN  kl;
-    char *key   = SvPV(keysv, kl);
+    char keybuf[IB_KEYBUF];
+    char *key   = ib_attr_key(keysv, &kl, keybuf);
     int  on     = SvTRUE(valuesv)? 1: 0;
     int  oldval;
     int  set_frmts = 0;
@@ -1249,7 +1270,7 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
                 imp_dbh->ib_enable_utf8 = TRUE;
                 return TRUE;
             }
-            else croak( "ib_enable_utf8 requires ib_charset=UTF8 in DSN (you gave %s)", imp_dbh->ib_charset ? imp_dbh->ib_charset : "<nothing>" );
+            else croak( "fb_enable_utf8 requires fb_charset=UTF8 in DSN (you gave %s)", imp_dbh->ib_charset ? imp_dbh->ib_charset : "<nothing>" );
         }
         else {
             imp_dbh->ib_enable_utf8 = FALSE;
@@ -1301,7 +1322,8 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
 SV *dbd_db_FETCH_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv)
 {
     STRLEN  kl;
-    char *  key = SvPV(keysv, kl);
+    char    keybuf[IB_KEYBUF];
+    char *  key = ib_attr_key(keysv, &kl, keybuf);
     SV *    result = NULL;
 
     DBI_TRACE_imp_xxh(imp_dbh, 2, (DBIc_LOGPIO(imp_dbh), "dbd_db_FETCH - %s\n", key));
@@ -1446,6 +1468,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->prev_sth = NULL;
     imp_sth->next_sth = NULL;
 
+    /* prepare attributes come with ib_ names: DBD::Firebird::db::prepare
+       renames fb_ ones */
     if (attribs)
     {
         SV **svp;

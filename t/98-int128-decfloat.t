@@ -28,7 +28,7 @@ unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 
-my $orig_ver = $dbh->func( version => 'ib_database_info' )->{version};
+my $orig_ver = $dbh->func( version => 'fb_database_info' )->{version};
 ( my $ver = $orig_ver ) =~ s/.*\bFirebird\s*//;
 
 if ( $ver =~ /^(\d+)\.(\d+)/ ) {
@@ -162,12 +162,12 @@ for my $id ( sort keys %expected ) {
     is( $got, 2, 'DECFLOAT(34) as a WHERE parameter' );
 }
 
-# ------- ib_bignum: Math::BigInt / Math::BigFloat objects ------------------ #
+# ------- fb_bignum: Math::BigInt / Math::BigFloat objects ------------------ #
 
 {
-    ok( !$dbh->{ib_bignum}, 'ib_bignum is off by default' );
-    $dbh->{ib_bignum} = 1;
-    ok( $dbh->{ib_bignum}, 'ib_bignum can be switched on' );
+    ok( !$dbh->{fb_bignum}, 'fb_bignum is off by default' );
+    $dbh->{fb_bignum} = 1;
+    ok( $dbh->{fb_bignum}, 'fb_bignum can be switched on' );
 
     $sel->execute(1);
     my $row = $sel->fetchrow_arrayref;
@@ -210,14 +210,14 @@ for my $id ( sort keys %expected ) {
     my ($back) = $dbh->selectrow_array("SELECT I128 FROM $table WHERE ID = 7");
     is( "$back", '1329227995784915872903807060280344576', '... round trip' );
 
-    $dbh->{ib_bignum} = 0;
+    $dbh->{fb_bignum} = 0;
     ($back) = $dbh->selectrow_array("SELECT I128 FROM $table WHERE ID = 7");
-    ok( !ref $back, 'ib_bignum off: plain strings again' );
+    ok( !ref $back, 'fb_bignum off: plain strings again' );
 }
 
 {
-    my ( $dbh2, $err ) = $T->connect_to_database( { ib_bignum => 1 } );
-    ok( $dbh2 && $dbh2->{ib_bignum}, 'ib_bignum as a connect attribute' );
+    my ( $dbh2, $err ) = $T->connect_to_database( { fb_bignum => 1 } );
+    ok( $dbh2 && $dbh2->{fb_bignum}, 'fb_bignum as a connect attribute' );
     my ($v) = $dbh2->selectrow_array("SELECT CAST(5 AS INT128) FROM RDB\$DATABASE");
     isa_ok( $v, 'Math::BigInt' );
     $dbh2->disconnect;

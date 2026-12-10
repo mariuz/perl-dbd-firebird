@@ -70,11 +70,11 @@ DDL
     ok($dbh->do($_)) foreach @ddl; # 3 times
 }
 
-my $evh = $dbh->func('foo_inserted', 'foo_deleted', 'ib_init_event');
+my $evh = $dbh->func('foo_inserted', 'foo_deleted', 'fb_init_event');
 ok($evh);
 
-ok($dbh->func($evh, sub { print "about to cancel"; 1 }, 'ib_register_callback'));
-ok($dbh->func($evh, 'ib_cancel_callback'));
+ok($dbh->func($evh, sub { print "about to cancel"; 1 }, 'fb_register_callback'));
+ok($dbh->func($evh, 'fb_cancel_callback'));
 
 my $worker = sub {
     my $table = shift;
@@ -112,7 +112,7 @@ SKIP: {
             }
             1;
         },
-        'ib_register_callback'
+        'fb_register_callback'
     ), 'callback registered');
 
     my $t = threads->create($worker, $table, $test_dsn, $test_user, $test_password);
@@ -127,17 +127,17 @@ SKIP: {
         until ( $::CNT{'foo_inserted'} // 0 ) >= 5
            && ( $::CNT{'foo_deleted'}  // 0 ) >= 5
            || time > $deadline;
-    ok($dbh->func($evh, 'ib_cancel_callback'), 'callback unregistered');
+    ok($dbh->func($evh, 'fb_cancel_callback'), 'callback unregistered');
     is($::CNT{'foo_inserted'}, 5);
     is($::CNT{'foo_deleted'}, 5);
 
 SKIP: {
     skip
-        "automated test of ib_wait_event -- flagile under load",
+        "automated test of fb_wait_event -- flagile under load",
         4
         if $ENV{AUTOMATED_TESTING};
 
-    # test ib_wait_event
+    # test fb_wait_event
     %::CNT = ();
     $t = threads->create($worker, $table, $test_dsn, $test_user, $test_password, 0.2);
     ok($t, "create thread");
@@ -146,7 +146,7 @@ SKIP: {
     # (a fixed number of waits could block forever on the last one).
     until ( ( $::CNT{'foo_inserted'} // 0 ) >= 5
          && ( $::CNT{'foo_deleted'}  // 0 ) >= 5 ) {
-        my $posted_events = $dbh->func($evh, 'ib_wait_event')
+        my $posted_events = $dbh->func($evh, 'fb_wait_event')
             or last;
         while (my ($k, $v) = each %$posted_events) {
             $::CNT{$k} += $v;

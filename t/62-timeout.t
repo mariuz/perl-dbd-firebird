@@ -1,7 +1,7 @@
 #!/usr/local/bin/perl -w
 #
 #
-#   This is a test for Firebird 2.0's wait timeout for ib_set_tx_param().
+#   This is a test for Firebird 2.0's wait timeout for fb_set_tx_param().
 #
 
 use strict;
@@ -34,7 +34,7 @@ ok($dbh2, 'Connected to the database (2)');
 SKIP: {
     my $r = $dbh2->func(
         -lock_resolution => { 'wait' => 2 },
-        'ib_set_tx_param');
+        'fb_set_tx_param');
 
     defined $r or skip "wait timeout is not available", 12;
 
@@ -53,7 +53,7 @@ SKIP: {
     throws_ok {
         $dbh2->func(
             -lock_resolution => { 'no_wait' => 2 },
-            'ib_set_tx_param'
+            'fb_set_tx_param'
         );
     }
     qr/The only valid key is 'wait'/, "try invalid lock resolution";

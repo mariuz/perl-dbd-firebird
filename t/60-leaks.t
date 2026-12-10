@@ -171,8 +171,8 @@ ok($nok == 0, "Memory leak test in fetchrow_hashref");
 $ok = 0; $nok = 0;
 for (my $i = 0;  $i < $COUNT_EVENTS;  $i++) {
     {
-        my $evh = $dbh->func('imaginary_event', 'ib_init_event');
-        BAIL_OUT ("ib_init_event failed") unless $evh;
+        my $evh = $dbh->func('imaginary_event', 'fb_init_event');
+        BAIL_OUT ("fb_init_event failed") unless $evh;
         BAIL_OUT ("event is not a reference") unless ref($evh);
         BAIL_OUT ("event is an unknown reference ".ref($evh)) unless ref($evh) eq 'DBD::Firebird::Event';
         undef($evh);

@@ -1,5 +1,5 @@
 #!/usr/bin/perl -w
-# test for ib_database_info()
+# test for fb_database_info()
 
 use strict;
 use warnings;
@@ -55,7 +55,7 @@ my @items = qw/
         creation_date
 /;
 
-my $info = $dbh1->func(@items, 'ib_database_info');
+my $info = $dbh1->func(@items, 'fb_database_info');
 ok($info);
 note(explain($info));
 
@@ -67,24 +67,24 @@ SKIP: {
     my ($dbh2, $error_str2) = $T->connect_to_database({AutoCommit => 0 });
     ok($dbh2);
 
-    is($dbh2->func($k, 'ib_database_info')->{$k}, 0, "tx count should be 0, no tx started yet");
+    is($dbh2->func($k, 'fb_database_info')->{$k}, 0, "tx count should be 0, no tx started yet");
 
     ok( $dbh2->selectall_arrayref(q{SELECT COUNT(1) FROM RDB$DATABASE}) );
 
-    is($dbh2->func($k, 'ib_database_info')->{$k}, 1, "tx count should be 1");
+    is($dbh2->func($k, 'fb_database_info')->{$k}, 1, "tx count should be 1");
 
     ok($dbh2->commit);
 
-    is($dbh2->func($k, 'ib_database_info')->{$k}, 0, "tx count should be 0 after commit");
+    is($dbh2->func($k, 'fb_database_info')->{$k}, 0, "tx count should be 0 after commit");
 
     ok($dbh2->disconnect);
 
     ok($dbh1->disconnect);
 
-    $dbh1 = DBI->connect($test_dsn . ';ib_dbkey_scope=1', $test_user, $test_password);
+    $dbh1 = DBI->connect($test_dsn . ';fb_dbkey_scope=1', $test_user, $test_password);
     ok($dbh1);
 
-    is($dbh1->func($k, 'ib_database_info')->{$k}, 1, "tx count should be 1, with dbkey_scope = 1");
+    is($dbh1->func($k, 'fb_database_info')->{$k}, 1, "tx count should be 1, with dbkey_scope = 1");
 }
 
 ok($dbh1->disconnect);

@@ -107,9 +107,9 @@ ok(
     my $cursor = $dbh->prepare(
         "SELECT * FROM $table",
         {
-            ib_timestampformat => 'TM',
-            ib_dateformat      => 'TM',
-            ib_timeformat      => 'TM',
+            fb_timestampformat => 'TM',
+            fb_dateformat      => 'TM',
+            fb_timeformat      => 'TM',
         }
     )
 );

@@ -1,9 +1,14 @@
 Revision history for Perl extension DBD::Firebird.
 1.49 [unreleased]
+ * driver-specific names now use the fb_ prefix: DSN parameters
+   (fb_charset, fb_dialect, ...), attributes ($dbh->{fb_enable_utf8}, ...),
+   private methods ($dbh->func('fb_database_info'), ...) and catalog columns
+   (FB_OWNER_NAME, FB_COMPUTED_SOURCE, ...). The old ib_ names still work
+   as aliases, and IB_ catalog columns follow at the end of the row
  * new connection options, in the DSN or as connect() attributes:
-   ib_session_time_zone, ib_set_bind, ib_decfloat_round, ib_decfloat_traps
-   (FB4), ib_parallel_workers, ib_max_inline_blob_size (FB5), ib_config
-   (per-connection firebird.conf settings, FB3) and ib_search_path (FB6);
+   fb_session_time_zone, fb_set_bind, fb_decfloat_round, fb_decfloat_traps
+   (FB4), fb_parallel_workers, fb_max_inline_blob_size (FB5), fb_config
+   (per-connection firebird.conf settings, FB3) and fb_search_path (FB6);
    older servers ignore them
 1.48 [2026-12-09]
  * last_insert_id: returns a value of the last INSERT ... RETURNING on the
