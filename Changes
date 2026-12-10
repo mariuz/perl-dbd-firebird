@@ -1,4 +1,17 @@
 Revision history for Perl extension DBD::Firebird.
+1.51 [unreleased]
+ * fb_set_tx_param under AutoCommit no longer drops every prepared
+   statement; executing such a statement failed silently (RT#101393)
+ * rollback with AutoCommit off keeps the prepared statements (it closes
+   their cursors) instead of dropping them; a cached INSERT executed after a
+   rollback did nothing and reported success (RT#55244)
+ * executing a statement that was dropped (after DDL) raises an error
+   instead of returning undef without one
+ * Makefile.PL finds ibase.h in /usr/include when there is no fb_config or
+   isql-fb (Debian/Ubuntu with only firebird-dev installed) (RT#140139)
+ * README: the embedded engine needs ICU at run time (RT#153603)
+ * DBD::FirebirdEmbedded docs: building and run-time setup for Firebird 3.0
+   and later (RT#90133)
 1.50 [2026-12-10]
  * statement timeouts (Firebird 4.0+ client and server): $sth->{fb_timeout}
    in milliseconds, also as a prepare attribute; $dbh->{fb_timeout} (or the

@@ -162,6 +162,12 @@ the firebird API version value from the C<FB_API_VER> define.
 sub detect_firebird_api_version {
     return if $FB::API_VER;
 
+    unless ($FB::INC) {
+        help_message();
+        die "Firebird header ibase.h not found: install the Firebird"
+          . " development package or set FIREBIRD_INCLUDE\n";
+    }
+
     open( my $fh, '<', File::Spec->catfile( $FB::INC, 'ibase.h' ) )
         or die "open($FB::INC/ibase.h): $!";
     while (<$fh>) {
@@ -240,6 +246,15 @@ sub locate_firebird {
         }
     }
 
+    # Only the client library and its headers are installed, no isql
+    # (Debian/Ubuntu: libfbclient2 + firebird-dev): use the standard
+    # include dir that has ibase.h and let the linker find libfbclient.
+    unless ( $FB::INC and -f File::Spec->catfile( $FB::INC, 'ibase.h' ) ) {
+        my ($inc) = grep { -f File::Spec->catfile( $_, 'ibase.h' ) }
+          search_fb_inc_dirs();
+        $FB::INC = $inc if $inc;
+    }
+
     return;
 }
 
@@ -292,7 +307,11 @@ sub alternative_locations {
     @fid = search_fb_inc_dirs() if $find_what eq q{inc};
 
     foreach my $dir ( @fid ) {
-        return $dir if -d $dir;
+        next unless -d $dir;
+        # Debian's /usr/include/firebird has only the OO API headers
+        next if $find_what eq q{inc}
+          and !-f File::Spec->catfile( $dir, 'ibase.h' );
+        return $dir;
     }
 
     help_message();
@@ -332,6 +351,8 @@ sub search_fb_inc_dirs {
         qw{
           /usr/include/firebird
           /usr/local/include/firebird
+          /usr/include
+          /usr/local/include
         },
     );
 }
@@ -737,11 +758,37 @@ sub create_embedded_files {
                     $_[0] .= <<EOT;
 
 
-B<DBD::FirebirdEmbedded> is a variant of L<DBD::Firebird>, linked with the
-Firebird embedded library, F<libfbembed>. In addition to the ability to work
-with remote Firebird servers (which DBD::Firebird has, being linked with the
-Firebird client library, F<libfbclient>), DBD::FirebirdEmbedded can be used to
-work with Firebird databases without the need of a dedicated Firebird server.
+B<DBD::FirebirdEmbedded> is a variant of L<DBD::Firebird> that opens
+database files directly, with the Firebird engine running inside the Perl
+process, without the need of a dedicated Firebird server. It can still work
+with remote Firebird servers, exactly like L<DBD::Firebird>.
+
+=head2 Building
+
+C<perl Makefile.PL> builds DBD::FirebirdEmbedded next to L<DBD::Firebird> when
+it finds the headers of Firebird 3.0 or later, or the F<libfbembed> library
+of Firebird 2.5. Nothing else is needed at build time.
+
+With Firebird 3.0 and later there is no separate embedded library: the
+module is linked with the client library, F<libfbclient> (F<fbclient.dll> on
+Windows), which loads the engine plugin (F<libEngine12.so> for Firebird 3,
+F<libEngine13.so> for Firebird 4 and later; F<engine*.dll> on Windows) for
+connections without a host. With Firebird 2.5 it is linked with
+F<libfbembed>.
+
+=head2 Run time
+
+The engine needs the files of a Firebird installation: the F<plugins>
+directory with the engine plugin, F<intl> (character sets), F<firebird.msg>
+and F<firebird.conf>. When Firebird is not installed in its standard place,
+set the C<FIREBIRD> environment variable to the directory that has them. On
+Windows the embedded kit (the zip package) can be unpacked anywhere; put
+that directory first in C<PATH> or set C<FIREBIRD> to it.
+
+The engine also loads the ICU libraries at run time. Some distributions do
+not install them with Firebird ("Could not find acceptable ICU library"):
+install ICU (C<libicu> on Fedora) or, on Windows, keep the F<icu*.dll> files
+of the kit next to F<fbclient.dll>.
 
 The following things should be set up first:
 
@@ -749,8 +796,11 @@ The following things should be set up first:
 
 =item Username/password
 
-These should be unset. Both in the C<< DBI->connection(...) >> call and in the
-environment (C<ISC_USER>, C<ISC_PASSWORD>, C<DBI_USER>, C<DBI_PASSWORD> variables).
+The password is not checked. Leave both unset, in the
+C<< DBI->connection(...) >> call and in the environment (C<ISC_USER>,
+C<ISC_PASSWORD>, C<DBI_USER>, C<DBI_PASSWORD> variables), or give only a user
+name: with Firebird 3.0 and later it is the SQL user that privileges are
+checked for.
 
 =item Firebird lock directory
 
@@ -773,7 +823,7 @@ Obviously, the process needs to be able to read/write the database file.
 =head1 COMPARISON WITH DBD::FIREBIRD
 
 DBD::FirebirdEmbedded provides exactly the same functionality as the Firebird
-server of the same version as the F<libfbembed> library. It still can work with
+server of the same version as the engine it loads. It still can work with
 remote datases, in which case the use is exactly the same (DSN, environment) as
 with the regular L<DBD::Firebird>.
 
@@ -784,7 +834,7 @@ with the regular L<DBD::Firebird>.
 =item Standalone work with Firebird databases
 
 No need to setup/administer a Firebird server. All the server functionality is
-available via the F<libfbembed> library. Shared access to databases is still
+available in the Perl process. Shared access to databases is still
 possible (but read L</Firebird lock directory> above).
 
 =item No network latency
@@ -800,8 +850,8 @@ Working directly with the database file eliminates possible network delays
 
 =item Memory footprint
 
-The F<libfbembed> library contains a fully functional Firebird server and is
-therefore bigger than the ordinary client library, F<libfbclient>.
+The process loads a fully functional Firebird engine, which is much bigger
+than the client library alone.
 
 =item Setup complexity
 

@@ -21,7 +21,7 @@ unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 else {
-    plan tests => 6;
+    plan tests => 7;
 }
 
 ok($dbh, 'Connected to the database');
@@ -40,6 +40,8 @@ $dbh->rollback;
 
 $sth = $dbh->prepare_cached($insert_sql);
 ok( $sth->execute(), 'cached statement execues after rollback' );
+is( $dbh->selectrow_array("SELECT COUNT(*) FROM $table"), 1,
+    'and it really inserted the row' );
 
 ok( $dbh->do("DROP TABLE $table") );
 $dbh->commit;
