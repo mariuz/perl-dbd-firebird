@@ -62,6 +62,7 @@ t/dbi-cancel.t
 t/dbi-catalog_info.t
 t/dbi-connect-options.t
 t/dbi-ib-names.t
+t/dbi-info-items.t
 t/dbi-ping.t
 t/dbi-statement-timeout.t
 t/dbi-last_insert_id.t

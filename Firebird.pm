@@ -1959,23 +1959,91 @@ up.
 
  $hash_ref = $dbh->func('fb_tx_info');
 
-Retrieve information about current active transaction.
+Retrieve information about current active transaction: C<id>,
+C<oldest_interesting>, C<oldest_active>, C<oldest_snapshot>, C<lock_timeout>,
+C<access> (C<readonly> or C<readwrite>) and C<isolation>: C<consistency>,
+C<snapshot (concurrency)>, or for read committed a hash
+C<< { read_committed => $mode } >> with C<$mode> C<rec_version>,
+C<no_rec_version> or C<read_consistency> (Firebird 4.0+ servers run read
+committed transactions with read consistency by default). Since 1.54 also
+C<dbpath> (Firebird 3.0+) and C<snapshot_number> (Firebird 4.0+).
 
 =item C<fb_database_info>
 
  $hash_ref = $dbh->func(@info, 'fb_database_info');
  $hash_ref = $dbh->func([@info], 'fb_database_info');
 
-Retrieve database information from current connection. 
+Retrieve database information from current connection. C<@info> names the
+items; the hash has a key for each item the server answered. Unknown names,
+and items the server does not know, are left out.
+
+Database characteristics: C<allocation>, C<base_level>, C<db_id>,
+C<implementation>, C<no_reserve>, C<db_read_only>, C<ods_version>,
+C<ods_minor_version>, C<page_size>, C<version>, C<firebird_version>,
+C<db_sql_dialect>, C<creation_date>; environment: C<current_memory>,
+C<forced_writes>, C<max_memory>, C<num_buffers>, C<sweep_interval>,
+C<user_names>, C<active_tran_count>; statistics: C<fetches>, C<marks>,
+C<reads>, C<writes>.
+
+Since 1.54:
+
+=over
+
+=item * C<db_size_in_pages>, C<oldest_transaction>, C<oldest_active>,
+C<oldest_snapshot>, C<next_transaction>
+
+=item * Firebird 3.0: C<pages_used>, C<pages_free>
+
+=item * Firebird 4.0: C<creation_timestamp_tz> (in UTC, as
+C<YYYY-MM-DD HH:MM:SS.NNNN +00:00>), C<username>, C<sqlrole>, C<db_guid>,
+C<protocol_version>, C<next_attachment>, C<next_statement>, C<wire_crypt>
+(the wire encryption plugin, empty if the connection is not encrypted),
+C<crypt_plugin> (database encryption plugin), C<conn_flags>
+(C<< { compressed => 0|1, encrypted => 0|1 } >>), C<crypt_state>
+(C<< { encrypted => 0|1, process => 0|1 } >>), C<replica_mode> (C<none>,
+C<read_only> or C<read_write>), C<statement_timeout_db> and
+C<statement_timeout_att> (milliseconds), C<ses_idle_timeout_db>,
+C<ses_idle_timeout_att> and C<ses_idle_timeout_run> (seconds)
+
+=item * Firebird 5.0: C<parallel_workers>; wire statistics of the client
+library: C<wire_out_packets>, C<wire_in_packets>, C<wire_out_bytes>,
+C<wire_in_bytes>, C<wire_snd_packets>, C<wire_rcv_packets>,
+C<wire_snd_bytes>, C<wire_rcv_bytes>, C<wire_roundtrips>;
+C<max_blob_cache_size>, C<max_inline_blob_size>
+
+=back
+
+ my $info = $dbh->func(qw(wire_crypt conn_flags username), 'fb_database_info');
+ print "encrypted\n" if $info->{conn_flags}{encrypted};
 
 =item C<fb_plan>
 
  $plan = $sth->func('fb_plan');
+ $plan = $sth->func(1, 'fb_plan');
 
-Retrieve query plan from a prepared SQL statement. 
+Retrieve query plan from a prepared SQL statement.
 
  my $sth = $dbh->prepare('SELECT * FROM foo');
  print $sth->func('fb_plan'); # PLAN (FOO NATURAL)
+
+With a true argument it returns the detailed (explained) plan instead,
+the one C<SET EXPLAIN> shows in C<isql> (Firebird 3.0+; undef with an older
+server) (since 1.54):
+
+ print $sth->func(1, 'fb_plan');
+ # Select Expression
+ #     -> Table "FOO" Full Scan
+
+=item C<fb_statement_info>
+
+ $hash_ref = $sth->func('fb_statement_info');
+
+Information about a prepared statement (since 1.54): C<type> (C<select>,
+C<insert>, C<update>, C<delete>, C<ddl>, C<exec_procedure>,
+C<select_for_upd>, ...), C<plan>, C<explain_plan> (Firebird 3.0+), and
+C<timeout_user> (the statement's own timeout) and C<timeout_run> (the
+timeout of its last run) in milliseconds (Firebird 4.0+), and
+C<exec_path_blr_text> when the server supports it.
 
 =item C<fb_drop_database>
 

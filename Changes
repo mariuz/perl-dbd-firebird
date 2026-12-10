@@ -1,4 +1,20 @@
 Revision history for Perl extension DBD::Firebird.
+1.54 [unreleased]
+ * fb_database_info: new items from Firebird 2.0 to 5.0, among them
+   creation_timestamp_tz, wire_crypt, conn_flags, username, sqlrole,
+   db_guid, statement and idle timeouts, replica_mode, parallel_workers,
+   pages_used/pages_free and the client's wire statistics
+ * fb_database_info: no fixed limit on the number of items (more than 29
+   overflowed a buffer), a truncated reply is fetched again with a larger
+   buffer, and the argument list is no longer read one past its end
+ * fb_tx_info: read committed with read consistency (the Firebird 4.0+
+   default) is reported instead of a missing isolation and an
+   "unrecognized byte" warning; new dbpath and snapshot_number
+ * $sth->func('fb_statement_info'): statement type, plan, detailed plan,
+   timeout_user/timeout_run and exec_path_blr_text
+ * $sth->func(1, 'fb_plan') returns the detailed (explained) plan
+   (Firebird 3.0+); fb_plan no longer leaks its result string
+
 1.53 [2026-12-10]
  * $dbh->ping uses fb_ping (Firebird 2.5+ client): one round trip, no SQL,
    no transaction
