@@ -1111,9 +1111,33 @@ int dbd_db_ping(SV *dbh)
 
     DBI_TRACE_imp_xxh(imp_dbh, 1, (DBIc_LOGPIO(imp_dbh), "dbd_db_ping\n"));
 
+    if (!imp_dbh->db)
+        return FALSE;
+
+    /*
+     * A failed ping only returns false: it does not set err, so it neither
+     * dies under RaiseError nor warns under PrintError.
+     */
+#if defined(FB_API_VER) && FB_API_VER >= 25
+    /* fb_ping: one round trip, no transaction, nothing to parse */
+    if (fb_ping(status, &(imp_dbh->db)) == 0)
+        return TRUE;
+
+    /* a server or provider without fb_ping: ask for database info instead */
+    if (status[1] != isc_unavailable && status[1] != isc_wish_list)
+    {
+        DBI_TRACE_imp_xxh(imp_dbh, 1, (DBIc_LOGPIO(imp_dbh),
+            "dbd_db_ping: fb_ping failed, error %ld\n", (long) status[1]));
+        return FALSE;
+    }
+#endif
+
     if (isc_database_info(status, &(imp_dbh->db), sizeof(req), req, sizeof(buffer), buffer))
-        if (ib_error_check(dbh, status))
-            return FALSE;
+    {
+        DBI_TRACE_imp_xxh(imp_dbh, 1, (DBIc_LOGPIO(imp_dbh),
+            "dbd_db_ping: isc_database_info failed, error %ld\n", (long) status[1]));
+        return FALSE;
+    }
     return TRUE;
 }
 
