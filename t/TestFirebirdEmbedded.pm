@@ -81,8 +81,8 @@ sub get_dsn {
 
     return join( ';',
         "dbi:FirebirdEmbedded:db=" . $self->get_path,
-        "ib_dialect=3",
-        'ib_charset=' . $self->get_charset );
+        "fb_dialect=3",
+        'fb_charset=' . $self->get_charset );
 }
 
 sub check_dsn {

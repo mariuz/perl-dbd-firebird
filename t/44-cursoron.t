@@ -6,7 +6,7 @@
 
 # 2011-01-29 stefansbv
 # New version based on t/testlib.pl and Firebird.dbtest
-#  same test as 40cursor.t except ib_softcommit is enabled
+#  same test as 40cursor.t except fb_softcommit is enabled
 
 use strict;
 use warnings;
@@ -38,7 +38,7 @@ ok($dbh, 'Connected to the database');
 
 # ------- TESTS ------------------------------------------------------------- #
 
-$dbh->{ib_softcommit} = 1;
+$dbh->{fb_softcommit} = 1;
 
 #
 #   Find a possible new table name

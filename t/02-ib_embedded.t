@@ -16,5 +16,5 @@ ok(!$error, "Connected to database") or diag($error);
 
 my $is_embedded = ( ref($T) eq 'TestFirebirdEmbedded' );
 
-is( $dbh->{ib_embedded}, $is_embedded,
-    'ib_embedded is true only for FirebirdEmbedded' );
+is( $dbh->{fb_embedded}, $is_embedded,
+    'fb_embedded is true only for FirebirdEmbedded' );

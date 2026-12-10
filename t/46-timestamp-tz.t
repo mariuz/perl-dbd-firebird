@@ -29,7 +29,7 @@ unless ( $dbh->isa('DBI::db') ) {
 }
 
 # Check Firebird server version - TIMESTAMP WITH TIME ZONE requires FB 4.0+
-my $orig_ver = $dbh->func( version => 'ib_database_info' )->{version};
+my $orig_ver = $dbh->func( version => 'fb_database_info' )->{version};
 ( my $ver = $orig_ver ) =~ s/.*\bFirebird\s*//;
 
 if ( $ver =~ /^(\d+)\.(\d+)/ ) {
@@ -118,8 +118,8 @@ ok(
     my $cursor = $dbh->prepare(
         "SELECT ID, A_TIMESTAMP_TZ, A_TIME_TZ FROM $table ORDER BY ID",
         {
-            ib_timestampformat => 'ISO',
-            ib_timeformat      => 'ISO',
+            fb_timestampformat => 'ISO',
+            fb_timeformat      => 'ISO',
         }
     ),
     'PREPARE SELECT (ISO format)'
@@ -177,8 +177,8 @@ ok(
     my $cursor_tm = $dbh->prepare(
         "SELECT ID, A_TIMESTAMP_TZ, A_TIME_TZ FROM $table WHERE ID = 1",
         {
-            ib_timestampformat => 'TM',
-            ib_timeformat      => 'TM',
+            fb_timestampformat => 'TM',
+            fb_timeformat      => 'TM',
         }
     ),
     'PREPARE SELECT (TM format)'

@@ -21,7 +21,7 @@ unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 else {
-    my $orig_ver = $dbh->func(version => 'ib_database_info')->{version};
+    my $orig_ver = $dbh->func(version => 'fb_database_info')->{version};
     (my $ver = $orig_ver) =~ s/.*\bFirebird\s*//;
 
     if ($ver =~ /^(\d+)\.(\d+)/) {    # e.g. "5.0" or "6.0 d4b7172" (snapshot)

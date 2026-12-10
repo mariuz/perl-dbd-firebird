@@ -71,7 +71,7 @@ DDL
 # detect SIGNAL availability
 my $sig_ok = grep { /HUP$/ } split(/ /, $Config{sig_name});
 
-$dbh->disconnect if $dbh->{ib_embedded};
+$dbh->disconnect if $dbh->{fb_embedded};
 
 # try fork
 {
@@ -88,7 +88,7 @@ SKIP: {
         my ($dbh, $error_str) = $T->connect_to_database();
         ok($dbh, "Connected: $pid");
 
-        my $evh = $dbh->func('foo_inserted', 'foo_deleted', 'ib_init_event');
+        my $evh = $dbh->func('foo_inserted', 'foo_deleted', 'fb_init_event');
         ok($evh);
 
         ok($dbh->func($evh,
@@ -100,7 +100,7 @@ SKIP: {
                 }
                 1;
             },
-            'ib_register_callback'
+            'fb_register_callback'
         ), "Event callback registered");
 
         kill SIGHUP => $pid;
@@ -108,7 +108,7 @@ SKIP: {
         BAIL_OUT("Kid exit status: $?") unless $? == 0;
         # then wait until foo_deleted gets posted
         while (not exists $::CNT{'foo_deleted'}) {}
-        ok($dbh->func($evh, 'ib_cancel_callback'));
+        ok($dbh->func($evh, 'fb_cancel_callback'));
         ok($dbh->disconnect);
         is($::CNT{'foo_inserted'}, 5, "compare number of inserts");
         is($::CNT{'foo_deleted'}, 5, "compare number of deleted rows");
@@ -142,7 +142,7 @@ SKIP: {
     }
 }}
 
-($dbh, $error_str) = $T->connect_to_database() if $dbh->{ib_embedded};
+($dbh, $error_str) = $T->connect_to_database() if $dbh->{fb_embedded};
 
 ok($dbh->do(qq(DROP TRIGGER ins_${table}_trig)));
 ok($dbh->do(qq(DROP TRIGGER del_${table}_trig)));

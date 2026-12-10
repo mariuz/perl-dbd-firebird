@@ -22,7 +22,7 @@ unless ($dbh->isa('DBI::db')) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 else {
-    my $orig_ver = $dbh->func(version => 'ib_database_info')->{version};
+    my $orig_ver = $dbh->func(version => 'fb_database_info')->{version};
     (my $ver = $orig_ver) =~ s/.*\bFirebird\s*//;
 
     if ($ver =~ /^(\d+)\.(\d+)/) {    # e.g. "5.0" or "6.0 d4b7172" (snapshot)
@@ -77,22 +77,22 @@ is($cnt, 1, "Single connection logged (trigger works)");
 ok($dbh->disconnect, 'DISCONNECT');
 
 ($dbh, $error_str) =
-  $T->connect_to_database({ ib_db_triggers => 0 });
+  $T->connect_to_database({ fb_db_triggers => 0 });
 
-ok($dbh, 'reconnected wuth ib_db_triggers=0');
+ok($dbh, 'reconnected wuth fb_db_triggers=0');
 
 ($cnt) = $dbh->selectrow_array("SELECT COUNT(*) FROM conn_log");
-is($cnt, 1, "Still single connection logged (ib_db_triggers=0 works)");
+is($cnt, 1, "Still single connection logged (fb_db_triggers=0 works)");
 
 ok($dbh->disconnect, 'DISCONNECT');
 
 ($dbh, $error_str) =
-  $T->connect_to_database({ ib_db_triggers => 1 });
+  $T->connect_to_database({ fb_db_triggers => 1 });
 
-ok($dbh, 'reconnected with ib_db_triggers=1');
+ok($dbh, 'reconnected with fb_db_triggers=1');
 
 ($cnt) = $dbh->selectrow_array("SELECT COUNT(*) FROM conn_log");
-is($cnt, 2, "Two connections logged (ib_db_triggers=1 works)");
+is($cnt, 2, "Two connections logged (fb_db_triggers=1 works)");
 
 #
 #  Drop the test table/trigger

@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 #
-#   ib_dbi_metadata: TYPE, PRECISION and SCALE statement attributes as DBI
+#   fb_dbi_metadata: TYPE, PRECISION and SCALE statement attributes as DBI
 #   defines them (digits, non-negative scale, standard type codes).
 #
 
@@ -25,7 +25,7 @@ unless ( $dbh->isa('DBI::db') ) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
 
-my $orig_ver = $dbh->func( version => 'ib_database_info' )->{version};
+my $orig_ver = $dbh->func( version => 'fb_database_info' )->{version};
 ( my $ver = $orig_ver ) =~ s/.*\bFirebird\s*//;
 my ($major) = $ver =~ /^(\d+)\./;
 $major ||= 0;
@@ -77,7 +77,7 @@ my $sql = "SELECT " . join( ', ', map { $_->[0] } @cols ) . " FROM $table";
 
 # ------- default: unchanged legacy values ----------------------------------- #
 
-ok( !$dbh->{ib_dbi_metadata}, 'ib_dbi_metadata is off by default' );
+ok( !$dbh->{fb_dbi_metadata}, 'fb_dbi_metadata is off by default' );
 my %legacy;
 {
     my $sth = $dbh->prepare($sql);
@@ -89,10 +89,10 @@ my %legacy;
     is( $legacy{PRECISION}[ $idx{I} ],  4,           'legacy: INTEGER PRECISION is 4 (bytes)' );
 }
 
-# ------- ib_dbi_metadata ---------------------------------------------------- #
+# ------- fb_dbi_metadata ---------------------------------------------------- #
 
-$dbh->{ib_dbi_metadata} = 1;
-ok( $dbh->{ib_dbi_metadata}, 'ib_dbi_metadata switched on' );
+$dbh->{fb_dbi_metadata} = 1;
+ok( $dbh->{fb_dbi_metadata}, 'fb_dbi_metadata switched on' );
 
 {
     my $sth = $dbh->prepare($sql);
@@ -183,14 +183,14 @@ ok( $dbh->do("DROP DOMAIN $domain"),  'DROP DOMAIN' );
 
 # connect attribute
 {
-    my ( $dbh2, $err ) = $T->connect_to_database( { ib_dbi_metadata => 1 } );
-    ok( $dbh2 && $dbh2->{ib_dbi_metadata}, 'ib_dbi_metadata as a connect attribute' );
+    my ( $dbh2, $err ) = $T->connect_to_database( { fb_dbi_metadata => 1 } );
+    ok( $dbh2 && $dbh2->{fb_dbi_metadata}, 'fb_dbi_metadata as a connect attribute' );
     my $sth = $dbh2->prepare("SELECT N9 FROM $table");
     is( $sth->{SCALE}[0], 3, '... gives DBI-style SCALE' );
     $dbh2->disconnect;
 }
 
-$dbh->{ib_dbi_metadata} = 0;
+$dbh->{fb_dbi_metadata} = 0;
 ok( $dbh->do("DROP TABLE $table"), "DROP TABLE $table" );
 ok( $dbh->disconnect, 'disconnect' );
 

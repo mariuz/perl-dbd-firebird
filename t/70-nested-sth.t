@@ -64,7 +64,7 @@ ok($table);
         }
 
         ok($dbh->commit);
-        not $dbh->{ib_softcommit} and $dbh->{ib_softcommit} = 1
+        not $dbh->{fb_softcommit} and $dbh->{fb_softcommit} = 1
             and goto TRY_HARD_SOFT_COMMIT;
     }
 }
@@ -72,8 +72,8 @@ ok($table);
 # now try AC on
 ok($dbh->{AutoCommit});
 
-# AC on ONLY works provided that ib_softcommit is on
-$dbh->{ib_softcommit} = 1;
+# AC on ONLY works provided that fb_softcommit is on
+$dbh->{fb_softcommit} = 1;
 
 {
     my $sth1 = $dbh->prepare("SELECT * FROM $table");

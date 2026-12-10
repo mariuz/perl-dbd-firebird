@@ -37,10 +37,10 @@ else {
 
 ok($dbh, 'Connected to the database');
 
-# IB/FB derivatives can add at least 'ib_owner_name'
+# IB/FB derivatives can add at least 'fb_owner_name'
 # (rdb$relations.rdb$owner_name) to the ordinary DBI table_info() fields.
 use constant TI_IB_FIELDS =>
-             [ @{TI_DBI_FIELDS()}, 'IB_OWNER_NAME' ];
+             [ @{TI_DBI_FIELDS()}, 'FB_OWNER_NAME' ];
 
 sub contains {
     my ($superset, $subset) = @_;

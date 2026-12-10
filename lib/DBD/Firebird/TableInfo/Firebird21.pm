@@ -42,6 +42,19 @@ sub list_tables {
     # "The Firebird System Tables Exposed"
     # Martijn Tonies, 6th Worldwide Firebird Conference 2008
     # Bergamo, Italy
+    # FB_RELATION_TYPE, and IB_RELATION_TYPE, its old name
+    my $relation_type = <<'__eosql';
+         CASE rdb$relation_type
+           WHEN 0 THEN 'Persistent'
+           WHEN 1 THEN 'View'
+           WHEN 2 THEN 'External'
+           WHEN 3 THEN 'Virtual'
+           WHEN 4 THEN 'Global Temporary Preserve'
+           WHEN 5 THEN 'Global Temporary Delete'
+           ELSE        NULL
+         END
+__eosql
+
     my $sth = $dbh->prepare(<<__eosql);
   SELECT CAST(NULL AS CHAR(1))    AS TABLE_CAT,
          CAST(NULL AS CHAR(1))    AS TABLE_SCHEM,
@@ -56,16 +69,10 @@ sub list_tables {
                                                      ELSE 'VIEW'
               END AS CHAR(16))                     AS TABLE_TYPE,
          TRIM(rdb\$description)  AS REMARKS,
+         TRIM(rdb\$owner_name)   AS fb_owner_name,
+$relation_type                    AS fb_relation_type,
          TRIM(rdb\$owner_name)   AS ib_owner_name,
-         CASE rdb\$relation_type
-           WHEN 0 THEN 'Persistent'
-           WHEN 1 THEN 'View'
-           WHEN 2 THEN 'External'
-           WHEN 3 THEN 'Virtual'
-           WHEN 4 THEN 'Global Temporary Preserve'
-           WHEN 5 THEN 'Global Temporary Delete'
-           ELSE        NULL
-         END                      AS ib_relation_type
+$relation_type                    AS ib_relation_type
     FROM rdb\$relations
     $where
 __eosql

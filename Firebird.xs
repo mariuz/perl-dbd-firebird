@@ -361,6 +361,8 @@ case isc_info_tra_##name:\
 HV*
 ib_tx_info(dbh)
     SV* dbh
+    ALIAS:
+    fb_tx_info = 1
     PREINIT:
     char* p;
     char* result = NULL;
@@ -550,6 +552,7 @@ ib_set_tx_param(dbh, ...)
     SV *dbh
     ALIAS:
     set_tx_param = 1
+    fb_set_tx_param = 2
     PREINIT:
     STRLEN len;
     char   *tx_key, *tx_val, *tpb, *tmp_tpb;
@@ -902,6 +905,8 @@ case isc_info_##name:\
 HV *
 ib_database_info(dbh, ...)
     SV *dbh
+    ALIAS:
+    fb_database_info = 1
     PREINIT:
     unsigned int i, count;
     char  item_buf[30], *p, *old_p;
@@ -1230,6 +1235,8 @@ ib_database_info(dbh, ...)
 int
 ib_drop_database(dbh)
     SV *dbh
+    ALIAS:
+    fb_drop_database = 1
     PREINIT:
     ISC_STATUS status[ISC_STATUS_LENGTH];
     CODE:
@@ -1269,6 +1276,8 @@ ib_drop_database(dbh)
 SV *
 ib_init_event(dbh, ...)
     SV *dbh
+    ALIAS:
+    fb_init_event = 1
     PREINIT:
     char *CLASS = "DBD::Firebird::Event";
     int i;
@@ -1359,6 +1368,8 @@ ib_register_callback(dbh, ev_rv, perl_cb)
     SV *dbh
     SV *ev_rv
     SV *perl_cb
+    ALIAS:
+    fb_register_callback = 1
     PREINIT:
     IB_EVENT *ev = (IB_EVENT *)SvPV_nolen(SvRV(ev_rv));
     ISC_STATUS status[ISC_STATUS_LENGTH];
@@ -1399,6 +1410,8 @@ int
 ib_cancel_callback(dbh, ev_rv)
     SV *dbh
     SV *ev_rv
+    ALIAS:
+    fb_cancel_callback = 1
     PREINIT:
     IB_EVENT *ev = (IB_EVENT *) SvPV_nolen(SvRV(ev_rv));
     CODE:
@@ -1411,6 +1424,8 @@ HV*
 ib_wait_event(dbh, ev_rv)
     SV *dbh
     SV *ev_rv
+    ALIAS:
+    fb_wait_event = 1
     PREINIT:
     int i;
     SV **svp;
@@ -1680,6 +1695,8 @@ MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::st
 char*
 ib_plan(sth)
     SV *sth
+    ALIAS:
+    fb_plan = 1
     CODE:
 {
     D_imp_sth(sth);

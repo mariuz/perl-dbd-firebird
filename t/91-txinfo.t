@@ -1,5 +1,5 @@
 #!/usr/bin/perl -w
-# test for ib_tx_info()
+# test for fb_tx_info()
 
 use strict;
 use warnings;
@@ -29,7 +29,7 @@ ok($dbh1, 'Connected to the database');
 
 ok($dbh1->selectall_arrayref(q{SELECT COUNT(1) FROM RDB$DATABASE}));
 
-my $info = $dbh1->func('ib_tx_info');
+my $info = $dbh1->func('fb_tx_info');
 ok($info);
 
 print Dumper($info);
@@ -38,14 +38,14 @@ ok($dbh1->commit);
 
 ok($dbh1->func(
     -isolation_level => 'read_committed',
-    'ib_set_tx_param'
+    'fb_set_tx_param'
     ),
     "change isolation level"
 );
 
 ok($dbh1->selectall_arrayref(q{SELECT COUNT(1) FROM RDB$DATABASE}));
 
-$info = $dbh1->func('ib_tx_info');
+$info = $dbh1->func('fb_tx_info');
 ok($info);
 
 print Dumper($info);

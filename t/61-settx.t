@@ -1,11 +1,11 @@
 #!/usr/bin/perl -w
 #
 #
-#   This is a test for ib_set_tx_param() private method.
+#   This is a test for fb_set_tx_param() private method.
 #
 # 2011-01-29 stefan(s. bv)
 # New version based on t/testlib.pl and Firebird.dbtest
-# Note: set_tx_param() is obsoleted by ib_set_tx_param().
+# Note: set_tx_param() is obsoleted by fb_set_tx_param().
 #
 # Transaction behavior default parameter values:
 #   Access mode:        read_write
@@ -74,7 +74,7 @@ ok(
         -access_mode     => 'read_write',
         -isolation_level => 'read_committed',
         -lock_resolution => 'wait',
-        'ib_set_tx_param'
+        'fb_set_tx_param'
     ),
     'SET tx param for dbh 1'
 );
@@ -83,7 +83,7 @@ ok(
     $dbh2->func(
         -access_mode     => 'read_only',
         -lock_resolution => 'no_wait',
-        'ib_set_tx_param'
+        'fb_set_tx_param'
     ),
     'SET tx param for dbh 2'
 );
@@ -128,7 +128,7 @@ SCOPE: {
                     access => 'protected',
                 },
             },
-            'ib_set_tx_param'
+            'fb_set_tx_param'
         ),
         'CHANGE tx param for dbh 1'
     );
@@ -136,7 +136,7 @@ SCOPE: {
     ok(
         $dbh2->func(
             -lock_resolution => 'no_wait',
-            'ib_set_tx_param'
+            'fb_set_tx_param'
         ),
         'CHANGE tx param for dbh 2'
     );

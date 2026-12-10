@@ -7,7 +7,7 @@ sub factory {
     my (undef, $dbh) = @_;
     my ($vers, $klass);
 
-    $vers = $dbh->func('version', 'ib_database_info')->{version};
+    $vers = $dbh->func('version', 'fb_database_info')->{version};
 
     $dbh->trace_msg("TableInfo factory($dbh [$vers])");
 
