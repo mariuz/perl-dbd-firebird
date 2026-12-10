@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.53 [unreleased]
+1.53 [2026-12-10]
  * $dbh->ping uses fb_ping (Firebird 2.5+ client): one round trip, no SQL,
    no transaction
  * ping on a disconnected, killed or lost connection returns false without
