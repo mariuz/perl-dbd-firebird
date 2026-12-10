@@ -15,6 +15,32 @@
 
 DBISTATE_DECLARE;
 
+/*
+ * Cancel the operation running on the connection, from a signal handler or
+ * another thread: the running call fails with isc_cancelled. Needs a Firebird
+ * 2.5 or later client and server. h is the handle that reports errors.
+ */
+static int _fb_cancel(SV *h, imp_dbh_t *imp_dbh)
+{
+#if defined(FB_API_VER) && FB_API_VER >= 25
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+
+    if (!imp_dbh->db)
+        return 0;
+
+    fb_cancel_operation(status, &(imp_dbh->db), fb_cancel_raise);
+
+    /* nothing running: not an error, but nothing was cancelled either */
+    if (status[0] == 1 && status[1] == isc_nothing_to_cancel)
+        return 0;
+
+    return ib_error_check(h, status) ? 0 : 1;
+#else
+    do_error(h, 1, "cancel needs a Firebird 2.5 or later client library");
+    return 0;
+#endif
+}
+
 static int _cancel_callback(SV *dbh, IB_EVENT *ev)
 {
     ISC_STATUS status[ISC_STATUS_LENGTH];
@@ -1278,6 +1304,19 @@ ib_drop_database(dbh)
 
 #*******************************************************************************
 
+int
+fb_cancel(dbh)
+    SV *dbh
+    CODE:
+{
+    D_imp_dbh(dbh);
+    RETVAL = _fb_cancel(dbh, imp_dbh);
+}
+    OUTPUT:
+    RETVAL
+
+#*******************************************************************************
+
 SV *
 ib_init_event(dbh, ...)
     SV *dbh
@@ -1696,6 +1735,18 @@ DESTROY(ev_rv)
 }
 
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::st
+
+int
+cancel(sth)
+    SV *sth
+    CODE:
+{
+    D_imp_sth(sth);
+    D_imp_dbh_from_sth;
+    RETVAL = _fb_cancel(sth, imp_dbh);
+}
+    OUTPUT:
+    RETVAL
 
 char*
 ib_plan(sth)

@@ -58,6 +58,7 @@ t/95-biginteger.t
 t/96-boolean.t
 t/97-db-triggers.t
 t/98-int128-decfloat.t
+t/dbi-cancel.t
 t/dbi-catalog_info.t
 t/dbi-connect-options.t
 t/dbi-ib-names.t
