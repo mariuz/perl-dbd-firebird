@@ -363,7 +363,10 @@ struct imp_dbh_st
     bool            ib_bignum;          /* INT128/DECFLOAT as Math::Big* */
     bool            ib_dbi_metadata;    /* DBI-style TYPE/PRECISION/SCALE */
     bool            ib_auto_returning;  /* add RETURNING <identity> to INSERT */
-    SV              *last_returning;    /* RV to AV of [table, column, value]
+    unsigned long   timeout;            /* fb_timeout: default statement
+                                           timeout in ms for new statements */
+    bool            timeout_set;        /* fb_timeout was set */
+    SV              *last_returning;   /* RV to AV of [table, column, value]
                                            from the last INSERT/UPDATE/...
                                            RETURNING (for last_insert_id) */
 
@@ -404,6 +407,8 @@ struct imp_sth_st
     bool            auto_returning;     /* RETURNING added by the driver
                                            (ib_auto_returning): the row is
                                            kept for last_insert_id only */
+    unsigned long   timeout;            /* fb_timeout in ms, 0 = none */
+    bool            timeout_set;        /* pass timeout on at execute */
     char            count_item;
     int             affected;           /* number of affected rows */
 

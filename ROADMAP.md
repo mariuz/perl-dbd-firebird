@@ -60,7 +60,8 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 
 ## 4. Statement and connection control
 
-- [ ] Statement timeout: `$sth->{fb_timeout}` via `fb_dsql_set_timeout` *(FB4)*
+- [x] Statement timeout: `$sth->{fb_timeout}` via `fb_dsql_set_timeout` *(FB4)*,
+      with `$dbh->{fb_timeout}` as the default, 1.50
 - [ ] Cancel a running statement from another thread / signal handler:
       `fb_cancel_operation` *(FB2.5+)*
 - [ ] Cheaper `ping` with `fb_ping` *(FB2.5+)* instead of a query
