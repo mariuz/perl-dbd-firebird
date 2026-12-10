@@ -875,11 +875,16 @@ ib_set_tx_param(dbh, ...)
     imp_dbh->tpb_buffer = tmp_tpb;
     imp_dbh->tpb_length = tpb - imp_dbh->tpb_buffer;
 
-    /* for AutoCommit: commit current transaction */
+    /* for AutoCommit: end the current transaction so that the next one
+     * starts with the new TPB. A retaining commit would keep the old
+     * transaction, so switch it off for this commit. Do not count this as
+     * DDL: that would destroy every prepared statement (RT#101393). */
     if (DBIc_has(imp_dbh, DBIcf_AutoCommit))
     {
-        imp_dbh->sth_ddl++;
+        char soft_commit = imp_dbh->soft_commit;
+        imp_dbh->soft_commit = 0;
         ib_commit_transaction(dbh, imp_dbh);
+        imp_dbh->soft_commit = soft_commit;
     }
     RETVAL = 1;
 }

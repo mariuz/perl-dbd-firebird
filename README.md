@@ -65,6 +65,14 @@ DBD::Firebird is an XS module. Building it needs:
 The Debian and Ubuntu packages also provide the `libdbd-firebird-perl`
 package if you do not need the latest version.
 
+The Firebird engine loads the ICU library at run time, and some
+distributions do not list it as a package dependency. When the engine runs
+inside the Perl process (`DBD::FirebirdEmbedded`, or `make test` without a
+Firebird server) and fails with "Could not find acceptable ICU library",
+install ICU: `sudo dnf install libicu` on Fedora, `libicu-dev` or the
+`libicuNN` runtime package on Debian and Ubuntu. A client that only talks to
+a Firebird server does not need it.
+
 ### macOS
 
 Install Firebird with the official installer. `Makefile.PL` finds

@@ -282,15 +282,15 @@ SWITCH: {
         last SWITCH;
     };
     $os eq 'linux' && do {
-        $MakeParams{LIBS} = "-L$FB::LIB -l$client_lib ";
+        $MakeParams{LIBS} = ( $FB::LIB ? "-L$FB::LIB " : q{} ) . "-l$client_lib ";
         last SWITCH;
     };
     $os eq 'freebsd' && do {
-        $MakeParams{LIBS} = "-L$FB::LIB -l$client_lib ";
+        $MakeParams{LIBS} = ( $FB::LIB ? "-L$FB::LIB " : q{} ) . "-l$client_lib ";
         last SWITCH;
     };
     $os eq 'gnukfreebsd' && do {
-        $MakeParams{LIBS} = "-L$FB::LIB -l$client_lib ";
+        $MakeParams{LIBS} = ( $FB::LIB ? "-L$FB::LIB " : q{} ) . "-l$client_lib ";
         last SWITCH;
     };
     $os eq 'darwin' && do {
@@ -303,7 +303,7 @@ SWITCH: {
         }
         else {
             $MakeParams{LDDLFLAGS} = $Config{lddlflags};
-            $MakeParams{LIBS} = "-L$FB::LIB -l$client_lib ";
+            $MakeParams{LIBS} = ( $FB::LIB ? "-L$FB::LIB " : q{} ) . "-l$client_lib ";
         }
         last SWITCH;
     };
@@ -314,7 +314,7 @@ SWITCH: {
 
 unless ($EMBEDDED) {
     if ($FB::libfbembed_available or $FB::API_VER >= 30) {
-        print "Found libfbembed, will build DBD::FirebirdEmbed too.\n";
+        print "Will build DBD::FirebirdEmbedded too.\n";
         create_embedded_files();
     }
     else {

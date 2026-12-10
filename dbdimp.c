@@ -180,6 +180,8 @@ void ib_cleanup_st_execute (imp_sth_t *imp_sth)
     }
 }
 
+/* the statement handle was dropped behind the caller's back */
+#define STH_GONE_MSG "statement handle is no longer valid: prepared statements are dropped when a transaction that ran DDL ends; prepare it again"
 
 /* lower level error handling */
 void do_error(SV *h, int rc, char *what)
@@ -1844,6 +1846,13 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
     if (DBIc_ACTIVE(imp_sth))
 	dbd_st_finish_internal(sth, imp_sth, TRUE);
 
+    /* the statement was dropped, e.g. by the commit after a DDL statement */
+    if (!imp_sth->stmt)
+    {
+        do_error(sth, 2, STH_GONE_MSG);
+        return result;
+    }
+
     /* if not already done: start new transaction */
     if (!imp_dbh->tr)
         if (!ib_start_transaction(sth, imp_dbh))
@@ -1903,7 +1912,10 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
 
         /* check for valid in_sqlda */
         if (!imp_sth->in_sqlda)
-            return FALSE;
+        {
+            do_error(sth, 2, STH_GONE_MSG);
+            return result;
+        }
 
         isc_dsql_execute(status, &(imp_dbh->tr), &(imp_sth->stmt),
                          imp_dbh->sqldialect,
@@ -3803,7 +3815,10 @@ int dbd_bind_ph(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
         croak("Can't bind ``lvalue'' mode.");
 
     if (!imp_sth || !imp_sth->in_sqlda)
+    {
+        do_error(sth, 2, STH_GONE_MSG);
         return FALSE;
+    }
 
     /* param is the number of parameter: 1, 2, 3, or ... */
     if ((int)SvIV(param) > imp_sth->in_sqlda->sqld)
@@ -3933,17 +3948,26 @@ int ib_rollback_transaction(SV *h, imp_dbh_t *imp_dbh)
     }
     else
     {
-        /* close all open statement handles */
-        if ((imp_dbh->sth_ddl > 0) || !(DBIc_has(imp_dbh, DBIcf_AutoCommit)))
+        /* after DDL: drop all statement handles, as the commit does */
+        if (imp_dbh->sth_ddl > 0)
         {
             while (imp_dbh->first_sth != NULL)
             {
                 /* finish and destroy sth */
-                dbd_st_finish((SV*)DBIc_MY_H(imp_dbh->first_sth), imp_dbh->first_sth);
+                dbd_st_finish_internal((SV*)DBIc_MY_H(imp_dbh->first_sth), imp_dbh->first_sth, FALSE);
                 dbd_st_destroy(NULL, imp_dbh->first_sth);
             }
 
             imp_dbh->sth_ddl = 0;
+        }
+        else
+        {
+            /* close the open cursors; the statements stay prepared and can
+             * be executed again in the next transaction (RT#55244) */
+            imp_sth_t *s;
+            for (s = imp_dbh->first_sth; s != NULL; s = s->next_sth)
+                if (DBIc_ACTIVE(s))
+                    dbd_st_finish_internal((SV*)DBIc_MY_H(s), s, FALSE);
         }
 
         DBI_TRACE_imp_xxh(imp_dbh, 2, (DBIc_LOGPIO(imp_dbh), "try isc_rollback_transaction\n"));
