@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.54 [unreleased]
+1.54 [2026-12-11]
  * fb_database_info: new items from Firebird 2.0 to 5.0, among them
    creation_timestamp_tz, wire_crypt, conn_flags, username, sqlrole,
    db_guid, statement and idle timeouts, replica_mode, parallel_workers,
