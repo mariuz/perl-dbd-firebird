@@ -775,6 +775,25 @@ static const struct {
 
 #define IB_DPB_OPTIONS (sizeof(ib_dpb_options) / sizeof(ib_dpb_options[0]))
 
+/* statement timeouts: fb_dsql_set_timeout() is in the Firebird 4+ client */
+#if defined(FB_API_VER) && FB_API_VER >= 40
+#define HAVE_FB_TIMEOUT 1
+#endif
+
+/* fb_timeout value in milliseconds; undef or 0 is no timeout */
+static unsigned long ib_timeout_value(SV *value)
+{
+    IV ms = (value && SvOK(value)) ? SvIV(value) : 0;
+
+    if (ms < 0)
+        croak("fb_timeout: the timeout must not be negative");
+#ifndef HAVE_FB_TIMEOUT
+    if (ms > 0)
+        croak("fb_timeout needs a Firebird 4.0 or later client library");
+#endif
+    return (unsigned long) ms;
+}
+
 /* a connection option from the DSN, else from the connect() attributes */
 static SV *ib_login_option(HV *dsn, SV *attr, const char *name, I32 len)
 {
@@ -824,6 +843,8 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     imp_dbh->ib_bignum = FALSE;
     imp_dbh->ib_dbi_metadata = FALSE;
     imp_dbh->ib_auto_returning = FALSE;
+    imp_dbh->timeout = 0;
+    imp_dbh->timeout_set = FALSE;
     imp_dbh->last_returning = NULL;
 
     /* default date/time formats
@@ -1293,6 +1314,11 @@ int dbd_db_STORE_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv, SV *valuesv)
         imp_dbh->ib_auto_returning = on ? TRUE : FALSE;
         return TRUE;
     }
+    else if ((kl==10) && strEQ(key, "ib_timeout")) {
+        imp_dbh->timeout     = ib_timeout_value(valuesv);
+        imp_dbh->timeout_set = TRUE;
+        return TRUE;
+    }
     else if ((kl==11) && strEQ(key, "ib_time_all"))
         set_frmts = 1;
 
@@ -1340,6 +1366,8 @@ SV *dbd_db_FETCH_attrib(SV *dbh, imp_dbh_t *imp_dbh, SV *keysv)
         result = boolSV(imp_dbh->ib_dbi_metadata);
     else if ((kl==17) && strEQ(key, "ib_auto_returning"))
         result = boolSV(imp_dbh->ib_auto_returning);
+    else if ((kl==10) && strEQ(key, "ib_timeout"))
+        result = imp_dbh->timeout_set ? newSVuv(imp_dbh->timeout) : newSV(0);
     else if ((kl==17) && strEQ(key, "ib_last_returning"))
         result = imp_dbh->last_returning
                ? newRV_inc(SvRV(imp_dbh->last_returning)) : newSV(0);
@@ -1468,11 +1496,21 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->prev_sth = NULL;
     imp_sth->next_sth = NULL;
 
+    /* the statement timeout defaults to the database handle's */
+    imp_sth->timeout     = imp_dbh->timeout;
+    imp_sth->timeout_set = imp_dbh->timeout_set;
+
     /* prepare attributes come with ib_ names: DBD::Firebird::db::prepare
        renames fb_ ones */
     if (attribs)
     {
         SV **svp;
+
+        if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_timeout", 10)) != NULL)
+        {
+            imp_sth->timeout     = ib_timeout_value(*svp);
+            imp_sth->timeout_set = TRUE;
+        }
 
         if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_time_all", 11)) != NULL)
         {
@@ -1816,6 +1854,16 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
     /* we count DDL statments */
     if (imp_sth->type == isc_info_sql_stmt_ddl)
         imp_dbh->sth_ddl++;
+
+#ifdef HAVE_FB_TIMEOUT
+    /* fb_timeout: the client sends it with the execute */
+    if (imp_sth->timeout_set)
+    {
+        fb_dsql_set_timeout(status, &(imp_sth->stmt), (ISC_ULONG) imp_sth->timeout);
+        if (ib_error_check(sth, status))
+            return result;
+    }
+#endif
 
 
     /* exec procedure statement */
@@ -2979,6 +3027,12 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
             return Nullsv;
 	result = newRV_inc((SV*)imp_sth->param_values);
     }
+    /**************************************************************************/
+    else if ((kl==10 && strEQ(key, "ib_timeout")) || (kl==10 && strEQ(key, "fb_timeout")))
+    {
+        cacheit = FALSE;    /* can change with STORE */
+        result = imp_sth->timeout_set ? newSVuv(imp_sth->timeout) : newSV(0);
+    }
     else
         return Nullsv;
 
@@ -2999,6 +3053,13 @@ int dbd_st_STORE_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv, SV *valuesv)
     char    *key = SvPV(keysv, kl);
 
     DBI_TRACE_imp_xxh(imp_sth, 2, (DBIc_LOGPIO(imp_sth), "dbd_st_STORE - %s\n", key));
+
+    if ((kl==10 && strEQ(key, "ib_timeout")) || (kl==10 && strEQ(key, "fb_timeout")))
+    {
+        imp_sth->timeout     = ib_timeout_value(valuesv);
+        imp_sth->timeout_set = TRUE;
+        return TRUE;
+    }
 
     return FALSE;
 }

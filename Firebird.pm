@@ -192,8 +192,11 @@ sub do
 {
     my($dbh, $statement, $attr, @params) = @_;
     my $rows;
+    # (the statement timeout is set on a prepared statement)
     if (@params
-        or $statement =~ /^\s*INSERT\b/i && $dbh->FETCH('ib_auto_returning'))
+        or $statement =~ /^\s*INSERT\b/i && $dbh->FETCH('ib_auto_returning')
+        or $dbh->FETCH('ib_timeout')
+        or ref $attr eq 'HASH' && ( $attr->{fb_timeout} || $attr->{ib_timeout} ))
     {
         my $sth = $dbh->prepare($statement, $attr) or return undef;
         defined($sth->execute(@params)) or return undef;
@@ -1410,6 +1413,20 @@ tables without an identity column are left alone. Each such C<prepare>
 (and C<do>) looks up the identity column in the system tables, one extra
 round trip; C<prepare_cached> avoids repeating it.
 
+=item B<fb_timeout>  (driver-specific, milliseconds)
+
+The default statement timeout (see C<fb_timeout> under
+L</Statement Handle Attributes>) for statements prepared after it is set,
+and for C<do>. C<undef> or 0 is no
+timeout. It can be given as a C<connect> attribute. Needs a Firebird 4.0
+or later client library and server (since 1.50).
+
+  $dbh = DBI->connect( $dsn, $user, $pass, { fb_timeout => 30_000 } );
+
+For a timeout of the whole connection that also covers statements run by
+other tools, there is the SQL statement C<SET STATEMENT TIMEOUT>; an idle
+connection can be closed by the server with C<SET SESSION IDLE TIMEOUT>.
+
 =back
 
 =head1 STATEMENT HANDLE OBJECTS
@@ -1558,6 +1575,22 @@ Not supported by the driver.
 =item B<ParamValues> (hashref, read-only)
 
 Supported by the driver as proposed by DBI.
+
+=item B<fb_timeout>  (driver-specific, milliseconds)
+
+The longest time each C<execute> of the statement may run, including
+fetching its rows; when it is exceeded the server cancels the statement
+and C<execute> (or C<fetch>) fails with a "timeout expired" error. C<undef>
+or 0 is no timeout (except one set for the connection with C<SET STATEMENT
+TIMEOUT>). The value comes from the database handle's L</fb_timeout> when
+the statement is prepared, and can be changed as a C<prepare> attribute or
+on the statement handle at any time before C<execute>:
+
+  $sth = $dbh->prepare( $sql, { fb_timeout => 5000 } );
+  $sth->{fb_timeout} = 10_000;
+
+Needs a Firebird 4.0 or later client library and server; with an older
+client library only 0 can be set (since 1.50).
 
 =back
 
