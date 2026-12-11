@@ -295,28 +295,39 @@ sub last_insert_id
 
 sub primary_key_info
 {
-    my ($dbh, undef, undef, $tbl) = @_;
+    my ($dbh, undef, $schem, $tbl) = @_;
 
-    my $sth = $dbh->prepare(<<'__eosql');
+    # Firebird 6: index names are unique within a schema only
+    my $schemas = _has_schemas($dbh);
+    my $schema_col = $schemas ? 'rc.rdb$schema_name' : 'CAST(NULL AS CHAR(1))';
+    my $join = $schemas ? 'AND ix.rdb$schema_name = rc.rdb$schema_name' : '';
+    my @bind = ($tbl);
+    my $where = '';
+    if ( $schemas && defined $schem && $schem ne '' ) {
+        $where = 'AND rc.rdb$schema_name = ?';
+        push @bind, $schem;
+    }
+
+    my $sth = $dbh->prepare(<<"__eosql");
     SELECT CAST(NULL AS CHAR(1))       AS TABLE_CAT,
-           CAST(NULL AS CHAR(1))       AS TABLE_SCHEM,
-           rc.rdb$relation_name        AS TABLE_NAME,
-           ix.rdb$field_name           AS COLUMN_NAME,
-           ix.rdb$field_position + 1   AS KEY_SEQ,
-           rc.rdb$index_name           AS PK_NAME
-      FROM rdb$relation_constraints rc
+           $schema_col                 AS TABLE_SCHEM,
+           rc.rdb\$relation_name        AS TABLE_NAME,
+           ix.rdb\$field_name           AS COLUMN_NAME,
+           ix.rdb\$field_position + 1   AS KEY_SEQ,
+           rc.rdb\$index_name           AS PK_NAME
+      FROM rdb\$relation_constraints rc
            INNER JOIN
-           rdb$index_segments ix
-             ON rc.rdb$index_name = ix.rdb$index_name
-     WHERE rc.rdb$relation_name = ?
+           rdb\$index_segments ix
+             ON rc.rdb\$index_name = ix.rdb\$index_name $join
+     WHERE rc.rdb\$relation_name = ? $where
            AND
-           rc.rdb$constraint_type = 'PRIMARY KEY'
+           rc.rdb\$constraint_type = 'PRIMARY KEY'
   ORDER BY 1, 2, 3, 5
 __eosql
 
     if ($sth) {
         $sth->{ChopBlanks} = 1;
-        return unless $sth->execute($tbl);
+        return unless $sth->execute(@bind);
     }
 
     $sth;
@@ -347,6 +358,7 @@ sub table_info
         my @types = grep { length and not $seen{$_}++ }
                         map { s/'//g; s/^\s+//; s/\s+$//; uc }
                             split(',' => $type);
+        local $ti->{schema} = $schem;    # a pattern, used on Firebird 6
         return $ti->list_tables($self, $name, @types);
     }
 }
@@ -476,36 +488,45 @@ sub column_info
     my ($major) = ( _engine_version($dbh) || '' ) =~ /^(\d+)/;
     my $identity = ( $major && $major >= 3 ) ? 'rf.rdb$identity_type' : 'CAST(NULL AS SMALLINT)';
 
+    my $schemas = _has_schemas($dbh);
+    my ( $schema_col, $domain_schema, $domain_join ) = $schemas
+      ? ( 'TRIM(rf.rdb$schema_name)', 'TRIM(rf.rdb$field_source_schema_name)',
+          'AND f.rdb$schema_name = rf.rdb$field_source_schema_name' )
+      : ( 'CAST(NULL AS CHAR(1))', 'CAST(NULL AS CHAR(1))', '' );
+
     my ( @cond, @bind );
     _catalog_like( \@cond, \@bind,
-        'rf.rdb$relation_name' => $table, 'rf.rdb$field_name' => $column );
+        'rf.rdb$relation_name' => $table, 'rf.rdb$field_name' => $column,
+        ( $schemas ? ( 'rf.rdb$schema_name' => $schem ) : () ) );
     my $where = @cond ? 'WHERE ' . join( ' AND ', @cond ) : '';
 
     my $rows = _catalog_rows( $dbh, <<"__eosql", @bind ) or return;
-SELECT TRIM(rf.rdb\$relation_name), TRIM(rf.rdb\$field_name),
+SELECT $schema_col, TRIM(rf.rdb\$relation_name), TRIM(rf.rdb\$field_name),
        f.rdb\$field_type, f.rdb\$field_sub_type, f.rdb\$field_precision,
        f.rdb\$field_scale, f.rdb\$character_length, f.rdb\$field_length,
        COALESCE(rf.rdb\$null_flag, f.rdb\$null_flag, 0),
        rf.rdb\$description,
        COALESCE(rf.rdb\$default_source, f.rdb\$default_source),
        TRIM(cs.rdb\$character_set_name), TRIM(co.rdb\$collation_name),
-       TRIM(rf.rdb\$field_source), f.rdb\$computed_source, $identity
+       TRIM(rf.rdb\$field_source), f.rdb\$computed_source, $identity,
+       $domain_schema
   FROM rdb\$relation_fields rf
-       JOIN rdb\$fields f ON f.rdb\$field_name = rf.rdb\$field_source
+       JOIN rdb\$fields f ON f.rdb\$field_name = rf.rdb\$field_source $domain_join
        LEFT JOIN rdb\$character_sets cs
          ON cs.rdb\$character_set_id = f.rdb\$character_set_id
        LEFT JOIN rdb\$collations co
          ON co.rdb\$character_set_id = f.rdb\$character_set_id
         AND co.rdb\$collation_id = COALESCE(rf.rdb\$collation_id, f.rdb\$collation_id)
  $where
- ORDER BY 1, rf.rdb\$field_position
+ ORDER BY 1, 2, rf.rdb\$field_position
 __eosql
 
     my ( @out, %pos );
     for my $r (@$rows) {
-        my ( $tab, $col, $type, $sub, $prec, $scale, $chars, $octets, $notnull,
-             $remarks, $default, $charset, $collation, $source, $computed,
-             $ident ) = @$r;
+        my ( $schema, $tab, $col, $type, $sub, $prec, $scale, $chars, $octets,
+             $notnull, $remarks, $default, $charset, $collation, $source,
+             $computed, $ident, $source_schema ) = @$r;
+        my $user_domain = $source !~ /^RDB\$/;
         my $t = _catalog_type( $type, $sub, $prec, $scale,
                                defined $chars ? $chars : $octets );
         my $text = defined $t->[0]
@@ -513,14 +534,15 @@ __eosql
         $charset = undef unless $text || ( $type == 261 && ( $sub || 0 ) == 1 );
         $collation = undef unless defined $charset;
         push @out, [
-            undef, undef, $tab, $col,
+            undef, $schema, $tab, $col,
             $t->[0], $t->[1], $t->[2], $octets, $t->[3], $t->[4],
             $notnull ? 0 : 1, $remarks, _catalog_default($default),
             $t->[5], $t->[6], $text ? $octets : undef,
-            ++$pos{$tab}, $notnull ? 'NO' : 'YES',
+            ++$pos{ join "\0", grep { defined } $schema, $tab },
+            $notnull ? 'NO' : 'YES',
             undef, undef, $charset, undef, undef, $collation,
             undef, undef, undef,
-            undef, undef, ( $source =~ /^RDB\$/ ? undef : $source ),
+            undef, ( $user_domain ? ( $source_schema, $source ) : ( undef, undef ) ),
             undef, undef, undef, undef, undef, undef,
             $computed,
             ( !defined $ident ? undef : $ident == 0 ? 'ALWAYS' : 'BY DEFAULT' ),
@@ -543,25 +565,45 @@ sub foreign_key_info
 {
     my ( $dbh, $uk_cat, $uk_schem, $uk_table, $fk_cat, $fk_schem, $fk_table ) = @_;
 
+    my $schemas = _has_schemas($dbh);
+
     my ( @cond, @bind );
-    if ( defined $uk_table && $uk_table ne '' ) {
-        push @cond, 'uk.rdb$relation_name = ?';
-        push @bind, $uk_table;
+    my $uk_given = defined $uk_table && $uk_table ne '';
+    my %given = ( 'uk.rdb$relation_name' => $uk_table,
+                  'fk.rdb$relation_name' => $fk_table );
+    if ($schemas) {
+        $given{'uk.rdb$schema_name'} = $uk_schem;
+        $given{'fk.rdb$schema_name'} = $fk_schem;
     }
-    if ( defined $fk_table && $fk_table ne '' ) {
-        push @cond, 'fk.rdb$relation_name = ?';
-        push @bind, $fk_table;
+    for my $col ( sort keys %given ) {
+        next unless defined $given{$col} && $given{$col} ne '';
+        push @cond, "$col = ?";
+        push @bind, $given{$col};
     }
     my $where = join '', map { " AND $_" } @cond;
 
     # only the referenced table given: order by the referencing table
-    my $order = ( @bind == 1 && defined $uk_table && $uk_table ne '' )
-      ? '7, 12, 9' : '3, 12, 9';
+    my $order = ( $uk_given && !( defined $fk_table && $fk_table ne '' ) )
+      ? '6, 7, 12, 9' : '2, 3, 12, 9';
+
+    # Firebird 6: constraint and index names are unique within a schema only
+    my ( $uk_schema, $fk_schema ) = $schemas
+      ? ( 'TRIM(uk.rdb$schema_name)', 'TRIM(fk.rdb$schema_name)' )
+      : ( 'CAST(NULL AS CHAR(1))', 'CAST(NULL AS CHAR(1))' );
+    my %same = map { $_ => '' } qw(rc uk fks uks);
+    if ($schemas) {
+        %same = (
+            rc  => 'AND rc.rdb$schema_name = fk.rdb$schema_name',
+            uk  => 'AND uk.rdb$schema_name = rc.rdb$const_schema_name_uq',
+            fks => 'AND fks.rdb$schema_name = fk.rdb$schema_name',
+            uks => 'AND uks.rdb$schema_name = uk.rdb$schema_name',
+        );
+    }
 
     my $rows = _catalog_rows( $dbh, <<"__eosql", @bind ) or return;
-SELECT CAST(NULL AS CHAR(1)), CAST(NULL AS CHAR(1)),
+SELECT CAST(NULL AS CHAR(1)), $uk_schema,
        TRIM(uk.rdb\$relation_name), TRIM(uks.rdb\$field_name),
-       CAST(NULL AS CHAR(1)), CAST(NULL AS CHAR(1)),
+       CAST(NULL AS CHAR(1)), $fk_schema,
        TRIM(fk.rdb\$relation_name), TRIM(fks.rdb\$field_name),
        fks.rdb\$field_position + 1,
        TRIM(rc.rdb\$update_rule), TRIM(rc.rdb\$delete_rule),
@@ -569,18 +611,18 @@ SELECT CAST(NULL AS CHAR(1)), CAST(NULL AS CHAR(1)),
        7, TRIM(uk.rdb\$constraint_type)
   FROM rdb\$relation_constraints fk
        JOIN rdb\$ref_constraints rc
-         ON rc.rdb\$constraint_name = fk.rdb\$constraint_name
+         ON rc.rdb\$constraint_name = fk.rdb\$constraint_name $same{rc}
        JOIN rdb\$relation_constraints uk
-         ON uk.rdb\$constraint_name = rc.rdb\$const_name_uq
-       JOIN rdb\$index_segments fks ON fks.rdb\$index_name = fk.rdb\$index_name
-       JOIN rdb\$index_segments uks ON uks.rdb\$index_name = uk.rdb\$index_name
+         ON uk.rdb\$constraint_name = rc.rdb\$const_name_uq $same{uk}
+       JOIN rdb\$index_segments fks ON fks.rdb\$index_name = fk.rdb\$index_name $same{fks}
+       JOIN rdb\$index_segments uks ON uks.rdb\$index_name = uk.rdb\$index_name $same{uks}
                                    AND uks.rdb\$field_position = fks.rdb\$field_position
  WHERE fk.rdb\$constraint_type = 'FOREIGN KEY'$where
  ORDER BY $order
 __eosql
 
     for my $r (@$rows) {
-        $_ = undef for @$r[ 0, 1, 4, 5 ];
+        $_ = undef for @$r[ 0, 4 ];
         for my $i ( 9, 10 ) {    # RESTRICT when unknown
             my $rule = defined $r->[$i] ? $FK_RULE{ $r->[$i] } : undef;
             $r->[$i] = defined $rule ? $rule : 1;
@@ -608,30 +650,46 @@ sub statistics_info
       ? 'i.rdb$condition_source' : 'CAST(NULL AS BLOB SUB_TYPE TEXT)';
     my $unique = $unique_only ? 'AND i.rdb$unique_flag = 1' : '';
 
-    my $rows = _catalog_rows( $dbh, <<"__eosql", $table ) or return;
+    # Firebird 6: without a schema, the table an unqualified name resolves to
+    my ( @bind, $schema_cond, $segment_join ) = ($table);
+    if ( _has_schemas($dbh) ) {
+        $schem = _resolve_schema( $dbh, $table )
+          unless defined $schem && $schem ne '';
+        $schema_cond  = 'AND i.rdb$schema_name = ?';
+        $segment_join = 'AND s.rdb$schema_name = i.rdb$schema_name';
+        push @bind, $schem;
+    }
+    else {
+        $schem = undef;
+        $schema_cond = $segment_join = '';
+    }
+
+    my $rows = _catalog_rows( $dbh, <<"__eosql", @bind ) or return;
 SELECT TRIM(i.rdb\$index_name), COALESCE(i.rdb\$unique_flag, 0),
        COALESCE(i.rdb\$index_type, 0), i.rdb\$statistics,
        s.rdb\$field_position + 1, TRIM(s.rdb\$field_name),
        i.rdb\$expression_source, $condition,
        COALESCE(i.rdb\$index_inactive, 0)
   FROM rdb\$indices i
-       LEFT JOIN rdb\$index_segments s ON s.rdb\$index_name = i.rdb\$index_name
- WHERE i.rdb\$relation_name = ? $unique
+       LEFT JOIN rdb\$index_segments s
+         ON s.rdb\$index_name = i.rdb\$index_name $segment_join
+ WHERE i.rdb\$relation_name = ? $schema_cond $unique
  ORDER BY 2 DESC, 1, 5
 __eosql
 
     my @out;
     if ( !$quick ) {
-        ( my $q = $table ) =~ s/"/""/g;
-        my ($count) = $dbh->selectrow_array(qq{SELECT COUNT(*) FROM "$q"});
-        push @out, [ undef, undef, $table, undef, undef, undef, 'table',
+        my $q = join '.', map { ( my $n = $_ ) =~ s/"/""/g; qq{"$n"} }
+                          grep { defined } $schem, $table;
+        my ($count) = $dbh->selectrow_array(qq{SELECT COUNT(*) FROM $q});
+        push @out, [ undef, $schem, $table, undef, undef, undef, 'table',
                      undef, undef, undef, $count, undef, undef, undef, undef ];
     }
     for my $r (@$rows) {
         my ( $name, $uniq, $desc, $stat, $pos, $col, $expr, $cond, $inactive ) = @$r;
         my $card = ( $stat && $stat > 0 ) ? int( 1 / $stat + 0.5 ) : undef;
         $cond =~ s/^\s*WHERE\s+//i if defined $cond;
-        push @out, [ undef, undef, $table, $uniq ? 0 : 1, undef, $name, 'btree',
+        push @out, [ undef, $schem, $table, $uniq ? 0 : 1, undef, $name, 'btree',
                      $pos, $col, $desc ? 'D' : 'A', $card, undef, $cond,
                      $expr, $inactive ? 1 : 0 ];
     }
@@ -694,6 +752,38 @@ sub _engine_version
         $v;
     };
     return $dbh->{private_dbd_firebird_engine_version} = $version;
+}
+
+# Firebird 6 and later have SQL schemas (RDB$SCHEMA_NAME)
+sub _has_schemas
+{
+    my ($dbh) = @_;
+    my ($major) = ( _engine_version($dbh) || '' ) =~ /^(\d+)/;
+    return $major && $major >= 6 ? 1 : 0;
+}
+
+# the schema an unqualified table name resolves to: the first schema of the
+# search path that has it
+sub _resolve_schema
+{
+    my ( $dbh, $table ) = @_;
+
+    my $rows = _catalog_rows( $dbh, <<'__eosql', $table ) or return undef;
+SELECT TRIM(r.rdb$schema_name), RDB$GET_CONTEXT('SYSTEM', 'SEARCH_PATH')
+  FROM rdb$relations r
+ WHERE r.rdb$relation_name = ?
+__eosql
+    return undef unless @$rows;
+
+    my %has = map { $_->[0] => 1 } @$rows;
+    my @path;
+    my $path = $rows->[0][1];
+    while ( defined $path && $path =~ /"((?:[^"]|"")*)"/g ) {
+        ( my $s = $1 ) =~ s/""/"/g;
+        push @path, $s;
+    }
+    for (@path) { return $_ if $has{$_} }
+    return @$rows == 1 ? $rows->[0][0] : undef;
 }
 
 1;
@@ -1161,12 +1251,14 @@ C<PrintError> (since 1.53).
 
 =item B<column_info>
 
-  $sth = $dbh->column_info(undef, undef, $table_pattern, $column_pattern);
+  $sth = $dbh->column_info(undef, $schema_pattern, $table_pattern,
+                           $column_pattern);
 
 Supported as proposed by DBI (since 1.46), for tables and views. Table and
 column names are C<LIKE> patterns (C<%>, C<_>, escape character C<\>)
 matched against the names as stored: unquoted identifiers are upper case.
-Catalog and schema are ignored and returned as C<undef>.
+The catalog is ignored and returned as C<undef>; so is the schema before
+Firebird 6 (see L</table_info> for SQL schemas).
 
 C<DATA_TYPE> uses the same codes as the C<TYPE> statement attribute with
 L</fb_dbi_metadata>; C<COLUMN_SIZE> is the declared precision of
@@ -1175,25 +1267,26 @@ columns (C<CHAR_OCTET_LENGTH> is the length in bytes). C<COLUMN_DEF> is
 the default as SQL text (column default, else domain default),
 C<REMARKS> the column comment. Of the extra SQL/CLI columns,
 C<CHAR_SET_NAME>, C<COLLATION_NAME> and C<DOMAIN_NAME> (for user-defined
-domains) are filled in. Driver-specific columns: C<FB_COMPUTED_SOURCE>
+domains, with C<DOMAIN_SCHEM> on Firebird 6) are filled in. Driver-specific columns: C<FB_COMPUTED_SOURCE>
 (the expression of a C<COMPUTED BY> column) and C<FB_IDENTITY>
 (C<'BY DEFAULT'> or C<'ALWAYS'> for identity columns, Firebird 3.0+).
 
 =item B<foreign_key_info>
 
-  $sth = $dbh->foreign_key_info(undef, undef, $uk_table,
-                                undef, undef, $fk_table);
+  $sth = $dbh->foreign_key_info(undef, $uk_schema, $uk_table,
+                                undef, $fk_schema, $fk_table);
 
 Supported as proposed by DBI (since 1.46), with the SQL/CLI column names
 (C<UK_TABLE_NAME>, C<FK_TABLE_NAME>, ...). Give the referenced table, the
-referencing table or both; names are exact, not patterns.
+referencing table or both; names, and schemas on Firebird 6, are exact,
+not patterns. A foreign key may reference a table in another schema.
 C<UPDATE_RULE> / C<DELETE_RULE> are 0 (CASCADE), 1 (RESTRICT; Firebird's
 default), 2 (SET NULL), 3 (NO ACTION) or 4 (SET DEFAULT); C<DEFERABILITY>
 is always 7 (not deferrable).
 
 =item B<statistics_info>
 
-  $sth = $dbh->statistics_info(undef, undef, $table, $unique_only, $quick);
+  $sth = $dbh->statistics_info(undef, $schema, $table, $unique_only, $quick);
 
 Supported as proposed by DBI (since 1.46). Without C<$quick> the first row
 (C<TYPE> C<'table'>) has the row count in C<CARDINALITY>, which runs
@@ -1203,7 +1296,8 @@ index selectivity (updated by C<SET STATISTICS INDEX>). C<FILTER_CONDITION>
 is the condition of a partial index (Firebird 5.0+). Driver-specific
 columns: C<FB_EXPRESSION> (the expression of an expression index, which
 has one row with C<COLUMN_NAME> C<undef>) and C<FB_INACTIVE> (1 for an
-inactive index).
+inactive index). On Firebird 6 without C<$schema> the table is the one an
+unqualified name refers to, found through the search path.
 
 =item B<last_insert_id>
 
@@ -1233,11 +1327,12 @@ which fetches none, it keeps nothing.
 
 =item B<primary_key_info>
 
-  $sth = $dbh->primary_key_info('', '', $table_name);
-  @pks = $dbh->primary_key('', '', $table_name);
+  $sth = $dbh->primary_key_info('', $schema, $table_name);
+  @pks = $dbh->primary_key('', $schema, $table_name);
 
-Supported by the driver as proposed by DBI.  Note that catalog and schema
-are ignored.
+Supported by the driver as proposed by DBI. The catalog is ignored, and so
+is the schema before Firebird 6. On Firebird 6 an empty or undefined
+schema returns the keys of the tables of that name in every schema.
 
 =item B<table_info>
 
@@ -1261,15 +1356,26 @@ SQL C<LIKE> predicate, which is sensitive to blanks.  That is:
 Future versions of DBD::Firebird may attempt to work around this irritating
 limitation, at the expense of efficiency.
 
-Note that Firebird implementations do not presently support the DBI
-concepts of 'catalog' and 'schema', so these parameters are effectively
+Firebird has no catalogs: the catalog argument is ignored and
+C<TABLE_CAT> is C<undef>.
+
+B<SQL schemas> (Firebird 6.0+): C<TABLE_SCHEM> is the table's schema
+(C<RDB$SCHEMA_NAME>; user tables are in C<PUBLIC> unless created
+elsewhere, system tables in C<SYSTEM>), the schema argument is a pattern
+like the table name, and C<table_info('', '%', '')> lists the schemas.
+The other catalog methods (L</column_info>, L</primary_key_info>,
+L</foreign_key_info>, L</statistics_info>) report and take schemas the same
+way, and C<get_info> reports C<SQL_SCHEMA_TERM> (39) as C<'SCHEMA'>.
+Before Firebird 6 C<TABLE_SCHEM> is C<undef> and the schema argument is
 ignored.
 
 =item B<tables>
 
   @names = $dbh->tables;
 
-Returns a list of tables, excluding any 'SYSTEM TABLE' types.
+Returns a list of quoted table names, as built by DBI from
+L</table_info>. On Firebird 6.0+ they are qualified with their schema,
+for example C<"PUBLIC"."ORDERS">, and can be used in SQL as they are.
 
 =item B<type_info_all>
 

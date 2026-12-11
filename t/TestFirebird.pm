@@ -328,7 +328,9 @@ sub find_new_table {
     my $try_name = 'TESTAA';
     my $try_name_quoted = $dbh->quote_identifier($try_name);
 
-    my %tables = map { uc($_) => undef } $dbh->tables;
+    # Firebird 6 qualifies the names with their schema: "PUBLIC"."NAME"
+    my %tables = map { ( my $n = uc $_ ) =~ s/^"(?:[^"]|"")*"\.//; $n => undef }
+                 $dbh->tables;
 
     while (exists $tables{$dbh->quote_identifier($try_name)}) {
         if (++$try_name gt 'TESTZZ') {

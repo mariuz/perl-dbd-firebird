@@ -35,6 +35,8 @@ sub list_tables {
         push @conditions, join ' OR ' => map { $FbTableTypes{$_} || '(1=0)' } @types;
     }
 
+    $self->schema_conditions(\@conditions, \@bindvars);
+
     if (@conditions) {
         $where = 'WHERE ' . join(' AND ' => map { "($_)" } @conditions);
     }
@@ -55,9 +57,11 @@ sub list_tables {
          END
 __eosql
 
+    my $schema_column = $self->schema_column;
+
     my $sth = $dbh->prepare(<<__eosql);
   SELECT CAST(NULL AS CHAR(1))    AS TABLE_CAT,
-         CAST(NULL AS CHAR(1))    AS TABLE_SCHEM,
+         $schema_column AS TABLE_SCHEM,
          TRIM(rdb\$relation_name) AS TABLE_NAME,
          CAST(CASE
                 WHEN rdb\$system_flag > 0 THEN
@@ -83,6 +87,11 @@ __eosql
     }
     $sth;
 }
+
+# Firebird 6 has SQL schemas: see DBD::Firebird::TableInfo::Firebird60
+sub schema_column { 'CAST(NULL AS CHAR(1))' }
+
+sub schema_conditions { }
 
 1;
 __END__

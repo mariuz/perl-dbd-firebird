@@ -11,6 +11,7 @@ lib/DBD/Firebird/GetInfo.pm
 lib/DBD/Firebird/TableInfo.pm
 lib/DBD/Firebird/TableInfo/Basic.pm
 lib/DBD/Firebird/TableInfo/Firebird21.pm
+lib/DBD/Firebird/TableInfo/Firebird60.pm
 lib/DBD/Firebird/TypeInfo.pm
 Makefile.PL
 MANIFEST			This list of files
@@ -70,6 +71,7 @@ t/dbi-statement-timeout.t
 t/dbi-last_insert_id.t
 t/dbi-primary_key_info.t
 t/dbi-rowcount.t
+t/dbi-schemas.t
 t/dbi-table_info.t
 t/dbi-tables.t
 t/rt101393.t
