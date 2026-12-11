@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.57 [unreleased]
+1.57 [2026-12-11]
  * Firebird 6 SQL schemas in the catalog methods: table_info,
    primary_key_info, column_info, foreign_key_info and statistics_info
    report TABLE_SCHEM (RDB$SCHEMA_NAME) and take a schema argument
