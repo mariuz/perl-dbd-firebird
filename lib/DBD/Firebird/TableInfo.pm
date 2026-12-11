@@ -11,7 +11,9 @@ sub factory {
 
     $dbh->trace_msg("TableInfo factory($dbh [$vers])");
 
-    if ($vers =~ /firebird (\d\.\d+)/i and $1 >= 2.1) {
+    if ($vers =~ /firebird (\d+\.\d+)/i and $1 >= 6) {
+        $klass = 'DBD::Firebird::TableInfo::Firebird60';
+    } elsif ($vers =~ /firebird (\d+\.\d+)/i and $1 >= 2.1) {
         $klass = 'DBD::Firebird::TableInfo::Firebird21';
     } else {
         $klass = 'DBD::Firebird::TableInfo::Basic';

@@ -1,4 +1,19 @@
 Revision history for Perl extension DBD::Firebird.
+1.57 [unreleased]
+ * Firebird 6 SQL schemas in the catalog methods: table_info,
+   primary_key_info, column_info, foreign_key_info and statistics_info
+   report TABLE_SCHEM (RDB$SCHEMA_NAME) and take a schema argument
+   (a pattern for table_info and column_info); table_info('', '%', '')
+   lists the schemas; joins on the system tables match the schema too,
+   as index and constraint names are unique within a schema only
+ * $dbh->tables returns schema-qualified names on Firebird 6, such as
+   "PUBLIC"."ORDERS"
+ * column_info reports DOMAIN_SCHEM; statistics_info without a schema
+   uses the table an unqualified name resolves to (the search path)
+ * get_info: SQL_SCHEMA_TERM, SQL_SCHEMA_USAGE, SQL_MAX_SCHEMA_NAME_LEN,
+   SQL_CREATE_SCHEMA and SQL_DROP_SCHEMA on Firebird 6
+ * New test t/dbi-schemas.t
+
 1.56 [2026-12-11]
  * INSERT/UPDATE/DELETE/MERGE ... RETURNING of several rows (Firebird 5.0+)
    is tested and documented: its rows are fetched through a cursor,

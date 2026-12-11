@@ -74,10 +74,17 @@ ok($table, qq{Table is '$table'});
        "Result set contains expected table_info() fields");
 }
 
-# -- List all schema (none)
+# -- List all schema (none before Firebird 6)
 {
+    my ($major) = $dbh->func( version => 'fb_database_info' )->{version}
+      =~ /Firebird\s*(\d+)\./;
     my $sth = $dbh->table_info('', '%', '');
-    ok(!defined($sth->fetch), "No DBI schema support");
+    if ($major && $major >= 6) {
+        my %schemas = map { $_->[1] => 1 } @{ $sth->fetchall_arrayref };
+        ok($schemas{PUBLIC} && $schemas{SYSTEM}, "Schemas PUBLIC and SYSTEM listed");
+    } else {
+        ok(!defined($sth->fetch), "No DBI schema support");
+    }
     ok(contains($sth->{NAME_uc}, TI_DBI_FIELDS),
        "Result set contains expected table_info() fields");
 }

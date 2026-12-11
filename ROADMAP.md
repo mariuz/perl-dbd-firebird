@@ -85,10 +85,13 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 - [x] Binding a date / time zone value as text no longer marks the parameter
       with character set 119, which FB6 rejects
       ("Implementation of text subtype 119 not located"), 1.42
-- [ ] **SQL schemas**: `table_info`, `tables`, `primary_key_info` and the
-      new catalog methods must report `TABLE_SCHEM` (`RDB$SCHEMA_NAME`) and
-      quote schema-qualified names; statement metadata via
-      `isc_info_sql_relation_schema`
+- [x] **SQL schemas** in the catalog methods: `table_info`, `tables`,
+      `primary_key_info`, `column_info`, `foreign_key_info` and
+      `statistics_info` report `TABLE_SCHEM` (`RDB$SCHEMA_NAME`) and take
+      a schema; `tables` returns schema-qualified, quoted names, 1.57
+- [ ] SQL schemas in statement metadata: the schema of each result column
+      via `isc_info_sql_relation_schema`, used by `last_insert_id` and the
+      declared-precision lookup when a table name exists in several schemas
 - [x] Search path connection option (section 3), 1.49
 
 ## 6. Services API (backup, restore, users, statistics)

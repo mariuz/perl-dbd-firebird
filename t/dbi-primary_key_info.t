@@ -49,21 +49,26 @@ ok($dbh->do(<<__eosql), "CREATE TABLE $table");
   )
 __eosql
 
+# Firebird 6: the table is in schema PUBLIC
+my ($major) = $dbh->func( version => 'fb_database_info' )->{version}
+  =~ /Firebird\s*(\d+)\./;
+my $schem = $major && $major >= 6 ? 'PUBLIC' : undef;
+
 my $sth = $dbh->primary_key_info(undef, undef, $table);
 ok($sth, "Got primary key info");
 is_deeply($sth->{NAME_uc},
    [qw|TABLE_CAT TABLE_SCHEM TABLE_NAME COLUMN_NAME KEY_SEQ PK_NAME|]);
 
 my $key_info = $sth->fetch;
-is_deeply([@$key_info[0..4]], [ undef, undef, $table, 'Z', '1' ]);
+is_deeply([@$key_info[0..4]], [ undef, $schem, $table, 'Z', '1' ]);
 ok($key_info->[5] =~ /\S/, "PK_NAME is set"); # Something like RBD$PRIMARY123
 
 $key_info = $sth->fetch;
-is_deeply([@$key_info[0..4]], [ undef, undef, $table, 'Y', '2' ]);
+is_deeply([@$key_info[0..4]], [ undef, $schem, $table, 'Y', '2' ]);
 ok($key_info->[5] =~ /\S/, "PK_NAME is set");
 
 $key_info = $sth->fetch;
-is_deeply([@$key_info[0..4]], [ undef, undef, $table, 'X', '3' ]);
+is_deeply([@$key_info[0..4]], [ undef, $schem, $table, 'X', '3' ]);
 ok($key_info->[5] =~ /\S/, "PK_NAME is set");
 
 $sth->finish;

@@ -27,6 +27,20 @@ my $sql_driver_ver;
 }
 
 
+# Firebird 6 and later have SQL schemas
+my $schema_term = sub {
+    DBD::Firebird::db::_has_schemas($_[0]) ? 'SCHEMA' : '';
+};
+my $schema_usage = sub {    # DML, procedures, tables, indexes, privileges
+    DBD::Firebird::db::_has_schemas($_[0]) ? 31 : 0;
+};
+my $schema_name_len = sub {
+    DBD::Firebird::db::_has_schemas($_[0]) ? 63 : 0;
+};
+my $schema_ddl = sub {      # SQL_CS_CREATE_SCHEMA, SQL_DS_DROP_SCHEMA
+    DBD::Firebird::db::_has_schemas($_[0]) ? 1 : 0;
+};
+
 # no longer keywords in firebird 2.5 (still listed below):
 # BASE_NAME CHECK_POINT_LENGTH DEBUG LOG_BUFFER_SIZE MESSAGE NUM_LOG_BUFFERS
 
@@ -228,7 +242,7 @@ our %info = (
     128 => 0,                             # SQL_CREATE_CHARACTER_SET
     129 => 0,                             # SQL_CREATE_COLLATION
     130 => 0,                             # SQL_CREATE_DOMAIN
-    131 => 0,                             # SQL_CREATE_SCHEMA
+    131 => $schema_ddl,                   # SQL_CREATE_SCHEMA
     132 => 4609,                          # SQL_CREATE_TABLE
     133 => 0,                             # SQL_CREATE_TRANSLATION
     134 => 1,                             # SQL_CREATE_VIEW
@@ -259,7 +273,7 @@ our %info = (
     137 => 0,                             # SQL_DROP_CHARACTER_SET
     138 => 0,                             # SQL_DROP_COLLATION
     139 => 0,                             # SQL_DROP_DOMAIN
-    140 => 0,                             # SQL_DROP_SCHEMA
+    140 => $schema_ddl,                   # SQL_DROP_SCHEMA
     141 => 7,                             # SQL_DROP_TABLE
     142 => 0,                             # SQL_DROP_TRANSLATION
     143 => 1,                             # SQL_DROP_VIEW
@@ -296,7 +310,7 @@ our %info = (
   10005 => 32,                            # SQL_MAXIMUM_IDENTIFIER_LENGTH
     102 => 0,                             # SQL_MAXIMUM_INDEX_SIZE
     104 => 0,                             # SQL_MAXIMUM_ROW_SIZE
-     32 => 0,                             # SQL_MAXIMUM_SCHEMA_NAME_LENGTH
+     32 => $schema_name_len,              # SQL_MAXIMUM_SCHEMA_NAME_LENGTH
     105 => 0,                             # SQL_MAXIMUM_STATEMENT_LENGTH
 # 20000 => undef,                         # SQL_MAXIMUM_STMT_OCTETS
 # 20001 => undef,                         # SQL_MAXIMUM_STMT_OCTETS_DATA
@@ -319,12 +333,12 @@ our %info = (
       0 => 0,                             # SQL_MAX_DRIVER_CONNECTIONS
   10005 => 32,                            # SQL_MAX_IDENTIFIER_LEN
     102 => 0,                             # SQL_MAX_INDEX_SIZE
-     32 => 0,                             # SQL_MAX_OWNER_NAME_LEN
+     32 => $schema_name_len,              # SQL_MAX_OWNER_NAME_LEN
      33 => 32,                            # SQL_MAX_PROCEDURE_NAME_LEN
      34 => 0,                             # SQL_MAX_QUALIFIER_NAME_LEN
     104 => 0,                             # SQL_MAX_ROW_SIZE
     103 => 'N',                           # SQL_MAX_ROW_SIZE_INCLUDES_LONG
-     32 => 0,                             # SQL_MAX_SCHEMA_NAME_LEN
+     32 => $schema_name_len,              # SQL_MAX_SCHEMA_NAME_LEN
     105 => 0,                             # SQL_MAX_STATEMENT_LEN
     106 => 0,                             # SQL_MAX_TABLES_IN_SELECT
      35 => 32,                            # SQL_MAX_TABLE_NAME_LEN
@@ -345,8 +359,8 @@ our %info = (
      90 => 'N',                           # SQL_ORDER_BY_COLUMNS_IN_SELECT
      38 => 'Y',                           # SQL_OUTER_JOINS
     115 => 127,                           # SQL_OUTER_JOIN_CAPABILITIES
-     39 => '',                            # SQL_OWNER_TERM
-     91 => 0,                             # SQL_OWNER_USAGE
+     39 => $schema_term,                  # SQL_OWNER_TERM
+     91 => $schema_usage,                 # SQL_OWNER_USAGE
     153 => 2,                             # SQL_PARAM_ARRAY_ROW_COUNTS
     154 => 2,                             # SQL_PARAM_ARRAY_SELECTS
      80 => 7,                             # SQL_POSITIONED_STATEMENTS
@@ -359,8 +373,8 @@ our %info = (
      92 => 0,                             # SQL_QUALIFIER_USAGE
      93 => 3,                             # SQL_QUOTED_IDENTIFIER_CASE
      11 => 'N',                           # SQL_ROW_UPDATES
-     39 => '',                            # SQL_SCHEMA_TERM
-     91 => 0,                             # SQL_SCHEMA_USAGE
+     39 => $schema_term,                  # SQL_SCHEMA_TERM
+     91 => $schema_usage,                 # SQL_SCHEMA_USAGE
      43 => 10,                            # SQL_SCROLL_CONCURRENCY
      44 => 1,                             # SQL_SCROLL_OPTIONS
      14 => '\\',                          # SQL_SEARCH_PATTERN_ESCAPE
