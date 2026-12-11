@@ -1515,6 +1515,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->in_desc     = NULL;
     imp_sth->cursor_name = NULL;
     imp_sth->dml_returning  = FALSE;
+    imp_sth->dml_cursor     = FALSE;
+    imp_sth->returning_none = FALSE;
     imp_sth->auto_returning = FALSE;
 
     imp_sth->dateformat      = NULL;
@@ -1691,6 +1693,12 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
        procedure (isc_dsql_execute2); the row is kept for last_insert_id */
     imp_sth->dml_returning =
         imp_sth->type == isc_info_sql_stmt_exec_procedure && ib_is_dml_text(statement);
+
+    /* Firebird 5.0+: a DML ... RETURNING that can return several rows is
+       described as a SELECT and its rows are fetched through a cursor */
+    imp_sth->dml_cursor =
+        imp_sth->type == isc_info_sql_stmt_select && ib_is_dml_text(statement);
+
     if (!imp_sth->dml_returning)
         imp_sth->auto_returning = FALSE;
     if (imp_sth->auto_returning)
@@ -1936,6 +1944,7 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
             ib_keep_returning(imp_dbh, imp_sth);
 
         result = row_count = imp_sth->affected = 0;
+        imp_sth->returning_none = FALSE;
     }
     else /* all other types of SQL statements */
     {
@@ -1981,6 +1990,48 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
             ib_cleanup_st_execute(imp_sth);
         else
             result = imp_sth->affected = row_count;
+    }
+    else if (imp_sth->dml_returning)
+    {
+        /* one row RETURNING: execute reports the rows changed (0 or 1);
+           affected stays 0, it marks the row as not fetched yet */
+        row_count = ib_rows_dml(sth, &(imp_sth->stmt));
+        if (row_count <= -2)
+        {
+            ib_cleanup_st_execute(imp_sth);
+            return -2;
+        }
+        result = row_count;
+
+        /* nothing changed: no row (not the NULLs the server sends) */
+        if (row_count == 0)
+        {
+            imp_sth->returning_none = TRUE;
+            if (imp_dbh->last_returning)
+            {
+                SvREFCNT_dec(imp_dbh->last_returning);
+                imp_dbh->last_returning = NULL;
+            }
+        }
+    }
+    else if (imp_sth->dml_cursor)
+    {
+        /* the server runs the whole statement when the cursor opens: the
+           rows it changed are known now, before any fetch */
+        row_count = ib_rows_dml(sth, &(imp_sth->stmt));
+        if (row_count <= -2)
+        {
+            ib_cleanup_st_execute(imp_sth);
+            return result;
+        }
+        result = imp_sth->affected = row_count < 0 ? 0 : row_count;
+
+        /* last_insert_id comes from the rows fetched */
+        if (imp_dbh->last_returning)
+        {
+            SvREFCNT_dec(imp_dbh->last_returning);
+            imp_dbh->last_returning = NULL;
+        }
     }
     else if (imp_sth->type == isc_info_sql_stmt_select)
         result = row_count = imp_sth->affected = 0;
@@ -2122,8 +2173,9 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
     } /* !exec_procedure */
     else
     {
-        /* we only fetch one row for exec procedure */
-        if (imp_sth->affected)
+        /* we only fetch one row for exec procedure (none for a RETURNING
+           that changed nothing) */
+        if (imp_sth->affected || imp_sth->returning_none)
             return Nullav;
     }
 
@@ -2837,7 +2889,13 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
 */
         }
     }
-    imp_sth->affected += 1;
+
+    /* a DML cursor counted its rows at execute; its last row is the one
+       last_insert_id reports */
+    if (imp_sth->dml_cursor)
+        ib_keep_returning(imp_dbh, imp_sth);
+    else
+        imp_sth->affected += 1;
     return av;
 }
 
@@ -4494,6 +4552,40 @@ long ib_rows(SV *xxh, isc_stmt_handle *h_stmt, char count_type)
             break;
     }
     return row_count;
+}
+
+/* rows inserted + updated + deleted by a statement (a MERGE does all
+   three); -1 if the server does not say, -2 on error */
+long ib_rows_dml(SV *xxh, isc_stmt_handle *h_stmt)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    char info[] = { isc_info_sql_records };
+    char buf[64], *p, *end = buf + sizeof(buf);
+    long total = -1;
+
+    isc_dsql_sql_info(status, h_stmt, sizeof(info), info, sizeof(buf), buf);
+    if (ib_error_check(xxh, status))
+        return -2;
+
+    if (buf[0] != isc_info_sql_records)
+        return -1;
+
+    /* isc_info_sql_records, length (2), then the counts */
+    for (p = buf + 3; p + 3 <= end && *p != isc_info_end; )
+    {
+        char  item = *p++;
+        short len  = (short) isc_vax_integer(p, 2);
+
+        p += 2;
+        if (len < 0 || p + len > end)
+            break;
+        if (item == isc_info_req_insert_count
+            || item == isc_info_req_update_count
+            || item == isc_info_req_delete_count)
+            total = (total < 0 ? 0 : total) + (long) isc_vax_integer(p, len);
+        p += len;
+    }
+    return total;
 }
 
 /* how many bytes per character in this charset?
