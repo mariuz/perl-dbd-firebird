@@ -193,15 +193,21 @@ sub do
     my($dbh, $statement, $attr, @params) = @_;
     my $rows;
     # (the statement timeout is set on a prepared statement)
+    # (... RETURNING: execute gives the number of rows changed)
     if (@params
         or $statement =~ /^\s*INSERT\b/i && $dbh->FETCH('ib_auto_returning')
+        or $statement =~ /\bRETURNING\b/i
         or $dbh->FETCH('ib_timeout')
         or ref $attr eq 'HASH' && ( $attr->{fb_timeout} || $attr->{ib_timeout} ))
     {
         my $sth = $dbh->prepare($statement, $attr) or return undef;
-        defined($sth->execute(@params)) or return undef;
-        $rows = $sth->rows;
-    } 
+        my $rv = $sth->execute(@params);
+        defined($rv) or return undef;
+        $rows = $statement =~ /\bRETURNING\b/i ? $rv : $sth->rows;
+        # a RETURNING of several rows (Firebird 5.0+) leaves a cursor open:
+        # close it, which also commits under AutoCommit
+        $sth->finish if $sth->FETCH('Active');
+    }
     else 
     {
         $rows = DBD::Firebird::db::_do($dbh, $statement, $attr);
@@ -1221,9 +1227,9 @@ An INSERT without C<RETURNING> clears the value (C<last_insert_id> returns
 C<undef>), so a stale id is never reported. Set L</fb_auto_returning> to
 have the driver add C<RETURNING> to plain INSERTs into tables with an
 identity column, which is what generic code (such as C<DBIx::*> modules)
-calling C<last_insert_id> after a plain INSERT needs. Values of
-C<INSERT ... RETURNING> run through C<do> without placeholders are not
-kept (use C<prepare>/C<execute>).
+calling C<last_insert_id> after a plain INSERT needs. A RETURNING of
+several rows (Firebird 5.0+) keeps the last row fetched; through C<do>,
+which fetches none, it keeps nothing.
 
 =item B<primary_key_info>
 
@@ -1500,9 +1506,31 @@ Supported by the driver as proposed by DBI.
 
   $rv = $sth->rows;
 
-Supported by the driver as proposed by DBI. 
+Supported by the driver as proposed by DBI.
 It returns the number of B<fetched> rows for select statements, otherwise
 it returns -1 (unknown number of affected rows).
+
+=item B<INSERT/UPDATE/DELETE/MERGE ... RETURNING>
+
+A DML statement with C<RETURNING> is executed and its rows fetched like a
+C<SELECT>; C<execute> (and C<do>) return the number of rows it changed
+(since 1.56):
+
+  my $sth = $dbh->prepare(
+      'UPDATE orders SET status = ? WHERE customer = ? RETURNING id, total');
+  my $n = $sth->execute( 'shipped', $customer );   # rows changed
+  while ( my ( $id, $total ) = $sth->fetchrow_array ) { ... }
+
+Firebird 5.0 and later return a row for each row changed. Before 5.0 the
+statement may change at most one row ("multiple rows in singleton select"
+otherwise). A statement that changed no row returns no row on every
+version.
+
+The server changes all the rows when C<execute> opens the cursor, not as
+they are fetched, so C<< $sth->rows >> is right before the first fetch.
+Under C<AutoCommit> the transaction is committed after the last row is
+fetched, or by C<finish>. L</last_insert_id> comes from the last row
+fetched.
 
 =item B<bind_col>
 

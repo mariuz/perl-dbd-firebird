@@ -74,8 +74,10 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 - [x] Streaming BLOB read/write (chunked, without holding the whole BLOB in
       memory): `fb_blob_stream` fetches `DBD::Firebird::Blob` readers,
       `$dbh->func('fb_blob_create')` makes writers bound as parameters, 1.55
-- [ ] Multi-row `RETURNING` from `INSERT/UPDATE/DELETE/MERGE` *(FB5)*:
-      verify and add tests
+- [x] Multi-row `RETURNING` from `INSERT/UPDATE/DELETE/MERGE` *(FB5)*:
+      fetched through a cursor, `execute`/`do` return the rows changed,
+      `last_insert_id` from the last row; a one-row `RETURNING` that changed
+      nothing returns no row (not one of NULLs), 1.56
 
 ## 5. Firebird 6
 

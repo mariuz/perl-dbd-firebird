@@ -1,4 +1,15 @@
 Revision history for Perl extension DBD::Firebird.
+1.56 [unreleased]
+ * INSERT/UPDATE/DELETE/MERGE ... RETURNING of several rows (Firebird 5.0+)
+   is tested and documented: its rows are fetched through a cursor,
+   $sth->execute and $dbh->do return the number of rows changed (instead
+   of 0E0 or -1), $sth->rows is right before the first fetch, and
+   last_insert_id comes from the last row fetched (it was left stale)
+ * A one-row RETURNING that changed no row no longer returns a row of
+   NULLs (Firebird 3.0 and 4.0)
+ * $dbh->do with a RETURNING of several rows closes its cursor, so
+   AutoCommit commits it at once
+
 1.55 [2026-12-11]
  * Streaming BLOBs: with the statement attribute fb_blob_stream, BLOB
    columns are fetched as DBD::Firebird::Blob objects read piece by piece

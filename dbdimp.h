@@ -413,6 +413,12 @@ struct imp_sth_st
     long            type;               /* statement type */
     bool            dml_returning;      /* INSERT/UPDATE/DELETE/MERGE ...
                                            RETURNING (one row) */
+    bool            returning_none;     /* one row RETURNING that changed no
+                                           row: no row to fetch (the server
+                                           sends one of NULLs before 5.0) */
+    bool            dml_cursor;         /* INSERT/UPDATE/DELETE/MERGE ...
+                                           RETURNING of several rows, fetched
+                                           through a cursor (Firebird 5.0+) */
     bool            auto_returning;     /* RETURNING added by the driver
                                            (ib_auto_returning): the row is
                                            kept for last_insert_id only */
@@ -502,6 +508,7 @@ int ib_start_transaction   (SV *h, imp_dbh_t *imp_dbh);
 int ib_commit_transaction  (SV *h, imp_dbh_t *imp_dbh);
 int ib_rollback_transaction(SV *h, imp_dbh_t *imp_dbh);
 long ib_rows(SV *xxh, isc_stmt_handle *h_stmt, char count_type);
+long ib_rows_dml(SV *xxh, isc_stmt_handle *h_stmt);
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth);
 
 FB_BLOB *ib_blob_set(SV *sv, imp_dbh_t *imp_dbh, const ISC_QUAD *id,
