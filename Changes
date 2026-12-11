@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.55 [unreleased]
+1.55 [2026-12-11]
  * Streaming BLOBs: with the statement attribute fb_blob_stream, BLOB
    columns are fetched as DBD::Firebird::Blob objects read piece by piece
    ($blob->read($len), length, subtype, close), without the LongReadLen
