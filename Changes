@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.56 [unreleased]
+1.56 [2026-12-11]
  * INSERT/UPDATE/DELETE/MERGE ... RETURNING of several rows (Firebird 5.0+)
    is tested and documented: its rows are fetched through a cursor,
    $sth->execute and $dbh->do return the number of rows changed (instead
