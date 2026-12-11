@@ -71,8 +71,9 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
       `fb_info_creation_timestamp_tz` *(FB4)*, statement info
       `isc_info_sql_stmt_timeout_*`, `isc_info_sql_exec_path_blr_text`
       (`$sth->func('fb_statement_info')`, detailed `fb_plan`), 1.54
-- [ ] Streaming BLOB read/write (chunked, without holding the whole BLOB in
-      memory)
+- [x] Streaming BLOB read/write (chunked, without holding the whole BLOB in
+      memory): `fb_blob_stream` fetches `DBD::Firebird::Blob` readers,
+      `$dbh->func('fb_blob_create')` makes writers bound as parameters, 1.55
 - [ ] Multi-row `RETURNING` from `INSERT/UPDATE/DELETE/MERGE` *(FB5)*:
       verify and add tests
 

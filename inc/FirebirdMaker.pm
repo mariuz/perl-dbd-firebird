@@ -729,10 +729,14 @@ sub create_embedded_files {
         }
     );
 
-    # Simple copies
-    for my $f (qw( dbdimp.h )) {
-        copy_mangled($f);
-    }
+    # dbdimp.h: the class of streaming BLOB objects
+    copy_mangled(
+        'dbdimp.h' => {
+            mangle => sub {
+                $_[0] =~ s/"DBD::Firebird::Blob"/"DBD::FirebirdEmbedded::Blob"/;
+            },
+        },
+    );
     copy_mangled(
         'Firebird.h' => {
             name => 'FirebirdEmbedded.h',

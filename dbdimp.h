@@ -384,6 +384,15 @@ struct imp_dbh_st
     char            *timeformat;
 
     unsigned char   *charset_bytes_per_char;
+
+    /* streaming BLOBs (DBD::Firebird::Blob) */
+    unsigned long   tr_serial;          /* number of the current transaction:
+                                           a BLOB handle is only valid in the
+                                           transaction it was opened in */
+    unsigned int    open_blobs;         /* BLOB handles open in it */
+    unsigned long   blob_tr_serial;     /* transaction started by a BLOB
+                                           reader under AutoCommit: committed
+                                           when its last BLOB is closed */
 };
 
 /* Define sth implementor data structure */
@@ -418,7 +427,33 @@ struct imp_sth_st
     imp_sth_t       *prev_sth;                /* pointer to prev statement */
     imp_sth_t       *next_sth;                /* pointer to next statement */
     HV              *param_values;      /* For storing the ParamValues attribute */
+    bool            blob_stream;        /* fb_blob_stream: fetch BLOB columns
+                                           as DBD::Firebird::Blob objects */
 };
+
+/* a streaming BLOB: DBD::Firebird::Blob, from a fetch with fb_blob_stream
+   (reader) or from $dbh->func('fb_blob_create') (writer) */
+#define FB_BLOB_CLASS   "DBD::Firebird::Blob"
+
+typedef enum { FB_BLOB_NEW, FB_BLOB_OPEN, FB_BLOB_CLOSED } FB_BLOB_STATE;
+
+typedef struct
+{
+    SV              *dbh;               /* RV to the (outer) dbh */
+    isc_blob_handle handle;
+    ISC_QUAD        id;
+    unsigned long   tr_serial;          /* transaction of the open handle (and
+                                           of a writer's new BLOB id) */
+    FB_BLOB_STATE   state;
+    bool            writer;
+    bool            eof;
+    short           subtype;            /* of the column read from */
+    ISC_LONG        length;             /* reader: total length (-1 unknown),
+                                           writer: bytes written */
+    unsigned char   carry[4];           /* reader, UTF-8 text: the start of a
+                                           character split by a read */
+    int             ncarry;
+} FB_BLOB;
 
 
 /* newer header file defines the struct already */
@@ -468,6 +503,16 @@ int ib_commit_transaction  (SV *h, imp_dbh_t *imp_dbh);
 int ib_rollback_transaction(SV *h, imp_dbh_t *imp_dbh);
 long ib_rows(SV *xxh, isc_stmt_handle *h_stmt, char count_type);
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth);
+
+FB_BLOB *ib_blob_set(SV *sv, imp_dbh_t *imp_dbh, const ISC_QUAD *id,
+                     short subtype, int writer);
+int  ib_blob_close(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, int cancel);
+int  ib_blob_live(FB_BLOB *b, imp_dbh_t *imp_dbh);
+SV  *ib_blob_create(SV *h, imp_dbh_t *imp_dbh);
+int  ib_blob_put(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, SV *data);
+SV  *ib_blob_get(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, STRLEN want);
+SV  *ib_blob_length(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh);
+void maybe_upgrade_to_utf8(imp_dbh_t *imp_dbh, SV *sv);
 
 SV* dbd_db_quote(SV* dbh, SV* str, SV* type);
 

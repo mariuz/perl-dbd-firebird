@@ -417,6 +417,36 @@ short length, char ISC_FAR *updated
 }
 
 
+/*
+ * DBD::Firebird::Blob methods: the object, and the error reporting DBI
+ * would do for a dispatched method (RaiseError / PrintError of the dbh).
+ */
+static FB_BLOB *_fb_blob(SV *self)
+{
+    if (!sv_isobject(self) || !sv_derived_from(self, FB_BLOB_CLASS))
+        croak("Not a " FB_BLOB_CLASS " object");
+    return INT2PTR(FB_BLOB *, SvIV(SvRV(self)));
+}
+
+static void _fb_blob_failed(imp_dbh_t *imp_dbh, const char *method)
+{
+    const char *errstr = SvPV_nolen(DBIc_ERRSTR(imp_dbh));
+
+    if (DBIc_has(imp_dbh, DBIcf_RaiseError))
+        croak(FB_BLOB_CLASS "::%s failed: %s", method, errstr);
+    if (DBIc_has(imp_dbh, DBIcf_PrintError))
+        warn(FB_BLOB_CLASS "::%s failed: %s", method, errstr);
+}
+
+/* clear the dbh's error before a method, as DBI does */
+static void _fb_blob_clear_err(imp_dbh_t *imp_dbh)
+{
+    sv_setsv(DBIc_ERR(imp_dbh), &PL_sv_undef);
+    sv_setsv(DBIc_ERRSTR(imp_dbh), &PL_sv_undef);
+    sv_setpvn(DBIc_STATE(imp_dbh), "", 0);
+}
+
+
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird
 
 #ifndef FB_API_VER
@@ -1518,6 +1548,23 @@ fb_cancel(dbh)
 #*******************************************************************************
 
 SV *
+fb_blob_create(dbh)
+    SV *dbh
+    ALIAS:
+    ib_blob_create = 1
+    CODE:
+{
+    D_imp_dbh(dbh);
+    RETVAL = ib_blob_create(dbh, imp_dbh);
+    if (RETVAL == NULL)
+        XSRETURN_UNDEF;
+}
+    OUTPUT:
+    RETVAL
+
+#*******************************************************************************
+
+SV *
 ib_init_event(dbh, ...)
     SV *dbh
     ALIAS:
@@ -1933,6 +1980,127 @@ DESTROY(ev_rv)
         isc_free(evh->result_buffer);
 #endif
 }
+
+
+MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::Blob
+PROTOTYPES: DISABLE
+
+SV *
+read(self, len = 65536)
+    SV *self
+    IV len
+    PREINIT:
+    FB_BLOB   *b = _fb_blob(self);
+    imp_dbh_t *imp_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+    CODE:
+{
+    _fb_blob_clear_err(imp_dbh);
+    if (len < 0)
+        croak("read: the length must not be negative");
+    RETVAL = ib_blob_get(b->dbh, b, imp_dbh, (STRLEN) len);
+    if (RETVAL == NULL)
+    {
+        _fb_blob_failed(imp_dbh, "read");
+        XSRETURN_UNDEF;
+    }
+}
+    OUTPUT:
+    RETVAL
+
+int
+write(self, data)
+    SV *self
+    SV *data
+    PREINIT:
+    FB_BLOB   *b = _fb_blob(self);
+    imp_dbh_t *imp_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+    CODE:
+{
+    _fb_blob_clear_err(imp_dbh);
+    RETVAL = ib_blob_put(b->dbh, b, imp_dbh, data);
+    if (!RETVAL)
+    {
+        _fb_blob_failed(imp_dbh, "write");
+        XSRETURN_UNDEF;
+    }
+}
+    OUTPUT:
+    RETVAL
+
+int
+close(self)
+    SV *self
+    PREINIT:
+    FB_BLOB   *b = _fb_blob(self);
+    imp_dbh_t *imp_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+    CODE:
+{
+    _fb_blob_clear_err(imp_dbh);
+    /* a reader that was never opened has nothing to close */
+    RETVAL = ib_blob_close(b->dbh, b, imp_dbh, 0);
+    if (!RETVAL)
+    {
+        _fb_blob_failed(imp_dbh, "close");
+        XSRETURN_UNDEF;
+    }
+}
+    OUTPUT:
+    RETVAL
+
+SV *
+length(self)
+    SV *self
+    PREINIT:
+    FB_BLOB   *b = _fb_blob(self);
+    imp_dbh_t *imp_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+    CODE:
+{
+    _fb_blob_clear_err(imp_dbh);
+    RETVAL = ib_blob_length(b->dbh, b, imp_dbh);
+    if (RETVAL == NULL)
+    {
+        _fb_blob_failed(imp_dbh, "length");
+        XSRETURN_UNDEF;
+    }
+}
+    OUTPUT:
+    RETVAL
+
+int
+subtype(self)
+    SV *self
+    CODE:
+    RETVAL = _fb_blob(self)->subtype;
+    OUTPUT:
+    RETVAL
+
+int
+is_writer(self)
+    SV *self
+    CODE:
+    RETVAL = _fb_blob(self)->writer ? 1 : 0;
+    OUTPUT:
+    RETVAL
+
+void
+DESTROY(self)
+    SV *self
+    PREINIT:
+    FB_BLOB *b = INT2PTR(FB_BLOB *, SvIV(SvRV(self)));
+    CODE:
+{
+    /* in global destruction the dbh may be gone: only free memory */
+    if (!PL_dirty && b->state == FB_BLOB_OPEN && SvROK(b->dbh))
+    {
+        imp_dbh_t *imp_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+
+        /* a writer's BLOB that was never bound is dropped */
+        ib_blob_close(b->dbh, b, imp_dbh, 1);
+    }
+    SvREFCNT_dec(b->dbh);
+    Safefree(b);
+}
+
 
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::st
 

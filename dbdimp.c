@@ -848,6 +848,9 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     imp_dbh->timeout = 0;
     imp_dbh->timeout_set = FALSE;
     imp_dbh->last_returning = NULL;
+    imp_dbh->tr_serial = 0;
+    imp_dbh->open_blobs = 0;
+    imp_dbh->blob_tr_serial = 0;
 
     /* default date/time formats
        +     *
@@ -1525,6 +1528,7 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     /* the statement timeout defaults to the database handle's */
     imp_sth->timeout     = imp_dbh->timeout;
     imp_sth->timeout_set = imp_dbh->timeout_set;
+    imp_sth->blob_stream = FALSE;
 
     /* prepare attributes come with ib_ names: DBD::Firebird::db::prepare
        renames fb_ ones */
@@ -1537,6 +1541,9 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
             imp_sth->timeout     = ib_timeout_value(*svp);
             imp_sth->timeout_set = TRUE;
         }
+
+        if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_blob_stream", 14)) != NULL)
+            imp_sth->blob_stream = SvTRUE(*svp) ? TRUE : FALSE;
 
         if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_time_all", 11)) != NULL)
         {
@@ -2129,8 +2136,12 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
         if ((var->sqltype & 1) && (*(var->sqlind) == -1))
         /* if nullable field */
         {
-            /* isNULL */
-            SvOK_off(sv);
+            /* isNULL (the field may hold a DBD::Firebird::Blob reference
+               from the previous row: drop it properly) */
+            if (SvROK(sv))
+                sv_setsv(sv, &PL_sv_undef);
+            else
+                SvOK_off(sv);
         }
         else
         {
@@ -2653,6 +2664,15 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
                     unsigned short seg_length;
                     short blob_type = -1;
 
+                    /* fb_blob_stream: a DBD::Firebird::Blob to read it
+                       piece by piece, opened on its first read */
+                    if (imp_sth->blob_stream)
+                    {
+                        ib_blob_set(sv, imp_dbh, (ISC_QUAD *) var->sqldata,
+                                    var->sqlsubtype, 0);
+                        break;
+                    }
+
                     /* Open the Blob according to the Blob id. */
                     isc_open_blob2(status, &(imp_dbh->db), &(imp_dbh->tr),
                                    &blob_handle, (ISC_QUAD *) var->sqldata,
@@ -3069,6 +3089,11 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         cacheit = FALSE;    /* can change with STORE */
         result = imp_sth->timeout_set ? newSVuv(imp_sth->timeout) : newSV(0);
     }
+    else if ((kl==14 && strEQ(key, "ib_blob_stream")) || (kl==14 && strEQ(key, "fb_blob_stream")))
+    {
+        cacheit = FALSE;    /* can change with STORE */
+        result = newSViv(imp_sth->blob_stream ? 1 : 0);
+    }
     else
         return Nullsv;
 
@@ -3097,6 +3122,12 @@ int dbd_st_STORE_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv, SV *valuesv)
         return TRUE;
     }
 
+    if ((kl==14 && strEQ(key, "ib_blob_stream")) || (kl==14 && strEQ(key, "fb_blob_stream")))
+    {
+        imp_sth->blob_stream = SvTRUE(valuesv) ? TRUE : FALSE;
+        return TRUE;
+    }
+
     return FALSE;
 }
 
@@ -3116,6 +3147,404 @@ int dbd_discon_all(SV *drh, imp_drh_t *imp_drh)
     if (PL_perl_destruct_level)
         PL_perl_destruct_level = 0;
     return FALSE;
+}
+
+
+/*
+ * Streaming BLOBs: DBD::Firebird::Blob objects.
+ *
+ * A reader comes from a fetch with fb_blob_stream and holds the BLOB id; it
+ * opens the BLOB on its first read, in the database handle's transaction
+ * (under AutoCommit one is started if the fetch already committed, and
+ * committed again when its last BLOB is closed). A writer comes from
+ * $dbh->func('fb_blob_create') and is bound as the value of a BLOB
+ * parameter. A BLOB handle, and the id of a new BLOB, are only valid in the
+ * transaction they were made in: tr_serial tells which one.
+ *
+ * Errors are recorded on the handle h given; the XS methods use the dbh.
+ */
+
+FB_BLOB *ib_blob_set(SV *sv, imp_dbh_t *imp_dbh, const ISC_QUAD *id,
+                     short subtype, int writer)
+{
+    FB_BLOB *b;
+
+    Newxz(b, 1, FB_BLOB);
+    b->dbh       = newRV_inc((SV *) DBIc_MY_H(imp_dbh));
+    b->handle    = 0;
+    if (id)
+        b->id    = *id;
+    b->subtype   = subtype;
+    b->writer    = writer ? TRUE : FALSE;
+    b->state     = FB_BLOB_NEW;
+    b->eof       = FALSE;
+    b->length    = writer ? 0 : -1;
+    b->ncarry    = 0;
+    b->tr_serial = imp_dbh->tr_serial;
+
+    sv_setref_pv(sv, FB_BLOB_CLASS, (void *) b);
+    return b;
+}
+
+
+/* the BLOB's transaction is still the current one */
+int ib_blob_live(FB_BLOB *b, imp_dbh_t *imp_dbh)
+{
+    return imp_dbh->db && imp_dbh->tr && b->tr_serial == imp_dbh->tr_serial;
+}
+
+
+/* close (or with cancel, drop) an open BLOB handle; TRUE if all went well */
+int ib_blob_close(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, int cancel)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+
+    if (b->state != FB_BLOB_OPEN)
+    {
+        b->state = FB_BLOB_CLOSED;
+        return TRUE;
+    }
+
+    b->state = FB_BLOB_CLOSED;
+
+    /* the transaction ended: the client library has dropped the handle */
+    if (!ib_blob_live(b, imp_dbh))
+    {
+        b->handle = 0;
+        if (cancel)
+            return TRUE;
+        do_error(h, 1, "The BLOB's transaction has ended");
+        return FALSE;
+    }
+
+    if (cancel)
+        isc_cancel_blob(status, &(b->handle));
+    else
+        isc_close_blob(status, &(b->handle));
+    b->handle = 0;
+
+    if (imp_dbh->open_blobs > 0)
+        imp_dbh->open_blobs--;
+
+    if (!cancel && ib_error_check(h, status))
+        return FALSE;
+
+    /* a reader started this transaction under AutoCommit: end it with the
+       last of its BLOBs, unless a statement is running in it now */
+    if (!b->writer && imp_dbh->open_blobs == 0
+        && imp_dbh->blob_tr_serial == imp_dbh->tr_serial
+        && DBIc_has(imp_dbh, DBIcf_AutoCommit)
+        && DBIc_ACTIVE_KIDS(imp_dbh) == 0)
+    {
+        imp_dbh->blob_tr_serial = 0;
+        if (!ib_commit_transaction(h, imp_dbh))
+            return cancel ? TRUE : FALSE;
+    }
+
+    return TRUE;
+}
+
+
+/* open a reader */
+static int ib_blob_open(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    char items[] = { isc_info_blob_total_length };
+    char res[32], *p;
+
+    if (!imp_dbh->db)
+    {
+        do_error(h, 1, "The database handle is not connected");
+        return FALSE;
+    }
+
+    if (!imp_dbh->tr)
+    {
+        if (!ib_start_transaction(h, imp_dbh))
+            return FALSE;
+        if (DBIc_has(imp_dbh, DBIcf_AutoCommit))
+            imp_dbh->blob_tr_serial = imp_dbh->tr_serial;
+    }
+
+    b->handle = 0;
+    isc_open_blob2(status, &(imp_dbh->db), &(imp_dbh->tr), &(b->handle),
+                   &(b->id), 0, NULL);
+    if (ib_error_check(h, status))
+    {
+        b->handle = 0;
+        return FALSE;
+    }
+
+    b->state     = FB_BLOB_OPEN;
+    b->tr_serial = imp_dbh->tr_serial;
+    imp_dbh->open_blobs++;
+
+    /* the length, for $blob->length */
+    isc_blob_info(status, &(b->handle), sizeof(items), items,
+                  sizeof(res), res);
+    if (status[0] == 1 && status[1] == 0)
+    {
+        for (p = res; p < res + sizeof(res) - 3 && *p != isc_info_end; )
+        {
+            char  item = *p++;
+            short len  = (short) isc_vax_integer(p, 2);
+
+            p += 2;
+            if (len < 0 || p + len > res + sizeof(res))
+                break;
+            if (item == isc_info_blob_total_length)
+                b->length = isc_vax_integer(p, len);
+            p += len;
+        }
+    }
+
+    return TRUE;
+}
+
+
+/* a new BLOB, written with ib_blob_put; NULL on error */
+SV *ib_blob_create(SV *h, imp_dbh_t *imp_dbh)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    SV      *sv;
+    FB_BLOB *b;
+
+    if (!imp_dbh->db)
+    {
+        do_error(h, 1, "The database handle is not connected");
+        return NULL;
+    }
+
+    if (!imp_dbh->tr && !ib_start_transaction(h, imp_dbh))
+        return NULL;
+
+    sv = newSV(0);
+    b  = ib_blob_set(sv, imp_dbh, NULL, 0, 1);
+
+    isc_create_blob2(status, &(imp_dbh->db), &(imp_dbh->tr), &(b->handle),
+                     &(b->id), 0, NULL);
+    if (ib_error_check(h, status))
+    {
+        b->handle = 0;
+        b->state  = FB_BLOB_CLOSED;
+        SvREFCNT_dec(sv);
+        return NULL;
+    }
+
+    b->state = FB_BLOB_OPEN;
+    imp_dbh->open_blobs++;
+    return sv;
+}
+
+
+/* write data to a writer */
+int ib_blob_put(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, SV *data)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    STRLEN len;
+    char   *p;
+
+    if (!b->writer)
+    {
+        do_error(h, 1, "This BLOB was fetched: it can only be read");
+        return FALSE;
+    }
+    if (b->state != FB_BLOB_OPEN)
+    {
+        do_error(h, 1, "The BLOB is closed");
+        return FALSE;
+    }
+    if (!ib_blob_live(b, imp_dbh))
+    {
+        do_error(h, 1, "The BLOB's transaction has ended");
+        return FALSE;
+    }
+
+    p = SvPV(data, len);
+    while (len > 0)
+    {
+        unsigned short seg = len > 32768 ? 32768 : (unsigned short) len;
+
+        isc_put_segment(status, &(b->handle), seg, p);
+        if (ib_error_check(h, status))
+            return FALSE;
+        p        += seg;
+        len      -= seg;
+        b->length += seg;
+    }
+    return TRUE;
+}
+
+
+/* bytes of an incomplete UTF-8 character at the end of p[0..len) */
+static int ib_utf8_tail(const unsigned char *p, STRLEN len)
+{
+    int i;
+
+    for (i = 1; i <= 3 && (STRLEN) i <= len; i++)
+    {
+        unsigned char c = p[len - i];
+        int need;
+
+        if ((c & 0xC0) == 0x80)
+            continue;                   /* continuation byte */
+        if      ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else return 0;                  /* ASCII or invalid: complete */
+        return need > i ? i : 0;
+    }
+    return 0;
+}
+
+
+/* read up to want bytes from a reader: a new SV, undef at the end, NULL on
+   error */
+SV *ib_blob_get(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh, STRLEN want)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    SV     *sv;
+    char   *buf;
+    STRLEN got;
+    int    utf8 = b->subtype == isc_blob_text && imp_dbh->ib_enable_utf8;
+
+    if (b->writer)
+    {
+        do_error(h, 1, "This BLOB is being written: it cannot be read");
+        return NULL;
+    }
+    if (b->eof)
+        return newSV(0);
+    if (b->state == FB_BLOB_CLOSED)
+    {
+        do_error(h, 1, "The BLOB is closed");
+        return NULL;
+    }
+    if (b->state == FB_BLOB_NEW && !ib_blob_open(h, b, imp_dbh))
+        return NULL;
+    if (!ib_blob_live(b, imp_dbh))
+    {
+        do_error(h, 1, "The BLOB's transaction has ended");
+        return NULL;
+    }
+
+    if (want == 0)
+        return newSVpvn("", 0);
+    /* a whole character fits even in a short read */
+    if (utf8 && want < 4)
+        want = 4;
+
+    sv  = newSV(want + 4);
+    SvPOK_only(sv);
+    buf = SvPVX(sv);
+
+    got = b->ncarry;
+    if (got)
+        Copy(b->carry, buf, got, char);
+    b->ncarry = 0;
+
+    while (got < want)
+    {
+        unsigned short seg_len = 0;
+        STRLEN chunk = want - got;
+
+        if (chunk > 65535)
+            chunk = 65535;
+
+        isc_get_segment(status, &(b->handle), &seg_len,
+                        (unsigned short) chunk, buf + got);
+
+        if (status[1] == isc_segstr_eof)
+        {
+            b->eof = TRUE;
+            break;
+        }
+        if (status[1] && status[1] != isc_segment)
+        {
+            ib_error_check(h, status);
+            SvREFCNT_dec(sv);
+            return NULL;
+        }
+        got += seg_len;
+    }
+
+    /* keep the start of a character split by this read for the next one */
+    if (utf8 && !b->eof)
+    {
+        int tail = ib_utf8_tail((unsigned char *) buf, got);
+
+        if (tail)
+        {
+            got -= tail;
+            Copy(buf + got, b->carry, tail, char);
+            b->ncarry = tail;
+        }
+    }
+
+    buf[got] = '\0';
+    SvCUR_set(sv, got);
+
+    if (b->eof && !ib_blob_close(h, b, imp_dbh, 0))
+    {
+        SvREFCNT_dec(sv);
+        return NULL;
+    }
+
+    if (got == 0 && b->eof)
+    {
+        SvREFCNT_dec(sv);
+        return newSV(0);
+    }
+
+    if (utf8)
+        maybe_upgrade_to_utf8(imp_dbh, sv);
+    return sv;
+}
+
+
+/* total length of a reader (opens it), bytes written to a writer */
+SV *ib_blob_length(SV *h, FB_BLOB *b, imp_dbh_t *imp_dbh)
+{
+    if (!b->writer && b->state == FB_BLOB_NEW && !b->eof
+        && !ib_blob_open(h, b, imp_dbh))
+        return NULL;
+    if (b->length < 0)
+        return newSV(0);
+    return newSViv((IV) b->length);
+}
+
+
+/* a DBD::Firebird::Blob bound to a BLOB parameter: pass its id */
+static int ib_blob_bind(SV *sth, imp_sth_t *imp_sth, XSQLVAR *var, SV *value)
+{
+    D_imp_dbh_from_sth;
+    FB_BLOB   *b = INT2PTR(FB_BLOB *, SvIV(SvRV(value)));
+    imp_dbh_t *blob_dbh = (imp_dbh_t *) DBIh_COM(b->dbh);
+
+    if (blob_dbh != imp_dbh)
+    {
+        do_error(sth, 2, "The BLOB belongs to another database handle");
+        return FALSE;
+    }
+
+    if (b->writer)
+    {
+        if (!ib_blob_live(b, imp_dbh))
+        {
+            b->state  = FB_BLOB_CLOSED;
+            b->handle = 0;
+            do_error(sth, 2,
+                "The BLOB was created in a transaction that has ended");
+            return FALSE;
+        }
+        if (b->state == FB_BLOB_OPEN && !ib_blob_close(sth, b, imp_dbh, 0))
+            return FALSE;
+    }
+
+    if (var->sqldata == NULL)
+        Newxc(var->sqldata, 1, ISC_QUAD, ISC_SCHAR);
+    Copy(&(b->id), var->sqldata, 1, ISC_QUAD);
+    return TRUE;
 }
 
 
@@ -3802,6 +4231,9 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
                 retval = FALSE;
                 break;
             }
+            else if (sv_isobject(value) && sv_derived_from(value, FB_BLOB_CLASS))
+                /* a streamed BLOB: bind its id */
+                retval = ib_blob_bind(sth, imp_sth, ivar, value);
             else
                 /* we have an extra function for this */
                 retval = ib_blob_write(sth, imp_sth, ivar, value);
@@ -3872,6 +4304,10 @@ int ib_start_transaction(SV *h, imp_dbh_t *imp_dbh)
 
     if (ib_error_check(h, status))
         return FALSE;
+
+    /* a new transaction: BLOB handles of the old one are gone */
+    imp_dbh->tr_serial++;
+    imp_dbh->open_blobs = 0;
 
     DBI_TRACE_imp_xxh(imp_dbh, 3, (DBIc_LOGPIO(imp_dbh), "ib_start_transaction: transaction started.\n"));
 
