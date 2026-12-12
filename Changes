@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.62 [unreleased]
+1.62 [2026-12-12]
  * Column, alias and table names of more than 31 bytes (Firebird 4.0+) are
    no longer cut: in NAME, fb_table and so the keys of fetchrow_hashref.
    Two long names with the same beginning no longer become one key.
