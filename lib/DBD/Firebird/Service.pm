@@ -23,7 +23,14 @@ my %SPB = (
     options         => 108,    # isc_spb_options
     verbose         => 107,    # isc_spb_verbose
 );
-my %ACTION = ( backup => 1, restore => 2 );
+my %ACTION = (
+    backup     => 1,
+    restore    => 2,
+    repair     => 3,
+    properties => 8,
+    statistics => 11,
+    validate   => 30,
+);
 my %INFO = (
     end            => 1,
     truncated      => 2,
@@ -37,7 +44,7 @@ my %INFO = (
 );
 
 # parameters of the actions: [ 'flag', bit in isc_spb_options ],
-# [ 'str' or 'int', item ]
+# [ 'str' or 'int', item ], [ 'list', item ] (one string or several)
 my %BOTH = (
     metadata_only    => [ flag => 0x04 ],
     skip_data        => [ str  => 8 ],
@@ -64,6 +71,32 @@ my %RESTORE = (
     buffers            => [ int  => 9 ],
     page_size          => [ int  => 10 ],
 );
+
+my %STATISTICS = (
+    data_pages      => [ flag => 0x01 ],
+    header_only     => [ flag => 0x04 ],
+    index_pages     => [ flag => 0x08 ],
+    system_tables   => [ flag => 0x10 ],
+    record_versions => [ flag => 0x20 ],
+    encryption      => [ flag => 0x0100 ],
+    tables          => [ list => 64 ],
+    schemas         => [ list => 65 ],
+);
+my %VALIDATE = (
+    include_tables  => [ str => 1 ],
+    exclude_tables  => [ str => 2 ],
+    include_indexes => [ str => 3 ],
+    exclude_indexes => [ str => 4 ],
+    lock_timeout    => [ int => 5 ],
+    include_schemas => [ str => 6 ],
+    exclude_schemas => [ str => 7 ],
+);
+my %SWEEP = ( parallel_workers => [ int => 52 ] );
+
+# isc_spb_prp_sm_*
+my %MODE = ( normal => 0, multi => 1, single => 2, full => 3 );
+# how shutdown treats the users still connected
+my %SHUTDOWN = ( force => 41, attachments => 42, transactions => 43 );
 
 my $BUFFER = 32_000;    # sizes in the service calls are 16 bit
 
@@ -308,6 +341,9 @@ sub _options
         my ( $type, $item ) = @{ $known->{$key} };
         if    ( $type eq 'flag' ) { $flags |= $item if $v }
         elsif ( $type eq 'str' )  { $spb .= _str( $item, $v ) if length $v }
+        elsif ( $type eq 'list' ) {
+            $spb .= _str( $item, $_ ) for grep { _given($_) } ref $v ? @$v : $v;
+        }
         else {
             croak "$key: not a number" unless $v =~ /\A[0-9]+\z/;
             $spb .= _int( $item, $v );
@@ -316,16 +352,22 @@ sub _options
     return ( $spb, $flags );
 }
 
+sub _check_common
+{
+    my ( $method, $params ) = @_;
+    croak "$method: 'database' is required" unless _given( $params->{database} );
+    croak "$method: 'verbose' must be a code reference"
+      if defined $params->{verbose} && ref $params->{verbose} ne 'CODE';
+}
+
 # the backup file: on the server, or streamed through a local file handle
 sub _file_or_handle
 {
     my ( $method, $params, $stream ) = @_;
-    croak "$method: 'database' is required" unless _given( $params->{database} );
+    _check_common( $method, $params );
     my ( $file, $fh ) = @$params{ 'file', $stream };
     croak "$method: give either 'file' or '$stream'"
       unless _given($file) xor defined $fh;
-    croak "$method: 'verbose' must be a code reference"
-      if defined $params->{verbose} && ref $params->{verbose} ne 'CODE';
     return ( $file, $fh );
 }
 
@@ -381,12 +423,116 @@ sub restore
     } } );
 }
 
+# run an action whose output is a report; returns its text
+sub _report
+{
+    my ( $self, $spb, $verbose ) = @_;
+    my $report = '';
+    $self->_run( $spb, { line => sub {
+        $report .= "$_[0]\n";
+        $verbose->( $_[0] ) if $verbose;
+    } } );
+    return $report;
+}
+
+sub statistics
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'statistics', $params, qw(database verbose), keys %STATISTICS );
+    _check_common( 'statistics', $params );
+
+    my ( $options, $flags ) = _options( \%STATISTICS, $params );
+    return $self->_report(
+        pack( 'C', $ACTION{statistics} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . $options
+          . _int( $SPB{options}, $flags ),
+        $params->{verbose}
+    );
+}
+
+sub validate
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'validate', $params, qw(database verbose), keys %VALIDATE );
+    _check_common( 'validate', $params );
+
+    my ($options) = _options( \%VALIDATE, $params );
+    return $self->_report(
+        pack( 'C', $ACTION{validate} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . $options,
+        $params->{verbose}
+    );
+}
+
+sub sweep
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'sweep', $params, 'database', keys %SWEEP );
+    _check_common( 'sweep', $params );
+
+    # the server wants the workers after isc_spb_rpr_sweep_db
+    my ($options) = _options( \%SWEEP, $params );
+    return $self->_run(
+        pack( 'C', $ACTION{repair} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . _int( $SPB{options}, 0x02 )
+          . $options,
+        {}
+    );
+}
+
+sub _mode
+{
+    my ( $method, $params, $default, @allowed ) = @_;
+    my $mode = defined $params->{mode} ? $params->{mode} : $default;
+    croak "$method: 'mode' must be one of " . join( ', ', @allowed )
+      unless grep { $_ eq $mode } @allowed;
+    return $MODE{$mode};
+}
+
+sub shutdown
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'shutdown', $params, qw(database mode), keys %SHUTDOWN );
+    _check_common( 'shutdown', $params );
+    my $mode = _mode( 'shutdown', $params, 'multi', qw(multi single full) );
+    my ( $how, @more ) = grep { defined $params->{$_} } sort keys %SHUTDOWN;
+    croak "shutdown: give one of 'force', 'attachments' and 'transactions'"
+      if !$how || @more;
+    croak "shutdown: $how: not a number" unless $params->{$how} =~ /\A[0-9]+\z/;
+
+    return $self->_run(
+        pack( 'C', $ACTION{properties} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . pack( 'C C', 44, $mode )    # isc_spb_prp_shutdown_mode
+          . _int( $SHUTDOWN{$how}, $params->{$how} ),
+        {}
+    );
+}
+
+sub online
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'online', $params, qw(database mode) );
+    _check_common( 'online', $params );
+    my $mode = _mode( 'online', $params, 'normal', qw(normal multi single) );
+
+    return $self->_run(
+        pack( 'C', $ACTION{properties} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . pack( 'C C', 45, $mode ),    # isc_spb_prp_online_mode
+        {}
+    );
+}
+
 1;
 __END__
 
 =head1 NAME
 
-DBD::Firebird::Service - Firebird services: backup and restore
+DBD::Firebird::Service - Firebird services: backup, restore and maintenance
 
 =head1 SYNOPSIS
 
@@ -417,10 +563,19 @@ DBD::Firebird::Service - Firebird services: backup and restore
   open my $in, '<', 'orders.fbk' or die $!;
   $service->restore( { input => $in, database => '/srv/db/orders_copy.fdb' } );
 
+  # maintenance
+  my %db = ( database => '/srv/db/orders.fdb' );
+  print $service->statistics( { %db, tables => 'ORDERS' } );
+  my $report = $service->validate( {%db} );
+  warn $report if $report =~ /ERRORS found/;
+  $service->sweep( {%db} );
+  $service->shutdown( { %db, mode => 'single', attachments => 60 } );
+  $service->online( {%db} );
+
 =head1 DESCRIPTION
 
-A connection to the services manager of a Firebird server, which runs
-C<gbak> inside the server. No database connection is needed, and no
+A connection to the services manager of a Firebird server, which does the
+work of C<gbak>, C<gstat> and C<gfix> inside the server. No database connection is needed, and no
 Firebird tools on this computer. Since 1.59.
 
 All methods throw an exception (C<die>) on error; DBI's C<RaiseError> and
@@ -443,7 +598,7 @@ library connects locally, or uses the embedded engine.
 
 =item user, password, role
 
-The user. Backup needs the owner of the database, SYSDBA or a user with the
+The user. The methods need the owner of the database, SYSDBA or a user with the
 rights of an administrator (then give C<< role => 'RDB$ADMIN' >>).
 
 =item expected_db
@@ -541,6 +696,149 @@ As for C<backup>.
 
 =back
 
+=head2 $service->statistics( { params } )
+
+Returns the report of C<gstat> on a database, as text. Without other
+parameters than C<database> that is the header page and the data and index
+pages of all user tables. Since 1.60. Parameters:
+
+=over
+
+=item database (required)
+
+=item tables
+
+The name of a table, or a reference to an array of names: report on these
+only. The names are as stored in the database, usually in upper case, and
+without quotes. A table that does not exist is an error.
+
+=item schemas
+
+Likewise the schemas to report on (Firebird 6.0+).
+
+=item header_only
+
+Boolean: only the header page.
+
+=item data_pages, index_pages
+
+Booleans: only data pages, or only index pages.
+
+=item system_tables
+
+Boolean: the system tables too.
+
+=item record_versions
+
+Boolean: also the average lengths of records and record versions. This
+reads all data pages.
+
+=item encryption
+
+Boolean: only the number of encrypted pages.
+
+=item verbose
+
+A code reference, called with each line of the report as it arrives.
+
+=back
+
+=head2 $service->validate( { params } )
+
+Checks the tables of a database and their indexes while it is in use
+(online validation), and returns the report as text. Since 1.60.
+
+Errors found in the database are B<not> an exception. They are in the
+report, as a line with C<ERRORS found> for each table affected; a table that
+could not be locked in time is reported in the same way.
+
+Each table is locked against writing while it is checked. System tables are
+not checked, nothing is repaired. Parameters:
+
+=over
+
+=item database (required)
+
+=item include_tables, exclude_tables, include_indexes, exclude_indexes
+
+C<SIMILAR TO> patterns of the tables and indexes to check, or to leave out.
+A pattern that matches nothing is not an error: the report then names no
+table.
+
+=item include_schemas, exclude_schemas
+
+The same for schemas (Firebird 6.0+).
+
+=item lock_timeout
+
+How many seconds to wait for the lock on a table, by default 10.
+
+=item verbose
+
+A code reference, called with each line of the report as it arrives.
+
+=back
+
+=head2 $service->sweep( { params } )
+
+Sweeps a database: removes the record versions that no transaction needs any
+more. Returns when the sweep is complete. Since 1.60. Parameters:
+
+=over
+
+=item database (required)
+
+=item parallel_workers
+
+The number of parallel workers (Firebird 5.0+).
+
+=back
+
+=head2 $service->shutdown( { params } )
+
+Shuts a database down, so that only an administrator can connect to it.
+Since 1.60. Parameters:
+
+=over
+
+=item database (required)
+
+=item mode
+
+C<multi> (the default): the owner and administrators can connect, any number
+of times. C<single>: only one such connection. C<full>: none.
+
+=item force, attachments, transactions
+
+Exactly one of these is required: what to do about the users still
+connected, with the number of seconds to wait for them.
+
+C<force> disconnects whoever remains after that time, with C<0> at once.
+Their transactions are rolled back. This includes connections of this
+program.
+
+C<attachments> admits no new connections meanwhile, and fails if somebody is
+still connected after that time. C<transactions> admits no new transactions,
+and fails if one is still active. The database then stays online.
+
+=back
+
+=head2 $service->online( { params } )
+
+Brings a database back online after C<shutdown>. Since 1.60. Parameters:
+
+=over
+
+=item database (required)
+
+=item mode
+
+C<normal> (the default), or C<multi> or C<single> for going back to a less
+strict shutdown mode. It is an error if the database is in this mode
+already.
+
+=back
+
 =head2 $service->server_version
 
 The version of the server, e.g. C<LI-V5.0.4.1812 Firebird 5.0>.
@@ -550,7 +848,7 @@ The version of the server, e.g. C<LI-V5.0.4.1812 Firebird 5.0>.
 Closes the connection; this also happens when the object goes away. The
 object cannot be used any more.
 
-After an error in C<backup> or C<restore>, or when a callback dies, the
+After an error, or when a callback dies, the
 object can be used again: it makes a new connection. The server may still
 be busy with the action then. Until C<disconnect> the object keeps the
 password for this.

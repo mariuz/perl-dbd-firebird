@@ -103,7 +103,9 @@ connection, with:
 - [x] backup / restore, with files on the server or streamed through a local
       file handle, including parallel workers *(FB5)*, 1.59
 - [ ] user management (`CREATE USER` in SQL already works on FB3+)
-- [ ] database statistics (`gstat`), validation, sweep, shutdown / online
+- [x] database statistics (`gstat`), online validation, sweep, shutdown /
+      online, 1.60
+- [ ] repair (`gfix -mend`) and limbo transactions
 - [ ] trace sessions
 
 ## 7. Modern client API
