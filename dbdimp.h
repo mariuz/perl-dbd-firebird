@@ -408,9 +408,9 @@ struct imp_sth_st
     XSQLVAR         *out_desc;          /* select-list items as described by
                                            the server, before any coercion
                                            (used for TYPE, SCALE, PRECISION) */
-    AV              *out_schemas;       /* schema of each select-list item
-                                           (Firebird 6.0+), NULL until asked:
-                                           see ib_st_schema */
+    AV              *out_names;         /* full names of the select-list
+                                           items, NULL until needed: see
+                                           ib_st_name */
     XSQLVAR         *in_desc;           /* parameters as described by the
                                            server; binding a value may coerce
                                            an XSQLVAR (e.g. a date to text),

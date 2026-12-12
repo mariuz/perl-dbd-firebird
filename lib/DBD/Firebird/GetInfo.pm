@@ -34,6 +34,10 @@ my $schema_term = sub {
 my $schema_usage = sub {    # DML, procedures, tables, indexes, privileges
     DBD::Firebird::db::_has_schemas($_[0]) ? 31 : 0;
 };
+my $name_len = sub {         # characters; 31 bytes before Firebird 4
+    my $version = DBD::Firebird::db::_engine_version($_[0]) || '';
+    $version =~ /^(\d+)/ && $1 >= 4 ? 63 : 31;
+};
 my $schema_name_len = sub {  # shorter than other names (63)
     DBD::Firebird::db::_has_schemas($_[0]) ? 56 : 0;
 };
@@ -303,11 +307,11 @@ our %info = (
      99 => 0,                             # SQL_MAXIMUM_COLUMNS_IN_ORDER_BY
     100 => 0,                             # SQL_MAXIMUM_COLUMNS_IN_SELECT
     101 => 0,                             # SQL_MAXIMUM_COLUMNS_IN_TABLE
-     30 => 32,                            # SQL_MAXIMUM_COLUMN_NAME_LENGTH
+     30 => $name_len,                     # SQL_MAXIMUM_COLUMN_NAME_LENGTH
       1 => 0,                             # SQL_MAXIMUM_CONCURRENT_ACTIVITIES
      31 => 18,                            # SQL_MAXIMUM_CURSOR_NAME_LENGTH
       0 => 0,                             # SQL_MAXIMUM_DRIVER_CONNECTIONS
-  10005 => 32,                            # SQL_MAXIMUM_IDENTIFIER_LENGTH
+  10005 => $name_len,                     # SQL_MAXIMUM_IDENTIFIER_LENGTH
     102 => 0,                             # SQL_MAXIMUM_INDEX_SIZE
     104 => 0,                             # SQL_MAXIMUM_ROW_SIZE
      32 => $schema_name_len,              # SQL_MAXIMUM_SCHEMA_NAME_LENGTH
@@ -316,7 +320,7 @@ our %info = (
 # 20001 => undef,                         # SQL_MAXIMUM_STMT_OCTETS_DATA
 # 20002 => undef,                         # SQL_MAXIMUM_STMT_OCTETS_SCHEMA
     106 => 0,                             # SQL_MAXIMUM_TABLES_IN_SELECT
-     35 => 32,                            # SQL_MAXIMUM_TABLE_NAME_LENGTH
+     35 => $name_len,                     # SQL_MAXIMUM_TABLE_NAME_LENGTH
     107 => 128,                           # SQL_MAXIMUM_USER_NAME_LENGTH
   10022 => 0,                             # SQL_MAX_ASYNC_CONCURRENT_STATEMENTS
     112 => 0,                             # SQL_MAX_BINARY_LITERAL_LEN
@@ -327,21 +331,21 @@ our %info = (
      99 => 0,                             # SQL_MAX_COLUMNS_IN_ORDER_BY
     100 => 0,                             # SQL_MAX_COLUMNS_IN_SELECT
     101 => 0,                             # SQL_MAX_COLUMNS_IN_TABLE
-     30 => 32,                            # SQL_MAX_COLUMN_NAME_LEN
+     30 => $name_len,                     # SQL_MAX_COLUMN_NAME_LEN
       1 => 0,                             # SQL_MAX_CONCURRENT_ACTIVITIES
      31 => 18,                            # SQL_MAX_CURSOR_NAME_LEN
       0 => 0,                             # SQL_MAX_DRIVER_CONNECTIONS
-  10005 => 32,                            # SQL_MAX_IDENTIFIER_LEN
+  10005 => $name_len,                     # SQL_MAX_IDENTIFIER_LEN
     102 => 0,                             # SQL_MAX_INDEX_SIZE
      32 => $schema_name_len,              # SQL_MAX_OWNER_NAME_LEN
-     33 => 32,                            # SQL_MAX_PROCEDURE_NAME_LEN
+     33 => $name_len,                     # SQL_MAX_PROCEDURE_NAME_LEN
      34 => 0,                             # SQL_MAX_QUALIFIER_NAME_LEN
     104 => 0,                             # SQL_MAX_ROW_SIZE
     103 => 'N',                           # SQL_MAX_ROW_SIZE_INCLUDES_LONG
      32 => $schema_name_len,              # SQL_MAX_SCHEMA_NAME_LEN
     105 => 0,                             # SQL_MAX_STATEMENT_LEN
     106 => 0,                             # SQL_MAX_TABLES_IN_SELECT
-     35 => 32,                            # SQL_MAX_TABLE_NAME_LEN
+     35 => $name_len,                     # SQL_MAX_TABLE_NAME_LEN
     107 => 128,                           # SQL_MAX_USER_NAME_LEN
      37 => 'N',                           # SQL_MULTIPLE_ACTIVE_TXN
      36 => 'N',                           # SQL_MULT_RESULT_SETS
