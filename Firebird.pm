@@ -127,6 +127,13 @@ sub gfix {
     DBD::Firebird::db::_gfix($params);
 }
 
+# a connection to the services manager: backup, restore
+sub service {
+    my ( $class, $params ) = @_;
+    require DBD::Firebird::Service;
+    return DBD::Firebird::Service->new( __PACKAGE__, $params );
+}
+
 # Driver attributes and DSN parameters are documented as fb_*; the old ib_*
 # names still work. The XS code matches them by their ib_ name, so this
 # returns a copy of a hash with fb_ keys renamed (an fb_ key wins over the
@@ -2474,6 +2481,16 @@ pages, not bytes.
 
 =back
 
+=head2 DBD::Firebird->service( { params } )
+
+Connects to the services manager of a server, to back up and restore
+databases without C<gbak> (since 1.59). See L<DBD::Firebird::Service>.
+
+  my $service = DBD::Firebird->service(
+      { host => 'server', user => 'SYSDBA', password => $password } );
+  $service->backup( { database => '/srv/db/orders.fdb',
+                      file     => '/srv/backup/orders.fbk' } );
+
 =head1 FAQ
 
 =head2 Why do some operations performing positioned update and delete fail when AutoCommit is on? 
@@ -2717,8 +2734,8 @@ Limitations:
 =item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
 for reading BLOBs piece by piece.
 
-=item * The services API (backup, restore, user management, statistics) is
-not supported.
+=item * Of the services API only backup and restore are supported (see
+L<DBD::Firebird::Service>), not user management, statistics or trace.
 
 =item * Column and alias names are limited to 31 bytes; longer names
 (possible since Firebird 4.0) are truncated.

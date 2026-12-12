@@ -470,6 +470,118 @@ BOOT:
 
 INCLUDE: Firebird.xsi
 
+MODULE = DBD::Firebird     PACKAGE = DBD::Firebird
+
+ # Services API, for DBD::Firebird::Service, which makes the parameter
+ # buffers and reads the replies. The handle is passed as its bytes: its type
+ # depends on the client library. Errors are thrown.
+
+SV *
+_service_attach(name, spb)
+    SV *    name
+    SV *    spb
+    CODE:
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_svc_handle svc = 0;
+    STRLEN name_len, spb_len;
+    char *n = SvPV(name, name_len);
+    char *p = SvPV(spb, spb_len);
+    char *msg;
+
+    if (name_len > 32767 || spb_len > 32767)
+        croak("service parameters too long");
+    isc_service_attach(status, (unsigned short) name_len, n, &svc,
+                       (unsigned short) spb_len, p);
+    if ((msg = ib_error_decode(status)) != NULL)
+        croak("%s", msg);
+    RETVAL = newSVpvn((char *) &svc, sizeof(svc));
+}
+    OUTPUT:
+    RETVAL
+
+void
+_service_detach(handle)
+    SV *    handle
+    CODE:
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_svc_handle svc;
+    STRLEN len;
+    char *h = SvPV(handle, len);
+    char *msg;
+
+    if (len != sizeof(svc))
+        croak("not a service handle");
+    Copy(h, (char *) &svc, sizeof(svc), char);
+    isc_service_detach(status, &svc);
+    if ((msg = ib_error_decode(status)) != NULL)
+        croak("%s", msg);
+}
+
+void
+_service_start(handle, spb)
+    SV *    handle
+    SV *    spb
+    CODE:
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_svc_handle svc;
+    STRLEN len, spb_len;
+    char *h = SvPV(handle, len);
+    char *p = SvPV(spb, spb_len);
+    char *msg;
+
+    if (len != sizeof(svc))
+        croak("not a service handle");
+    if (spb_len > 65535)
+        croak("service parameters too long");
+    Copy(h, (char *) &svc, sizeof(svc), char);
+    isc_service_start(status, &svc, NULL, (unsigned short) spb_len, p);
+    if ((msg = ib_error_decode(status)) != NULL)
+        croak("%s", msg);
+}
+
+SV *
+_service_query(handle, send, items, size)
+    SV *    handle
+    SV *    send
+    SV *    items
+    int     size
+    CODE:
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_svc_handle svc;
+    STRLEN len, send_len, items_len;
+    char *h = SvPV(handle, len);
+    char *s = SvPV(send, send_len);
+    char *i = SvPV(items, items_len);
+    char *msg;
+
+    if (len != sizeof(svc))
+        croak("not a service handle");
+    if (send_len > 65535 || items_len > 255 || size < 16 || size > 65535)
+        croak("service query: bad size");
+    Copy(h, (char *) &svc, sizeof(svc), char);
+
+    RETVAL = newSV(size + 1);
+    SvPOK_on(RETVAL);
+    Zero(SvPVX(RETVAL), size + 1, char);
+    SvCUR_set(RETVAL, size);
+
+    isc_service_query(status, &svc, NULL,
+                      (unsigned short) send_len, send_len ? s : NULL,
+                      (unsigned short) items_len, i,
+                      (unsigned short) size, SvPVX(RETVAL));
+    if ((msg = ib_error_decode(status)) != NULL)
+    {
+        SvREFCNT_dec(RETVAL);
+        croak("%s", msg);
+    }
+}
+    OUTPUT:
+    RETVAL
+
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::db
 
 void
