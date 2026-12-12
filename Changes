@@ -1,4 +1,13 @@
 Revision history for Perl extension DBD::Firebird.
+1.59 [unreleased]
+ * Services API: DBD::Firebird->service({ host, user, password }) connects
+   to the services manager; $service->backup and $service->restore run
+   gbak in the server, with the backup file on the server or streamed
+   through a local file handle, progress messages (verbose), and gbak's
+   options including zip (Firebird 4.0+) and parallel_workers (5.0+).
+   See DBD::Firebird::Service
+ * New test t/services-backup.t
+
 1.58 [2026-12-12]
  * New statement attributes fb_table and fb_schema: the table and, on
    Firebird 6, the SQL schema each column comes from

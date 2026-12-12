@@ -97,10 +97,11 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
 
 ## 6. Services API (backup, restore, users, statistics)
 
-Not supported today (`BUGS/LIMITATIONS` in the POD). Add a
-`DBD::Firebird::Services` (or `$dbh->func(..)`) wrapper for:
+`DBD::Firebird->service({ ... })` returns a `DBD::Firebird::Service`
+connection, with:
 
-- [ ] backup / restore, including parallel workers *(FB5)*
+- [x] backup / restore, with files on the server or streamed through a local
+      file handle, including parallel workers *(FB5)*, 1.59
 - [ ] user management (`CREATE USER` in SQL already works on FB3+)
 - [ ] database statistics (`gstat`), validation, sweep, shutdown / online
 - [ ] trace sessions

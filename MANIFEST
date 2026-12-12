@@ -8,6 +8,7 @@ Firebird.pm
 Firebird.xs
 inc/FirebirdMaker.pm
 lib/DBD/Firebird/GetInfo.pm
+lib/DBD/Firebird/Service.pm
 lib/DBD/Firebird/TableInfo.pm
 lib/DBD/Firebird/TableInfo/Basic.pm
 lib/DBD/Firebird/TableInfo/Firebird21.pm
@@ -76,6 +77,7 @@ t/dbi-schemas.t
 t/dbi-table_info.t
 t/dbi-tables.t
 t/rt101393.t
+t/services-backup.t
 t/rt110979.t
 t/rt49896.t
 t/rt54561.t
