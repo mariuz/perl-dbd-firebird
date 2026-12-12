@@ -24,12 +24,17 @@ my %SPB = (
     verbose         => 107,    # isc_spb_verbose
 );
 my %ACTION = (
-    backup     => 1,
-    restore    => 2,
-    repair     => 3,
-    properties => 8,
-    statistics => 11,
-    validate   => 30,
+    backup        => 1,
+    restore       => 2,
+    repair        => 3,
+    properties    => 8,
+    statistics    => 11,
+    trace_start   => 22,
+    trace_stop    => 23,
+    trace_suspend => 24,
+    trace_resume  => 25,
+    trace_list    => 26,
+    validate      => 30,
 );
 my %INFO = (
     end            => 1,
@@ -173,7 +178,9 @@ sub _call
         $done;
     };
     return $r[0] if $ok;
-    ( my $error = $r[0] ) =~ s/ at [^\n]* line \d+\.?\n\z//;
+    my $error = $r[0];
+    # an exception of a signal handler is passed on as it is
+    die $error if ref $error || $error !~ s/ at [^\n]* line \d+\.?\n\z//;
     croak $error;
 }
 
@@ -289,7 +296,7 @@ sub _follow
     my ( $self, $cb ) = @_;
 
     # wake up every second, so that Perl can run signal handlers
-    my $wait = $cb->{input} ? '' : _int( $INFO{timeout}, 1 );
+    my $wait = $cb->{input} ? '' : pack( 'C v V', $INFO{timeout}, 4, 1 );
     my $item = $cb->{output} ? 'to_eof' : 'line';
     my @input = $cb->{input} ? 'stdin' : ();
     my $send  = $wait;
@@ -297,6 +304,7 @@ sub _follow
     my $ended = 0;
 
     while (1) {
+        $cb->{tick}->() if $cb->{tick};
         my $r = $self->_query( $send, @input, $item );
         $send = $wait;
 
@@ -527,12 +535,77 @@ sub online
     );
 }
 
+# Runs on a connection of its own, so that the object can be used for
+# trace_stop and everything else in the callback.
+sub trace
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'trace', $params, qw(config name line timeout) );
+    croak "trace: 'config' is required" unless _given( $params->{config} );
+    my ( $line, $timeout ) = @$params{qw(line timeout)};
+    croak "trace: 'line' must be a code reference" unless ref $line eq 'CODE';
+    croak 'trace: timeout: not a number'
+      if defined $timeout && $timeout !~ /\A[0-9]+\z/;
+    croak 'service: not connected' unless $self->{attach};
+
+    my $trace = bless { driver => $self->{driver}, attach => $self->{attach} }, ref $self;
+    my $spb = pack( 'C', $ACTION{trace_start} )
+      . ( _given( $params->{name} ) ? _str( 2, $params->{name} ) : '' )
+      . _str( 3, $params->{config} );
+
+    my ( $id, $end );
+    my %cb = ( line => sub {
+        if ( !defined $id && $_[0] =~ /^Trace session ID (\d+) started/ ) {
+            $id = $1;
+            $end = time + $timeout if defined $timeout;
+        }
+        $line->( $_[0], $id );
+    } );
+    $cb{tick} = sub {
+        return unless defined $end && time >= $end;
+        undef $end;
+        # it may have ended already; a trace that cannot be stopped ends with
+        # its connection
+        eval { $self->trace_stop($id); 1 }
+          or $@ =~ /not found/
+          or die "trace: cannot stop the session: $@";
+    };
+    return $trace->_run( $spb, \%cb );
+}
+
+sub trace_list
+{
+    my ($self) = @_;
+    my @sessions;
+    for ( split /\n/, $self->_report( pack 'C', $ACTION{trace_list} ) ) {
+        if    (/^Session ID: (\d+)/) { push @sessions, { id => $1 } }
+        elsif ( @sessions && /^\s+(\w+):\s*(.*)/ ) { $sessions[-1]{$1} = $2 }
+    }
+    return @sessions;
+}
+
+# the server reports a failure as the output of the action, not as an error
+sub _trace_control
+{
+    my ( $self, $method, $id, $done ) = @_;
+    croak "Usage: \$service->$method( \$id )"
+      unless defined $id && $id =~ /\A[0-9]+\z/;
+    my $report = $self->_report( pack( 'C', $ACTION{$method} ) . _int( 1, $id ) );
+    return 1 if $report =~ /^Trace session ID $id $done/m;
+    $report =~ s/\s+\z//;
+    croak "$method: $report";
+}
+
+sub trace_stop    { $_[0]->_trace_control( 'trace_stop',    $_[1], 'stopped' ) }
+sub trace_suspend { $_[0]->_trace_control( 'trace_suspend', $_[1], 'paused' ) }
+sub trace_resume  { $_[0]->_trace_control( 'trace_resume',  $_[1], 'resumed' ) }
+
 1;
 __END__
 
 =head1 NAME
 
-DBD::Firebird::Service - Firebird services: backup, restore and maintenance
+DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace
 
 =head1 SYNOPSIS
 
@@ -572,10 +645,21 @@ DBD::Firebird::Service - Firebird services: backup, restore and maintenance
   $service->shutdown( { %db, mode => 'single', attachments => 60 } );
   $service->online( {%db} );
 
+  # watch the slow statements for a minute
+  $service->trace( {
+      config => <<'END', timeout => 60, line => sub { print "$_[0]\n" } } );
+  database = %[\\/]orders.fdb
+  {
+      enabled = true
+      log_statement_finish = true
+      time_threshold = 100
+  }
+  END
+
 =head1 DESCRIPTION
 
 A connection to the services manager of a Firebird server, which does the
-work of C<gbak>, C<gstat> and C<gfix> inside the server. No database connection is needed, and no
+work of C<gbak>, C<gstat>, C<gfix> and C<fbtracemgr> inside the server. No database connection is needed, and no
 Firebird tools on this computer. Since 1.59.
 
 All methods throw an exception (C<die>) on error; DBI's C<RaiseError> and
@@ -821,6 +905,10 @@ C<attachments> admits no new connections meanwhile, and fails if somebody is
 still connected after that time. C<transactions> admits no new transactions,
 and fails if one is still active. The database then stays online.
 
+Some servers do not wait that long: Firebird 5.0.4 and the 6.0 snapshots
+were seen to give up, or to disconnect the users, after about a tenth of the
+time (C<gfix> has the same problem).
+
 =back
 
 =head2 $service->online( { params } )
@@ -839,6 +927,64 @@ already.
 
 =back
 
+=head2 $service->trace( { params } )
+
+Runs a trace session: the server reports statements, connections, errors and
+so on while they happen. Returns when the session is stopped: by
+C<trace_stop>, or after C<timeout>. Since 1.61. Parameters:
+
+=over
+
+=item config (required)
+
+The configuration of the session, as text in the format of
+F<fbtrace.conf>, which is in the directory of the server and describes all
+settings. The format of Firebird 3.0 and later differs from that of 2.5.
+
+A mistake in it is B<not> an exception: the server starts the session and
+reports lines with C<Error creating trace session> instead of the events.
+
+=item line (required)
+
+A code reference, called with each line of the output and the number of the
+session. The first line is C<Trace session ID 1 started>; what happens from
+then on is traced. The lines are bytes.
+
+The object can be used in it, for example to stop the session:
+
+  line => sub {
+      my ( $line, $id ) = @_;
+      $service->trace_stop($id) if $line =~ /deadlock/;
+  },
+
+Some more lines may follow after that. When the callback dies, the session
+ends and the exception is passed on.
+
+=item name
+
+A name for the session, shown by C<trace_list>.
+
+=item timeout
+
+Stop the session after this number of seconds.
+
+=back
+
+The session has a connection of its own, and ends with it. Other users than
+administrators see only their own connections. The server suspends a session
+whose output is not read fast enough.
+
+=head2 $service->trace_list
+
+Returns a list of the trace sessions on the server, each as a hash reference
+with C<id>, C<user>, C<date>, C<flags> (such as C<active, trace>) and, if it
+has one, C<name>. Since 1.61.
+
+=head2 $service->trace_stop( $id ), $service->trace_suspend( $id ), $service->trace_resume( $id )
+
+Stops, suspends or resumes the trace session with this number, which may
+belong to another program. It is an error if there is none. Since 1.61.
+
 =head2 $service->server_version
 
 The version of the server, e.g. C<LI-V5.0.4.1812 Firebird 5.0>.
@@ -847,6 +993,10 @@ The version of the server, e.g. C<LI-V5.0.4.1812 Firebird 5.0>.
 
 Closes the connection; this also happens when the object goes away. The
 object cannot be used any more.
+
+Perl runs signal handlers while a method waits for output of the server, but
+not while the server starts an action. For C<sweep>, C<shutdown> and
+C<online> that can be the whole time.
 
 After an error, or when a callback dies, the
 object can be used again: it makes a new connection. The server may still

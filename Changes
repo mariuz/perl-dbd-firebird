@@ -1,4 +1,16 @@
 Revision history for Perl extension DBD::Firebird.
+1.61 [unreleased]
+ * Services API: trace sessions. $service->trace passes the output to a
+   callback until the session is stopped; trace_list, trace_stop,
+   trace_suspend and trace_resume manage sessions.
+   See DBD::Firebird::Service
+ * Fixed: while a service action was running without output, Perl's signal
+   handlers had to wait for its next line: the server ignored the timeout
+   sent with each query
+ * Fixed: an exception thrown by a signal handler during a service action
+   had " at FILE line N" appended
+ * New test t/services-trace.t
+
 1.60 [2026-12-12]
  * Services API: new methods of the service object. statistics returns the
    report of gstat, validate that of an online validation; sweep, shutdown
