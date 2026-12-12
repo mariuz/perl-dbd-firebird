@@ -127,7 +127,8 @@ sub gfix {
     DBD::Firebird::db::_gfix($params);
 }
 
-# a connection to the services manager: backup, restore, maintenance
+# a connection to the services manager: backup, restore, maintenance,
+# trace
 sub service {
     my ( $class, $params ) = @_;
     require DBD::Firebird::Service;
@@ -2485,8 +2486,8 @@ pages, not bytes.
 
 Connects to the services manager of a server, to back up and restore
 databases without C<gbak> (since 1.59), and for statistics, validation,
-sweep and shutdown without C<gstat> and C<gfix> (since 1.60). See
-L<DBD::Firebird::Service>.
+sweep and shutdown without C<gstat> and C<gfix> (since 1.60), and to trace
+what happens on the server (since 1.61). See L<DBD::Firebird::Service>.
 
   my $service = DBD::Firebird->service(
       { host => 'server', user => 'SYSDBA', password => $password } );
@@ -2737,9 +2738,9 @@ Limitations:
 =item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
 for reading BLOBs piece by piece.
 
-=item * Of the services API backup, restore, statistics, validation, sweep
-and shutdown are supported (see L<DBD::Firebird::Service>), not user
-management, repair or trace.
+=item * Of the services API backup, restore, statistics, validation, sweep,
+shutdown and trace are supported (see L<DBD::Firebird::Service>), not user
+management or repair.
 
 =item * Column and alias names are limited to 31 bytes; longer names
 (possible since Firebird 4.0) are truncated.

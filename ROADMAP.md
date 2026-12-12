@@ -106,7 +106,7 @@ connection, with:
 - [x] database statistics (`gstat`), online validation, sweep, shutdown /
       online, 1.60
 - [ ] repair (`gfix -mend`) and limbo transactions
-- [ ] trace sessions
+- [x] trace sessions, 1.61
 
 ## 7. Modern client API
 
