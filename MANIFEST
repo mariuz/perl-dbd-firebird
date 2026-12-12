@@ -78,6 +78,7 @@ t/dbi-table_info.t
 t/dbi-tables.t
 t/rt101393.t
 t/services-backup.t
+t/services-maintenance.t
 t/rt110979.t
 t/rt49896.t
 t/rt54561.t
