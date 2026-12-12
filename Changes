@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.60 [unreleased]
+1.60 [2026-12-12]
  * Services API: new methods of the service object. statistics returns the
    report of gstat, validate that of an online validation; sweep, shutdown
    and online do what gfix does. See DBD::Firebird::Service
