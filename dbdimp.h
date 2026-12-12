@@ -366,7 +366,10 @@ struct imp_dbh_st
     unsigned long   timeout;            /* fb_timeout: default statement
                                            timeout in ms for new statements */
     bool            timeout_set;        /* fb_timeout was set */
-    SV              *last_returning;   /* RV to AV of [table, column, value]
+    int             ods;                /* on-disk structure (major), 0 = not
+                                           asked yet: see ib_has_schemas */
+    SV              *last_returning;   /* RV to AV of
+                                           [table, column, value, schema]
                                            from the last INSERT/UPDATE/...
                                            RETURNING (for last_insert_id) */
 
@@ -405,6 +408,9 @@ struct imp_sth_st
     XSQLVAR         *out_desc;          /* select-list items as described by
                                            the server, before any coercion
                                            (used for TYPE, SCALE, PRECISION) */
+    AV              *out_schemas;       /* schema of each select-list item
+                                           (Firebird 6.0+), NULL until asked:
+                                           see ib_st_schema */
     XSQLVAR         *in_desc;           /* parameters as described by the
                                            server; binding a value may coerce
                                            an XSQLVAR (e.g. a date to text),
@@ -499,7 +505,8 @@ void    dbd_init     _((dbistate_t *dbistate));
 void    dbd_preparse _((SV *sth, imp_sth_t *imp_sth, char *statement));
 int     dbd_describe _((SV *sth, imp_sth_t *imp_sth));
 int     dbd_db_ping   (SV *dbh);
-SV *    dbd_db_identity_column(imp_dbh_t *imp_dbh, const char *table, STRLEN len);
+SV *    dbd_db_identity_column(imp_dbh_t *imp_dbh, const char *table, STRLEN len,
+                               const char *schema, STRLEN schema_len);
 
 char* ib_error_decode(const ISC_STATUS *status);
 int ib_error_check(SV *h, ISC_STATUS *status);

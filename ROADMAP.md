@@ -89,9 +89,10 @@ DSN parameters or `connect` attributes passed on in the DPB, 1.49:
       `primary_key_info`, `column_info`, `foreign_key_info` and
       `statistics_info` report `TABLE_SCHEM` (`RDB$SCHEMA_NAME`) and take
       a schema; `tables` returns schema-qualified, quoted names, 1.57
-- [ ] SQL schemas in statement metadata: the schema of each result column
-      via `isc_info_sql_relation_schema`, used by `last_insert_id` and the
-      declared-precision lookup when a table name exists in several schemas
+- [x] SQL schemas in statement metadata: `$sth->{fb_schema}` and
+      `$sth->{fb_table}` (`isc_info_sql_relation_schema`), used by
+      `last_insert_id`, `fb_auto_returning` and the declared-precision lookup
+      when a table name exists in several schemas, 1.58
 - [x] Search path connection option (section 3), 1.49
 
 ## 6. Services API (backup, restore, users, statistics)

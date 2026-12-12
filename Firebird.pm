@@ -242,24 +242,29 @@ sub _auto_returning_sql
 {
     my ( $dbh, $sql ) = @_;
 
+    my $name = qr{ " (?: [^"] | "" )+ " | [A-Za-z] [\w\$]* }x;
     return undef unless $sql =~ m{
         ^ \s* INSERT \s+ INTO \s+
-        ( " (?: [^"] | "" )+ " | [A-Za-z] [\w\$]* )    # table
+        (?: ( $name ) \s* \. \s* )?                    # schema (Firebird 6)
+        ( $name )                                      # table
         \s* (?: \( [^)]* \) \s* )?                     # column list
         (?: OVERRIDING \s+ (?: SYSTEM | USER ) \s+ VALUE \s+ )?
         (?: DEFAULT \s+ )? VALUES \b
     }six;
-    my $table = $1;
+    my ( $schema, $table ) = ( $1, $2 );
     return undef if $sql =~ /\bRETURNING\b/i;
 
-    if ( $table =~ /^"(.*)"$/s ) {
-        ( $table = $1 ) =~ s/""/"/g;
-    }
-    else {
-        $table = uc $table;
+    for ( $schema, $table ) {
+        next unless defined;
+        if (/^"(.*)"$/s) {
+            ( $_ = $1 ) =~ s/""/"/g;
+        }
+        else {
+            $_ = uc $_;
+        }
     }
 
-    my $column = DBD::Firebird::db::_identity_column( $dbh, $table );
+    my $column = DBD::Firebird::db::_identity_column( $dbh, $table, $schema );
     return undef unless defined $column;
 
     ( my $quoted = $column ) =~ s/"/""/g;
@@ -272,8 +277,12 @@ sub last_insert_id
     my ( $dbh, $cat, $schem, $table, $field ) = @_;
 
     my $rows = $dbh->FETCH('ib_last_returning') or return undef;
-    my @r = @$rows;
+    my @r = @$rows;    # [ table, column, value, schema ]
 
+    # the schema is known from Firebird 6 on
+    if ( defined $schem && length $schem ) {
+        @r = grep { !defined $_->[3] || $_->[3] eq $schem || $_->[3] eq uc $schem } @r;
+    }
     if ( defined $table && length $table ) {
         @r = grep { $_->[0] eq $table || $_->[0] eq uc $table } @r;
     }
@@ -287,7 +296,7 @@ sub last_insert_id
     # several integer columns returned: take the table's identity column
     my %tables = map { $_->[0] => 1 } @r;
     return undef if keys %tables != 1;
-    my $identity = DBD::Firebird::db::_identity_column( $dbh, $r[0][0] );
+    my $identity = DBD::Firebird::db::_identity_column( $dbh, @{ $r[0] }[ 0, 3 ] );
     return undef unless defined $identity;
     my ($hit) = grep { $_->[1] eq $identity } @r;
     return $hit ? $hit->[2] : undef;
@@ -1301,7 +1310,7 @@ unqualified name refers to, found through the search path.
 
 =item B<last_insert_id>
 
-  $id = $dbh->last_insert_id(undef, undef, $table, $column);
+  $id = $dbh->last_insert_id(undef, $schema, $table, $column);
 
 Supported since 1.48. Firebird has no session-wide "last identity" value,
 so the driver remembers the integer columns returned by the last
@@ -1310,7 +1319,8 @@ C<prepare>/C<execute>) and C<last_insert_id> returns one of them:
 C<$column> if given, otherwise the only one, or the table's identity
 column. C<$table> and C<$column> may be omitted; unquoted names may be
 given in lower case. The value belongs to this connection only, so
-concurrent inserts by other connections do not change it.
+concurrent inserts by other connections do not change it. C<$schema>
+(since 1.58) may be omitted too; it is ignored before Firebird 6.0.
 
   my $sth = $dbh->prepare('INSERT INTO orders (item) VALUES (?) RETURNING id');
   $sth->execute('book');
@@ -1519,7 +1529,7 @@ set B<fb_dbi_metadata> before preparing (best: as a C<connect> attribute).
 
 =item B<fb_auto_returning>  (driver-specific, boolean)
 
-When TRUE, a plain C<INSERT INTO table [(columns)] VALUES (...)> into a
+When TRUE, a plain C<INSERT INTO [schema.]table [(columns)] VALUES (...)> into a
 table that has an identity column (Firebird 3.0+) is sent to the server
 with C<RETURNING> I<identity column> added, so that L</last_insert_id>
 works without changing the SQL (since 1.48). Default FALSE.
@@ -1730,6 +1740,20 @@ Supported by the driver as proposed by DBI.
 =item B<NULLABLE>  (array-ref, read-only)
 
 Supported by the driver as proposed by DBI. 
+
+=item B<fb_table>  (driver-specific, array-ref, read-only)
+
+=item B<fb_schema>  (driver-specific, array-ref, read-only)
+
+The table, view or selectable procedure each column comes from, and its
+SQL schema; C<undef> for an expression. Before Firebird 6.0 there are no
+schemas and every C<fb_schema> is C<undef>. Reading C<fb_schema> asks the
+server once per statement (since 1.58).
+
+  $sth = $dbh->prepare('SELECT o.id, c.name, 1 + 1
+                          FROM orders o, crm.customers c');
+  # $sth->{fb_table}   [ 'ORDERS', 'CUSTOMERS', undef ]
+  # $sth->{fb_schema}  [ 'PUBLIC', 'CRM', undef ]
 
 =item B<CursorName>  (string, read-only)
 

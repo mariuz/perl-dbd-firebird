@@ -613,15 +613,17 @@ _do(dbh, statement, attr=Nullsv)
 }
 
 SV *
-_identity_column(dbh, table)
+_identity_column(dbh, table, schema = &PL_sv_undef)
     SV *    dbh
     SV *    table
+    SV *    schema
     CODE:
 {
     D_imp_dbh(dbh);
-    STRLEN len;
+    STRLEN len, schema_len = 0;
     const char *t = SvPV(table, len);
-    RETVAL = dbd_db_identity_column(imp_dbh, t, len);
+    const char *s = SvOK(schema) ? SvPV(schema, schema_len) : "";
+    RETVAL = dbd_db_identity_column(imp_dbh, t, len, s, schema_len);
 }
     OUTPUT:
     RETVAL

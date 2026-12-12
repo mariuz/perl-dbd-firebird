@@ -1,4 +1,17 @@
 Revision history for Perl extension DBD::Firebird.
+1.58 [unreleased]
+ * New statement attributes fb_table and fb_schema: the table and, on
+   Firebird 6, the SQL schema each column comes from
+ * Firebird 6: PRECISION (with fb_dbi_metadata) and last_insert_id use the
+   right table when its name exists in several schemas; automatic domain
+   names (RDB$1) are also unique within a schema only, so the declared
+   precision could be missing
+ * last_insert_id takes a schema; fb_auto_returning also works with
+   INSERT INTO schema.table, and finds an unqualified table through the
+   search path
+ * get_info: SQL_MAX_SCHEMA_NAME_LEN is 56 on Firebird 6 (1.57 said 63)
+ * New test t/dbi-statement-schema.t
+
 1.57 [2026-12-11]
  * Firebird 6 SQL schemas in the catalog methods: table_info,
    primary_key_info, column_info, foreign_key_info and statistics_info

@@ -34,8 +34,8 @@ my $schema_term = sub {
 my $schema_usage = sub {    # DML, procedures, tables, indexes, privileges
     DBD::Firebird::db::_has_schemas($_[0]) ? 31 : 0;
 };
-my $schema_name_len = sub {
-    DBD::Firebird::db::_has_schemas($_[0]) ? 63 : 0;
+my $schema_name_len = sub {  # shorter than other names (63)
+    DBD::Firebird::db::_has_schemas($_[0]) ? 56 : 0;
 };
 my $schema_ddl = sub {      # SQL_CS_CREATE_SCHEMA, SQL_DS_DROP_SCHEMA
     DBD::Firebird::db::_has_schemas($_[0]) ? 1 : 0;

@@ -67,6 +67,7 @@ t/dbi-ib-names.t
 t/dbi-info-items.t
 t/dbi-ping.t
 t/dbi-returning.t
+t/dbi-statement-schema.t
 t/dbi-statement-timeout.t
 t/dbi-last_insert_id.t
 t/dbi-primary_key_info.t
