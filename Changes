@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.59 [unreleased]
+1.59 [2026-12-12]
  * Services API: DBD::Firebird->service({ host, user, password }) connects
    to the services manager; $service->backup and $service->restore run
    gbak in the server, with the backup file on the server or streamed
