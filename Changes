@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.61 [unreleased]
+1.61 [2026-12-12]
  * Services API: trace sessions. $service->trace passes the output to a
    callback until the session is stopped; trace_list, trace_stop,
    trace_suspend and trace_resume manage sessions.
