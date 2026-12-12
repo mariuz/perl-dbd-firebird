@@ -1720,7 +1720,9 @@ Implemented by DBI, no driver-specific impact.
 
 =item B<NAME>  (array-ref, read-only)
 
-Supported by the driver as proposed by DBI. 
+Supported by the driver as proposed by DBI. Since 1.62 names of more than 31
+bytes (possible since Firebird 4.0) are complete; before, they were cut. For
+a statement with such names the server is asked once more.
 
 =item B<NAME_lc>  (array-ref, read-only)
 
@@ -2741,9 +2743,6 @@ for reading BLOBs piece by piece.
 =item * Of the services API backup, restore, statistics, validation, sweep,
 shutdown and trace are supported (see L<DBD::Firebird::Service>), not user
 management or repair.
-
-=item * Column and alias names are limited to 31 bytes; longer names
-(possible since Firebird 4.0) are truncated.
 
 =back
 

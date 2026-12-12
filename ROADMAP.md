@@ -41,9 +41,9 @@ plain SQL and already work. This list is about what the *driver* has to do.
 - [x] `column_info`, `foreign_key_info`, `statistics_info`, 1.47
 - [x] `last_insert_id` for identity columns *(FB3)*, from `INSERT ... RETURNING`;
       opt-in `fb_auto_returning` adds the `RETURNING` to plain INSERTs, 1.48
-- [ ] Column and alias names longer than 31 bytes *(FB4: 63 characters)*:
-      the legacy XSQLDA API truncates them. Needs the OO API
-      (`IMessageMetadata`), see section 6.
+- [x] Column, alias and table names longer than 31 bytes *(FB4: 63
+      characters)*: the XSQLDA truncates them, so the server is asked with
+      `isc_dsql_sql_info`, 1.62
 
 ## 3. Connection options (DPB)
 

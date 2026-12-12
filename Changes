@@ -1,4 +1,15 @@
 Revision history for Perl extension DBD::Firebird.
+1.62 [unreleased]
+ * Column, alias and table names of more than 31 bytes (Firebird 4.0+) are
+   no longer cut: in NAME, fb_table and so the keys of fetchrow_hashref.
+   Two long names with the same beginning no longer become one key.
+   Code that used the cut names has to be changed
+ * Fixed for such names: last_insert_id, fb_auto_returning and the declared
+   PRECISION with fb_dbi_metadata
+ * get_info: the maximum length of column, table, procedure and other names
+   is 63, or 31 before Firebird 4.0; it was always 32
+ * New test t/dbi-long-names.t
+
 1.61 [2026-12-12]
  * Services API: trace sessions. $service->trace passes the output to a
    callback until the session is stopped; trace_list, trace_stop,

@@ -399,8 +399,9 @@ static void ib_sv_cat_literal(SV *sql, const char *s, int len)
 #define isc_info_sql_relation_schema 33     /* Firebird 6.0 */
 #endif
 
-/* does the database have SQL schemas (Firebird 6.0+, ODS 14)? */
-static int ib_has_schemas(imp_dbh_t *imp_dbh)
+/* major ODS version of the database: 12 is Firebird 3.0, 13 is 4.0 and 5.0,
+   14 is 6.0; 0 when unknown */
+static int ib_ods(imp_dbh_t *imp_dbh)
 {
     if (!imp_dbh->ods && imp_dbh->db)
     {
@@ -414,97 +415,168 @@ static int ib_has_schemas(imp_dbh_t *imp_dbh)
             imp_dbh->ods = (int) isc_vax_integer(buf + 3,
                                 (short) isc_vax_integer(buf + 1, 2));
     }
-    return imp_dbh->ods >= 14;
+    return imp_dbh->ods;
+}
+
+/* does the database have SQL schemas (Firebird 6.0+)? */
+static int ib_has_schemas(imp_dbh_t *imp_dbh)
+{
+    return ib_ods(imp_dbh) >= 14;
+}
+
+/* the names of a select-list item, as indexes in imp_sth->out_names */
+enum { IB_NAME_ALIAS, IB_NAME_COLUMN, IB_NAME_TABLE, IB_NAME_SCHEMA, IB_NAMES };
+
+/* the longest name an XSQLVAR has room for; the client library cuts longer
+   ones (Firebird 4.0+: up to 63 characters) there */
+#define IB_XSQLVAR_NAME_MAX 31
+
+/*
+ * Ask the server for the full names of all select-list items, once per
+ * statement; they go to imp_sth->out_names. Errors are not reported.
+ */
+static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    int  count = imp_sth->out_sqlda->sqld;
+    int  seen = 0;                  /* last item fully described */
+    const int size = 32000;
+    char *buf;
+
+    imp_sth->out_names = newAV();
+    Newx(buf, size, char);
+
+    /* a reply that does not fit is continued from the next item */
+    while (seen < count)
+    {
+        char req[] = { isc_info_sql_sqlda_start, 2,
+                       (char) ((seen + 1) & 0xff), (char) ((seen + 1) >> 8),
+                       isc_info_sql_select, isc_info_sql_describe_vars,
+                       isc_info_sql_sqlda_seq, isc_info_sql_alias,
+                       isc_info_sql_field, isc_info_sql_relation,
+                       isc_info_sql_describe_end,
+                       isc_info_sql_describe_end };
+        const char *p = buf, *end = buf + size;
+        const char *name[IB_NAMES];
+        int  name_len[IB_NAMES];
+        int  k, seq = 0, before = seen;
+
+        /* a server without schemas does not know this item */
+        if (ib_has_schemas(imp_dbh))
+            req[sizeof(req) - 2] = isc_info_sql_relation_schema;
+
+        for (k = 0; k < IB_NAMES; k++)
+            name_len[k] = 0;
+
+        if (isc_dsql_sql_info(status, &(imp_sth->stmt), sizeof(req), req,
+                              (short) size, buf))
+            break;
+
+        while (p < end)
+        {
+            char item = *p++;
+            int  len;
+
+            if (item == isc_info_sql_select)
+                continue;
+            if (item == isc_info_sql_describe_end)
+            {
+                if (seq > 0 && seq <= count)
+                {
+                    for (k = 0; k < IB_NAMES; k++)
+                        if (name_len[k] > 0)
+                            av_store(imp_sth->out_names,
+                                     (seq - 1) * IB_NAMES + k,
+                                     newSVpvn(name[k], name_len[k]));
+                    seen = seq;
+                }
+                for (k = 0; k < IB_NAMES; k++)
+                    name_len[k] = 0;
+                seq = 0;
+                continue;
+            }
+
+            k = -1;
+            if (item == isc_info_sql_alias)
+                k = IB_NAME_ALIAS;
+            else if (item == isc_info_sql_field)
+                k = IB_NAME_COLUMN;
+            else if (item == isc_info_sql_relation)
+                k = IB_NAME_TABLE;
+            else if (item == isc_info_sql_relation_schema)
+                k = IB_NAME_SCHEMA;
+            else if (item != isc_info_sql_describe_vars
+                     && item != isc_info_sql_sqlda_seq)
+                break;              /* end, truncated or error */
+
+            if (end - p < 2)
+                break;
+            len = (int) isc_vax_integer((char *) p, 2);
+            p += 2;
+            if (len < 0 || len > end - p)
+                break;
+            if (item == isc_info_sql_sqlda_seq)
+                seq = (int) isc_vax_integer((char *) p, (short) len);
+            else if (k >= 0)
+            {
+                name[k] = p;
+                name_len[k] = len;
+            }
+            p += len;
+        }
+
+        if (seen == before)         /* no progress */
+            break;
+    }
+    Safefree(buf);
 }
 
 /*
- * Schema of select-list item i (an SV owned by imp_sth), or NULL: before
- * Firebird 6.0, for an expression, or when the server does not tell. The
- * XSQLDA has no room for it, so it is asked for once per statement, when
- * first needed. Errors are not reported.
+ * A name (IB_NAME_...) of select-list item i as a new SV, or NULL when there
+ * is none: the table, column and schema of an expression, and the schema
+ * before Firebird 6.0. The server is asked only for what the XSQLDA does not
+ * tell: the schema, and a name as long as fits, which may have been cut.
  */
-static SV *ib_st_schema(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i)
+static SV *ib_st_name(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i, int which)
 {
-    SV **svp;
+    const XSQLVAR *d;
+    const char *name = NULL;
+    int len = 0;
 
-    if (!imp_sth->out_sqlda || !imp_sth->stmt || !ib_has_schemas(imp_dbh))
+    if (!imp_sth->out_sqlda || !imp_sth->out_desc)
         return NULL;
+    d = OUT_DESC_P(imp_sth, i);
 
-    if (!imp_sth->out_schemas)
+    switch (which)
     {
-        ISC_STATUS status[ISC_STATUS_LENGTH];
-        int  count = imp_sth->out_sqlda->sqld;
-        int  seen = 0;              /* last item fully described */
-        const int size = 32000;
-        char *buf;
-
-        imp_sth->out_schemas = newAV();
-        Newx(buf, size, char);
-
-        /* a reply that does not fit is continued from the next item */
-        while (seen < count)
-        {
-            char req[] = { isc_info_sql_sqlda_start, 2,
-                           (char) ((seen + 1) & 0xff), (char) ((seen + 1) >> 8),
-                           isc_info_sql_select, isc_info_sql_describe_vars,
-                           isc_info_sql_sqlda_seq, isc_info_sql_relation_schema,
-                           isc_info_sql_describe_end };
-            const char *p = buf, *end = buf + size;
-            const char *name = NULL;
-            int  name_len = 0, seq = 0, before = seen;
-
-            if (isc_dsql_sql_info(status, &(imp_sth->stmt), sizeof(req), req,
-                                  (short) size, buf))
-                break;
-
-            while (p < end)
-            {
-                char item = *p++;
-                int  len;
-
-                if (item == isc_info_sql_select)
-                    continue;
-                if (item == isc_info_sql_describe_end)
-                {
-                    if (seq > 0 && seq <= count)
-                    {
-                        if (name_len > 0)
-                            av_store(imp_sth->out_schemas, seq - 1,
-                                     newSVpvn(name, name_len));
-                        seen = seq;
-                    }
-                    name_len = seq = 0;
-                    continue;
-                }
-                if (item != isc_info_sql_describe_vars
-                    && item != isc_info_sql_sqlda_seq
-                    && item != isc_info_sql_relation_schema)
-                    break;          /* end, truncated or error */
-
-                if (end - p < 2)
-                    break;
-                len = (int) isc_vax_integer((char *) p, 2);
-                p += 2;
-                if (len < 0 || len > end - p)
-                    break;
-                if (item == isc_info_sql_sqlda_seq)
-                    seq = (int) isc_vax_integer((char *) p, (short) len);
-                else if (item == isc_info_sql_relation_schema)
-                {
-                    name = p;
-                    name_len = len;
-                }
-                p += len;
-            }
-
-            if (seen == before)     /* no progress */
-                break;
-        }
-        Safefree(buf);
+        case IB_NAME_ALIAS:
+            name = d->aliasname;
+            len  = d->aliasname_length;
+            break;
+        case IB_NAME_COLUMN:
+            name = d->sqlname;
+            len  = d->sqlname_length;
+            break;
+        case IB_NAME_TABLE:
+            name = d->relname;
+            len  = d->relname_length;
+            break;
     }
 
-    svp = av_fetch(imp_sth->out_schemas, i, 0);
-    return svp && SvOK(*svp) ? *svp : NULL;
+    if (imp_sth->stmt
+        && (which == IB_NAME_SCHEMA ? ib_has_schemas(imp_dbh)
+            : len >= IB_XSQLVAR_NAME_MAX && ib_ods(imp_dbh) >= 13))
+    {
+        SV **svp;
+
+        if (!imp_sth->out_names)
+            ib_st_load_names(imp_dbh, imp_sth);
+        svp = av_fetch(imp_sth->out_names, i * IB_NAMES + which, 0);
+        if (svp && SvOK(*svp))
+            return newSVsv(*svp);
+    }
+
+    return len > 0 ? newSVpvn(name, len) : NULL;
 }
 
 /*
@@ -516,10 +588,10 @@ static SV *ib_st_schema(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i)
  * DBI layer: AutoCommit and open cursors are not affected.
  * Returns -1 when unknown (expression, no match, more than one different
  * match, any error); errors are not reported.
- * schema is the item's schema or NULL. In Firebird 6.0+ table and domain
+ * table, column and schema are the item's names or NULL. In Firebird 6.0+ table and domain
  * names (also the automatic RDB$n ones) are unique within a schema only.
  */
-static int ib_declared_precision(imp_dbh_t *imp_dbh, const XSQLVAR *var,
+static int ib_declared_precision(imp_dbh_t *imp_dbh, SV *table, SV *column,
                                  SV *schema)
 {
     static char tpb[] = { isc_tpb_version3, isc_tpb_read,
@@ -537,7 +609,7 @@ static int ib_declared_precision(imp_dbh_t *imp_dbh, const XSQLVAR *var,
     SV *sql;
     int schemas;
 
-    if (var->relname_length <= 0 || var->sqlname_length <= 0 || !imp_dbh->db)
+    if (!table || !column || !imp_dbh->db)
         return -1;
 
     schemas = ib_has_schemas(imp_dbh);
@@ -547,9 +619,9 @@ static int ib_declared_precision(imp_dbh_t *imp_dbh, const XSQLVAR *var,
     if (schemas)
         sv_catpvs(sql, " AND F.RDB$SCHEMA_NAME = RF.RDB$FIELD_SOURCE_SCHEMA_NAME");
     sv_catpvs(sql, " WHERE RF.RDB$RELATION_NAME = ");
-    ib_sv_cat_literal(sql, var->relname, var->relname_length);
+    ib_sv_cat_literal(sql, SvPVX(table), (int) SvCUR(table));
     sv_catpvs(sql, " AND RF.RDB$FIELD_NAME = ");
-    ib_sv_cat_literal(sql, var->sqlname, var->sqlname_length);
+    ib_sv_cat_literal(sql, SvPVX(column), (int) SvCUR(column));
     if (schemas && schema)
     {
         sv_catpvs(sql, " AND RF.RDB$SCHEMA_NAME = ");
@@ -561,9 +633,9 @@ static int ib_declared_precision(imp_dbh_t *imp_dbh, const XSQLVAR *var,
     if (schemas)
         sv_catpvs(sql, " AND F.RDB$SCHEMA_NAME = PP.RDB$FIELD_SOURCE_SCHEMA_NAME");
     sv_catpvs(sql, " WHERE PP.RDB$PARAMETER_TYPE = 1 AND PP.RDB$PROCEDURE_NAME = ");
-    ib_sv_cat_literal(sql, var->relname, var->relname_length);
+    ib_sv_cat_literal(sql, SvPVX(table), (int) SvCUR(table));
     sv_catpvs(sql, " AND PP.RDB$PARAMETER_NAME = ");
-    ib_sv_cat_literal(sql, var->sqlname, var->sqlname_length);
+    ib_sv_cat_literal(sql, SvPVX(column), (int) SvCUR(column));
     if (schemas && schema)
     {
         sv_catpvs(sql, " AND PP.RDB$SCHEMA_NAME = ");
@@ -754,8 +826,9 @@ static void ib_keep_returning(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
         const XSQLVAR *v = &imp_sth->out_sqlda->sqlvar[i];
         int t = d->sqltype & ~1;
         SV *value;
-        SV *schema;
+        SV *name;
         AV *row;
+        int k;
 
         if (d->sqlscale != 0 || d->relname_length <= 0 || d->sqlname_length <= 0)
             continue;
@@ -780,11 +853,14 @@ static void ib_keep_returning(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
             continue;
 
         row = newAV();
-        av_push(row, newSVpvn(d->relname, d->relname_length));
-        av_push(row, newSVpvn(d->sqlname, d->sqlname_length));
-        av_push(row, value);
-        schema = ib_st_schema(imp_dbh, imp_sth, i);
-        av_push(row, schema ? newSVsv(schema) : newSV(0));
+        for (k = 0; k < 4; k++)
+        {
+            static const int which[] = { IB_NAME_TABLE, IB_NAME_COLUMN, -1,
+                                         IB_NAME_SCHEMA };
+            name = which[k] < 0 ? value
+                                : ib_st_name(imp_dbh, imp_sth, i, which[k]);
+            av_push(row, name ? name : newSV(0));
+        }
         av_push(rows, newRV_noinc((SV *) row));
     }
 
@@ -1672,7 +1748,7 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->in_sqlda    = NULL;
     imp_sth->out_sqlda   = NULL;
     imp_sth->out_desc    = NULL;
-    imp_sth->out_schemas = NULL;
+    imp_sth->out_names   = NULL;
     imp_sth->in_desc     = NULL;
     imp_sth->cursor_name = NULL;
     imp_sth->dml_returning  = FALSE;
@@ -3112,10 +3188,10 @@ void dbd_st_destroy(SV *sth, imp_sth_t *imp_sth)
     }
     FREE_SETNULL(imp_sth->out_desc);
     FREE_SETNULL(imp_sth->in_desc);
-    if (imp_sth->out_schemas)
+    if (imp_sth->out_names)
     {
-        SvREFCNT_dec((SV *) imp_sth->out_schemas);
-        imp_sth->out_schemas = NULL;
+        SvREFCNT_dec((SV *) imp_sth->out_names);
+        imp_sth->out_names   = NULL;
     }
 
     /* free all other resources */
@@ -3244,8 +3320,14 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
 #endif
                     || t == SQL_INT128 || t == SQL_DOUBLE))
                 {
-                    int declared = ib_declared_precision(imp_dbh, d,
-                                        ib_st_schema(imp_dbh, imp_sth, i));
+                    SV *table  = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_TABLE);
+                    SV *column = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_COLUMN);
+                    SV *schema = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_SCHEMA);
+                    int declared = ib_declared_precision(imp_dbh, table, column,
+                                                         schema);
+                    SvREFCNT_dec(table);
+                    SvREFCNT_dec(column);
+                    SvREFCNT_dec(schema);
                     if (declared > 0)
                         p = declared;
                 }
@@ -3267,12 +3349,9 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
         {
-            if (imp_sth->out_sqlda->sqlvar[i].aliasname_length > 0)
-            {
-                av_store(av, i,
-                         newSVpvn(imp_sth->out_sqlda->sqlvar[i].aliasname,
-                         imp_sth->out_sqlda->sqlvar[i].aliasname_length));
-            }
+            SV *name = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_ALIAS);
+            if (name)
+                av_store(av, i, name);
             else
             {
                 char s[20];
@@ -3307,9 +3386,8 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
         {
-            const XSQLVAR *d = OUT_DESC_P(imp_sth, i);
-            av_store(av, i, d->relname_length > 0
-                     ? newSVpvn(d->relname, d->relname_length) : newSV(0));
+            SV *name = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_TABLE);
+            av_store(av, i, name ? name : newSV(0));
         }
     }
     else if (kl==9 && (strEQ(key, "fb_schema") || strEQ(key, "ib_schema")))
@@ -3323,8 +3401,8 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         result = newRV_inc(sv_2mortal((SV*)av));
         while(--i >= 0)
         {
-            SV *schema = ib_st_schema(imp_dbh, imp_sth, i);
-            av_store(av, i, schema ? newSVsv(schema) : newSV(0));
+            SV *name = ib_st_name(imp_dbh, imp_sth, i, IB_NAME_SCHEMA);
+            av_store(av, i, name ? name : newSV(0));
         }
     }
     /**************************************************************************/
