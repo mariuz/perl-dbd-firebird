@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.58 [unreleased]
+1.58 [2026-12-12]
  * New statement attributes fb_table and fb_schema: the table and, on
    Firebird 6, the SQL schema each column comes from
  * Firebird 6: PRECISION (with fb_dbi_metadata) and last_insert_id use the
