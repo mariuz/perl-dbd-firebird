@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.63 [unreleased]
+1.63 [2026-12-13]
  * ARRAY columns are supported: fetched as references to Perl arrays,
    nested once per dimension, and stored from such references bound to a
    parameter. Elements are converted like columns of their type. They were
