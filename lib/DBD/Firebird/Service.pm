@@ -46,6 +46,7 @@ my %INFO = (
     timeout        => 64,
     running        => 67,
     stdin          => 78,
+    limbo          => 66,     # isc_info_svc_limbo_trans: binary
 );
 
 # parameters of the actions: [ 'flag', bit in isc_spb_options ],
@@ -97,6 +98,18 @@ my %VALIDATE = (
     exclude_schemas => [ str => 7 ],
 );
 my %SWEEP = ( parallel_workers => [ int => 52 ] );
+# isc_spb_rpr_*: the work of gfix
+my %REPAIR = (
+    validate         => [ flag => 0x01 ],
+    mend             => [ flag => 0x04 ],
+    no_update        => [ flag => 0x10 ],
+    ignore_checksums => [ flag => 0x20 ],
+    kill_shadows     => [ flag => 0x40 ],
+    full             => [ flag => 0x80 ],
+    icu              => [ flag => 0x0800 ],
+    upgrade          => [ flag => 0x1000 ],
+);
+my @REPAIR_ACTIONS = qw(validate mend kill_shadows icu upgrade);
 
 # isc_spb_prp_sm_*
 my %MODE = ( normal => 0, multi => 1, single => 2, full => 3 );
@@ -245,7 +258,7 @@ sub _query
             $pos += 4;
         }
         elsif ( $item == $INFO{line} || $item == $INFO{to_eof}
-            || $item == $INFO{server_version} )
+            || $item == $INFO{server_version} || $item == $INFO{limbo} )
         {
             my $len = unpack 'v', substr $reply, $pos, 2;
             $r{data} = substr $reply, $pos + 2, $len;
@@ -263,7 +276,8 @@ sub server_version
 }
 
 # start an action and see it through: output lines go to $cb->{line}, raw
-# output to $cb->{output}, the action's input comes from $cb->{input}
+# output to $cb->{output}, the binary limbo list to $cb->{limbo}, the
+# action's input comes from $cb->{input}
 sub _run
 {
     my ( $self, $spb, $cb ) = @_;
@@ -297,7 +311,7 @@ sub _follow
 
     # wake up every second, so that Perl can run signal handlers
     my $wait = $cb->{input} ? '' : pack( 'C v V', $INFO{timeout}, 4, 1 );
-    my $item = $cb->{output} ? 'to_eof' : 'line';
+    my $item = $cb->{output} ? 'to_eof' : $cb->{limbo} ? 'limbo' : 'line';
     my @input = $cb->{input} ? 'stdin' : ();
     my $send  = $wait;
     my $eof   = 0;
@@ -311,6 +325,7 @@ sub _follow
         my $got = defined $r->{data} && length $r->{data};
         if ($got) {
             if    ( $cb->{output} ) { $cb->{output}->( $r->{data} ) }
+            elsif ( $cb->{limbo} )  { $cb->{limbo}->( $r->{data} ) }
             elsif ( $cb->{line} ) {
                 ( my $line = $r->{data} ) =~ s/\s+\z//;
                 $cb->{line}->($line);
@@ -491,6 +506,122 @@ sub sweep
     );
 }
 
+sub repair
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'repair', $params, qw(database verbose), keys %REPAIR );
+    _check_common( 'repair', $params );
+    croak 'repair: give at least one of ' . join( ', ', @REPAIR_ACTIONS )
+      unless grep { $params->{$_} } @REPAIR_ACTIONS;
+
+    my ( undef, $flags ) = _options( \%REPAIR, $params );
+    return $self->_report(
+        pack( 'C', $ACTION{repair} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . _int( $SPB{options}, $flags ),
+        $params->{verbose}
+    );
+}
+
+# items of the limbo list (isc_spb_tra_*, isc_spb_*_tra_id*): [ name, bytes ]
+# (0: a string with a length)
+my %LIMBO = (
+    18 => [ id => 4 ],     19 => [ single => 4 ],  20 => [ multi => 4 ],
+    46 => [ id => 8 ],     47 => [ single => 8 ],  48 => [ multi => 8 ],
+    21 => [ state => 1 ],  29 => [ advise => 1 ],
+    26 => [ host_site => 0 ], 27 => [ remote_site => 0 ], 28 => [ path => 0 ],
+);
+my %LIMBO_WORD = (
+    22 => 'limbo', 23 => 'commit', 24 => 'rollback', 25 => 'unknown',
+    30 => 'commit', 31 => 'rollback', 33 => 'unknown',
+);
+
+# a little-endian number of 4 or 8 bytes (without 64-bit integers in Perl)
+sub _number
+{
+    my ($bytes) = @_;
+    my ( $low, $high ) = unpack 'V V', $bytes . "\0" x 4;
+    return $high ? $high * 4294967296 + $low : $low;
+}
+
+sub _parse_limbo
+{
+    my ($data) = @_;
+    my ( @list, $db );
+    my $pos = 0;
+    while ( $pos < length $data ) {
+        my $tag = ord substr $data, $pos++, 1;
+        last if $tag == $INFO{end};
+        my $spec = $LIMBO{$tag} or croak "limbo: unexpected item $tag in the reply";
+        my ( $name, $size ) = @$spec;
+        my $value;
+        if ($size) {
+            $value = substr $data, $pos, $size;
+            $pos += $size;
+            $value = $size == 1 ? $LIMBO_WORD{ ord $value } || 'unknown' : _number($value);
+        }
+        else {
+            my $len = unpack 'v', substr $data, $pos, 2;
+            $value = substr $data, $pos + 2, $len;
+            $pos += 2 + $len;
+        }
+
+        if ( $name eq 'single' || $name eq 'multi' ) {
+            push @list, { id => $value, multi_database => $name eq 'multi' ? 1 : 0 };
+            undef $db;
+        }
+        elsif ( !@list ) { croak "limbo: unexpected item $tag in the reply" }
+        elsif ( $name eq 'advise' ) { $list[-1]{advise} = $value }
+        else {
+            # one database of a multi-database transaction: its host site
+            # (if any) comes first, then the transaction id
+            $db = undef if $db && ( $name eq 'host_site' || ( $name eq 'id' && exists $db->{id} ) );
+            push @{ $list[-1]{databases} }, $db = {} unless $db;
+            $db->{$name} = $value;
+        }
+    }
+    return @list;
+}
+
+sub limbo
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'limbo', $params, 'database' );
+    _check_common( 'limbo', $params );
+
+    my $data = '';
+    $self->_run(
+        pack( 'C', $ACTION{repair} )
+          . _str( $SPB{dbname}, $params->{database} )
+          . _int( $SPB{options}, 0x08 ),    # isc_spb_rpr_list_limbo_trans
+        { limbo => sub { $data .= $_[0] } }
+    );
+    return _parse_limbo($data);
+}
+
+# commit, roll back or recover the limbo transaction $params->{id}
+sub _limbo_action
+{
+    my ( $self, $method, $params, $item, $item64 ) = @_;
+    _check_params( $method, $params, qw(database id) );
+    _check_common( $method, $params );
+    my $id = $params->{id};
+    croak "$method: 'id' must be a transaction number"
+      unless defined $id && $id =~ /\A[0-9]{1,19}\z/ && $id > 0;
+
+    my $spb = pack( 'C', $ACTION{repair} ) . _str( $SPB{dbname}, $params->{database} );
+    if ( $id < 2147483648 ) { $spb .= _int( $item, $id ) }
+    else {
+        my $high = int( $id / 4294967296 );
+        $spb .= pack( 'C V V', $item64, $id - $high * 4294967296, $high );
+    }
+    return $self->_run( $spb, {} );
+}
+
+sub commit_limbo   { $_[0]->_limbo_action( 'commit_limbo',   $_[1], 15, 49 ) }
+sub rollback_limbo { $_[0]->_limbo_action( 'rollback_limbo', $_[1], 34, 50 ) }
+sub recover_limbo  { $_[0]->_limbo_action( 'recover_limbo',  $_[1], 17, 51 ) }
+
 sub _mode
 {
     my ( $method, $params, $default, @allowed ) = @_;
@@ -644,6 +775,12 @@ DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace
   $service->sweep( {%db} );
   $service->shutdown( { %db, mode => 'single', attachments => 60 } );
   $service->online( {%db} );
+  print $service->repair( { %db, validate => 1, full => 1 } );
+
+  # transactions left in limbo by a two-phase commit
+  for my $t ( $service->limbo( {%db} ) ) {
+      $service->rollback_limbo( { %db, id => $t->{id} } );
+  }
 
   # watch the slow statements for a minute
   $service->trace( {
@@ -926,6 +1063,97 @@ strict shutdown mode. It is an error if the database is in this mode
 already.
 
 =back
+
+=head2 $service->repair( { params } )
+
+Does what C<gfix> does with the switches of the same names, and returns
+what it reports, as text: nothing if no error was found. Since 1.64.
+Parameters:
+
+=over
+
+=item database (required)
+
+=item validate
+
+Boolean: check the database (C<gfix -validate>). Unlike C<validate>
+above it also checks system tables and the pages themselves, and it frees
+lost pages and fixes some errors. Errors found are B<not> an exception: they
+are in the report, as the numbers of errors of each kind, and details are
+in the server's log.
+
+=item full
+
+Boolean, with C<validate>: check the records and BLOBs too.
+
+=item no_update
+
+Boolean, with C<validate>: change nothing, only report.
+
+=item ignore_checksums
+
+Boolean: ignore checksum errors of pages.
+
+=item mend
+
+Boolean: mark the damaged records and pages as free, so that the database
+can be backed up (C<gfix -mend>). Data is lost: run it on a copy, after a
+validation, and back up and restore the database afterwards.
+
+=item kill_shadows
+
+Boolean: remove the references to shadow files that are no longer there.
+
+=item icu
+
+Boolean: fix the database after the ICU library of the server changed
+(C<gfix -icu>).
+
+=item upgrade
+
+Boolean: raise the minor version of the on-disk structure to that of the
+server (Firebird 4.0+).
+
+=item verbose
+
+A code reference, called with each line of the report as it arrives.
+
+=back
+
+At least one of C<validate>, C<mend>, C<kill_shadows>, C<icu> and
+C<upgrade> must be given. C<validate> and C<mend> need the database for
+themselves: they fail while anybody else is connected (shut it down with
+C<shutdown> first). The other things C<gfix> does are C<sweep>,
+C<shutdown> and C<online> above, and C<limbo> and the methods after it.
+
+=head2 $service->limbo( { database => $name } )
+
+Returns the transactions in limbo of a database: transactions prepared for
+a two-phase commit (see L<DBD::Firebird/fb_prepare_transaction>) and then
+neither committed nor rolled back, because the program or a server died in
+between. Since 1.64.
+
+Each is a hash reference with C<id>, the number of the transaction, and
+C<multi_database>: 0 for a transaction prepared on its own, 1 for one that
+the client library committed in several databases at once. For the latter
+there are also C<databases>, a reference to an array of hashes with C<id>,
+C<state> (C<limbo>, C<commit>, C<rollback> or C<unknown>), C<path>,
+C<host_site> and C<remote_site> for each database, as far as they are
+known, and C<advise>: what C<recover_limbo> would do (C<commit>,
+C<rollback> or C<unknown>).
+
+=head2 $service->commit_limbo( { database => $name, id => $id } ), $service->rollback_limbo( { ... } )
+
+Commits or rolls back the transaction in limbo with this number. In a
+transaction of several databases, do the same in all of them. Since 1.64.
+
+=head2 $service->recover_limbo( { database => $name, id => $id } )
+
+Commits or rolls back a multi-database transaction in limbo, as C<advise>
+says: commits it if it was committed in one of its databases, rolls it back
+if it is not prepared in all of them. It fails for a transaction that was
+prepared on its own: the server knows nothing to decide by, so use
+C<commit_limbo> or C<rollback_limbo>. Since 1.64.
 
 =head2 $service->trace( { params } )
 
