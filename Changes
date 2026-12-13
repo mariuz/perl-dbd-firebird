@@ -1,4 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
+1.65 [unreleased]
+ * Services API: user management with add_user, modify_user, delete_user
+   and users, the work of gsec. See DBD::Firebird::Service
+ * New test t/services-users.t
+
 1.64 [2026-12-13]
  * Services API: repair does what gfix -validate, -full, -no_update,
    -ignore, -mend, -kill, -icu and -upgrade do. limbo lists the

@@ -2795,10 +2795,6 @@ Limitations:
 =item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
 for reading BLOBs piece by piece.
 
-=item * Of the services API all but user management is supported (see
-L<DBD::Firebird::Service>); C<CREATE USER> and the other SQL statements
-for users work instead (Firebird 3.0+).
-
 =back
 
 =head1 SEE ALSO

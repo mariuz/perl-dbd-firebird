@@ -102,7 +102,7 @@ connection, with:
 
 - [x] backup / restore, with files on the server or streamed through a local
       file handle, including parallel workers *(FB5)*, 1.59
-- [ ] user management (`CREATE USER` in SQL already works on FB3+)
+- [x] user management (`gsec`), 1.65
 - [x] database statistics (`gstat`), online validation, sweep, shutdown /
       online, 1.60
 - [x] repair (`gfix -validate`, `-mend` ...) and limbo transactions, with
