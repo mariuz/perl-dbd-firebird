@@ -154,7 +154,40 @@ the client library but no C compiler and no Firebird headers:
       offer the FFI backend
 - [ ] Run the existing test suite against the FFI backend in CI
 
-## 10. Project and documentation
+## 10. fb-cpp backend (optional)
+
+Build the driver on [fb-cpp](https://github.com/asfernandes/fb-cpp), a
+modern C++ wrapper over the Firebird OO API, instead of the legacy ISC API
+(Firebird 3.0+ only):
+
+- [ ] Prototype attach, transactions, statements and BLOBs through fb-cpp
+      in C++ XS and compare speed and code size with the ISC code
+- [ ] Get the OO API features of section 7 (scrollable cursors, IBatch) and
+      the newer types (INT128, DECFLOAT, time zones) with less hand-written
+      conversion code
+- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdCpp` /
+      `dbi:FirebirdCpp:`, sharing the Perl side (attributes, catalog
+      methods, `fb_*` methods) with the XS driver
+- [ ] `Makefile.PL`: build it only when a C++ compiler and fb-cpp are found
+- [ ] Run the existing test suite against the fb-cpp backend in CI
+
+## 11. Rust backend (optional)
+
+Build a backend on [rsfbclient](https://github.com/fernandobatels/rsfbclient),
+the Rust Firebird client, which can talk to the server either through
+`fbclient` or through its own pure-Rust wire protocol:
+
+- [ ] Prototype attach, transactions, statements and BLOBs as a Rust library
+      with a C ABI, called from Perl through XS or
+      [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus)
+      (`FFI::Platypus::Lang::Rust`)
+- [ ] In pure-Rust mode the backend needs no Firebird client library at
+      all; consider prebuilt binaries so users need no Rust toolchain
+- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdRust` /
+      `dbi:FirebirdRust:`, sharing the Perl side with the XS driver
+- [ ] Run the existing test suite against the Rust backend in CI
+
+## 12. Project and documentation
 
 - [x] GitHub Actions CI: Firebird 3, 4, 5, 6 × several Perl versions, 1.40
 - [x] Releases to CPAN from version tags, 1.40
