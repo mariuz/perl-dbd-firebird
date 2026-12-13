@@ -411,6 +411,10 @@ struct imp_sth_st
     AV              *out_names;         /* full names of the select-list
                                            items, NULL until needed: see
                                            ib_st_name */
+    AV              *in_names;          /* the same for the parameters */
+    AV              *out_arrays;        /* descriptors of ARRAY select-list
+                                           items, NULL until needed */
+    AV              *in_arrays;         /* ... and of ARRAY parameters */
     XSQLVAR         *in_desc;           /* parameters as described by the
                                            server; binding a value may coerce
                                            an XSQLVAR (e.g. a date to text),

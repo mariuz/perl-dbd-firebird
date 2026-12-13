@@ -1,4 +1,13 @@
 Revision history for Perl extension DBD::Firebird.
+1.63 [unreleased]
+ * ARRAY columns are supported: fetched as references to Perl arrays,
+   nested once per dimension, and stored from such references bound to a
+   parameter. Elements are converted like columns of their type. They were
+   fetched as the string "** array **" and could not be written.
+   See ARRAYS in DBD::Firebird
+ * TYPE of an ARRAY column is SQL_ARRAY (50); it was -9540 or -9541
+ * New test t/dbi-arrays.t
+
 1.62 [2026-12-12]
  * Column, alias and table names of more than 31 bytes (Firebird 4.0+) are
    no longer cut: in NAME, fb_table and so the keys of fetchrow_hashref.
