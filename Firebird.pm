@@ -2384,6 +2384,24 @@ Cancels the operation running on the connection, like
 L<< /cancel >> on a statement handle; use it from a signal handler while
 C<< $dbh->do >> runs. Returns true if an operation was cancelled (since 1.52).
 
+=item C<fb_prepare_transaction>
+
+ $dbh->{AutoCommit} = 0;
+ ...
+ $dbh->func('fb_prepare_transaction') or die $dbh->errstr;
+ $dbh->commit;    # or $dbh->rollback
+
+The first phase of a two-phase commit: the transaction is written so that
+it can still be committed after a crash, and C<commit> or C<rollback> then
+ends it. Use it to commit together with other databases (also of other
+kinds): prepare in all of them, then commit in all of them.
+
+If the program dies or loses the connection between the two phases, the
+transaction stays I<in limbo>: its changes are neither visible nor undone,
+and the records it changed cannot be changed by others, until somebody
+decides with L<DBD::Firebird::Service/limbo> and C<commit_limbo> or
+C<rollback_limbo> (or C<gfix>). Needs C<AutoCommit> off. Since 1.64.
+
 =back
 
 
@@ -2777,9 +2795,9 @@ Limitations:
 =item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
 for reading BLOBs piece by piece.
 
-=item * Of the services API backup, restore, statistics, validation, sweep,
-shutdown and trace are supported (see L<DBD::Firebird::Service>), not user
-management or repair.
+=item * Of the services API all but user management is supported (see
+L<DBD::Firebird::Service>); C<CREATE USER> and the other SQL statements
+for users work instead (Firebird 3.0+).
 
 =back
 

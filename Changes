@@ -1,4 +1,13 @@
 Revision history for Perl extension DBD::Firebird.
+1.64 [unreleased]
+ * Services API: repair does what gfix -validate, -full, -no_update,
+   -ignore, -mend, -kill, -icu and -upgrade do. limbo lists the
+   transactions in limbo of a database; commit_limbo, rollback_limbo and
+   recover_limbo resolve them. See DBD::Firebird::Service
+ * $dbh->func('fb_prepare_transaction'): the first phase of a two-phase
+   commit
+ * New test t/services-repair.t
+
 1.63 [2026-12-13]
  * ARRAY columns are supported: fetched as references to Perl arrays,
    nested once per dimension, and stored from such references bound to a

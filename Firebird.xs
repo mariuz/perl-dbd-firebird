@@ -1649,6 +1649,31 @@ ib_drop_database(dbh)
 #*******************************************************************************
 
 int
+fb_prepare_transaction(dbh)
+    SV *dbh
+    CODE:
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    D_imp_dbh(dbh);
+
+    RETVAL = 0;
+    if (DBIc_has(imp_dbh, DBIcf_AutoCommit))
+        do_error(dbh, 2, "fb_prepare_transaction: AutoCommit is on");
+    else if (!imp_dbh->tr)
+        do_error(dbh, 2, "fb_prepare_transaction: no transaction is active");
+    else
+    {
+        /* the first phase of a two-phase commit: commit or rollback ends it */
+        isc_prepare_transaction(status, &(imp_dbh->tr));
+        RETVAL = !ib_error_check(dbh, status);
+    }
+}
+    OUTPUT:
+    RETVAL
+
+#*******************************************************************************
+
+int
 fb_cancel(dbh)
     SV *dbh
     CODE:

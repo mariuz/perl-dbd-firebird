@@ -105,7 +105,8 @@ connection, with:
 - [ ] user management (`CREATE USER` in SQL already works on FB3+)
 - [x] database statistics (`gstat`), online validation, sweep, shutdown /
       online, 1.60
-- [ ] repair (`gfix -mend`) and limbo transactions
+- [x] repair (`gfix -validate`, `-mend` ...) and limbo transactions, with
+      `fb_prepare_transaction` for a two-phase commit, 1.64
 - [x] trace sessions, 1.61
 
 ## 7. Modern client API
