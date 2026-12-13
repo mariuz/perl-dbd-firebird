@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.64 [unreleased]
+1.64 [2026-12-13]
  * Services API: repair does what gfix -validate, -full, -no_update,
    -ignore, -mend, -kill, -icu and -upgrade do. limbo lists the
    transactions in limbo of a database; commit_limbo, rollback_limbo and
