@@ -68,6 +68,7 @@ t/dbi-ib-names.t
 t/dbi-info-items.t
 t/dbi-ping.t
 t/dbi-returning.t
+t/dbi-arrays.t
 t/dbi-long-names.t
 t/dbi-statement-schema.t
 t/dbi-statement-timeout.t

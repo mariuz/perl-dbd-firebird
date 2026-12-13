@@ -432,18 +432,24 @@ enum { IB_NAME_ALIAS, IB_NAME_COLUMN, IB_NAME_TABLE, IB_NAME_SCHEMA, IB_NAMES };
 #define IB_XSQLVAR_NAME_MAX 31
 
 /*
- * Ask the server for the full names of all select-list items, once per
- * statement; they go to imp_sth->out_names. Errors are not reported.
+ * Ask the server for the full names of all select-list items (input:
+ * parameters), once per statement; they go to imp_sth->out_names (in_names).
+ * Errors are not reported.
  */
-static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
+static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth,
+                             int input)
 {
     ISC_STATUS status[ISC_STATUS_LENGTH];
-    int  count = imp_sth->out_sqlda->sqld;
+    int  count = input ? imp_sth->in_sqlda->sqld : imp_sth->out_sqlda->sqld;
+    AV   *names = newAV();
     int  seen = 0;                  /* last item fully described */
     const int size = 32000;
     char *buf;
 
-    imp_sth->out_names = newAV();
+    if (input)
+        imp_sth->in_names = names;
+    else
+        imp_sth->out_names = names;
     Newx(buf, size, char);
 
     /* a reply that does not fit is continued from the next item */
@@ -461,6 +467,9 @@ static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
         int  name_len[IB_NAMES];
         int  k, seq = 0, before = seen;
 
+        if (input)
+            req[4] = isc_info_sql_bind;
+
         /* a server without schemas does not know this item */
         if (ib_has_schemas(imp_dbh))
             req[sizeof(req) - 2] = isc_info_sql_relation_schema;
@@ -477,7 +486,7 @@ static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
             char item = *p++;
             int  len;
 
-            if (item == isc_info_sql_select)
+            if (item == isc_info_sql_select || item == isc_info_sql_bind)
                 continue;
             if (item == isc_info_sql_describe_end)
             {
@@ -485,7 +494,7 @@ static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
                 {
                     for (k = 0; k < IB_NAMES; k++)
                         if (name_len[k] > 0)
-                            av_store(imp_sth->out_names,
+                            av_store(names,
                                      (seq - 1) * IB_NAMES + k,
                                      newSVpvn(name[k], name_len[k]));
                     seen = seq;
@@ -537,15 +546,26 @@ static void ib_st_load_names(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth)
  * before Firebird 6.0. The server is asked only for what the XSQLDA does not
  * tell: the schema, and a name as long as fits, which may have been cut.
  */
-static SV *ib_st_name(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i, int which)
+static SV *ib_st_name_io(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i,
+                         int which, int input)
 {
     const XSQLVAR *d;
     const char *name = NULL;
     int len = 0;
 
-    if (!imp_sth->out_sqlda || !imp_sth->out_desc)
-        return NULL;
-    d = OUT_DESC_P(imp_sth, i);
+    if (input)
+    {
+        if (!imp_sth->in_sqlda)
+            return NULL;
+        d = imp_sth->in_desc ? &imp_sth->in_desc[i]
+                             : &imp_sth->in_sqlda->sqlvar[i];
+    }
+    else
+    {
+        if (!imp_sth->out_sqlda || !imp_sth->out_desc)
+            return NULL;
+        d = OUT_DESC_P(imp_sth, i);
+    }
 
     switch (which)
     {
@@ -569,15 +589,19 @@ static SV *ib_st_name(imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, int i, int which)
     {
         SV **svp;
 
-        if (!imp_sth->out_names)
-            ib_st_load_names(imp_dbh, imp_sth);
-        svp = av_fetch(imp_sth->out_names, i * IB_NAMES + which, 0);
+        if (!(input ? imp_sth->in_names : imp_sth->out_names))
+            ib_st_load_names(imp_dbh, imp_sth, input);
+        svp = av_fetch(input ? imp_sth->in_names : imp_sth->out_names,
+                       i * IB_NAMES + which, 0);
         if (svp && SvOK(*svp))
             return newSVsv(*svp);
     }
 
     return len > 0 ? newSVpvn(name, len) : NULL;
 }
+
+#define ib_st_name(imp_dbh, imp_sth, i, which) \
+    ib_st_name_io(imp_dbh, imp_sth, i, which, 0)
 
 /*
  * Declared precision of a NUMERIC/DECIMAL select-list item that comes
@@ -919,6 +943,9 @@ static int ib2sql_type(int ibtype)
         case SQL_TIME_TZ:
         case SQL_TIME_TZ_EX:
             return DBI_SQL_TYPE_TIME;
+
+        case SQL_ARRAY:
+            return DBI_SQL_ARRAY;
 
         /* exact decimal values, fetched as strings */
         case SQL_INT128:
@@ -1749,6 +1776,9 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->out_sqlda   = NULL;
     imp_sth->out_desc    = NULL;
     imp_sth->out_names   = NULL;
+    imp_sth->in_names    = NULL;
+    imp_sth->out_arrays  = NULL;
+    imp_sth->in_arrays   = NULL;
     imp_sth->in_desc     = NULL;
     imp_sth->cursor_name = NULL;
     imp_sth->dml_returning  = FALSE;
@@ -2332,6 +2362,1166 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
 unsigned get_charset_bytes_per_char(const ISC_SHORT subtype, SV *sth);
 
 /* from out_sqlda to AV */
+/*
+ * One non-NULL value to Perl: a select-list item (i is its index) or an
+ * element of an array (i < 0). BLOBs and arrays are handled by the caller.
+ */
+static void ib_sv_from_var(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
+                           SV *sv, XSQLVAR *var, int i, int chopBlanks)
+{
+    short dtype = var->sqltype & ~1;
+
+    switch (dtype)
+    {
+#ifdef SQL_BOOLEAN
+        case SQL_BOOLEAN:
+            {
+               FB_BOOLEAN b = (*((FB_BOOLEAN *) (var->sqldata)));
+#ifdef sv_set_bool
+               sv_set_bool(sv, b == FB_TRUE);
+#else
+#ifdef sv_setbool
+               sv_setbool(sv, b == FB_TRUE);
+#else
+               sv_setiv(sv, (b == FB_TRUE) ? 1 : 0);
+#endif
+#endif
+            }
+            break;
+#endif
+
+        case SQL_SHORT:
+            if (var->sqlscale) /* handle NUMERICs */
+            {
+                double numeric;
+
+                numeric = ((double) (*(short *) var->sqldata)) /
+                           pow(10.0, (double) -var->sqlscale);
+                sv_setnv(sv, numeric);
+            }
+            else
+                sv_setiv(sv, *(short *) (var->sqldata));
+            break;
+
+        case SQL_LONG:
+            if (var->sqlscale) /* handle NUMERICs */
+            {
+                double numeric;
+
+                numeric = ((double) (*(ISC_LONG *) var->sqldata)) /
+                           pow(10.0, (double) -var->sqlscale);
+                sv_setnv(sv, numeric);
+            }
+            else
+                sv_setiv(sv, *(ISC_LONG *) (var->sqldata));
+            break;
+#ifdef SQL_INT64
+        case SQL_INT64:
+        /*
+         * This seemed difficult at first to return
+         * a 64-bit scaled numeric to Perl through the
+         * SV interface.  But as luck would have it,
+         * Perl treats strings and numerics identically.
+         * I can return this numeric as a string and
+         * nobody has a problem with it.
+         */
+        {
+            static ISC_INT64 const scales[] = { 1LL,
+                                                10LL,
+                                                100LL,
+                                                1000LL,
+                                                10000LL,
+                                                100000LL,
+                                                1000000LL,
+                                                10000000LL,
+                                                100000000LL,
+                                                1000000000LL,
+                                                10000000000LL,
+                                                100000000000LL,
+                                                1000000000000LL,
+                                                10000000000000LL,
+                                                100000000000000LL,
+                                                1000000000000000LL,
+                                                10000000000000000LL,
+                                                100000000000000000LL };
+            ISC_INT64 i; /* significand */
+            char buf[22]; /* NUMERIC(18,2) = -92233720368547758.08 + '\0' */
+
+            i = *((ISC_INT64 *) (var->sqldata));
+
+            /* We use the system snprintf(3) and system-specific
+             * format codes. :(  On my perl, I was unable to
+             * persuade sv_setpvf to handle INT64 values with
+             * IVdf (and there is no I64f).
+             *  - MJP 2010-03-25
+             */
+#if defined(_MSC_VER)        /* Microsoft C compiler/library */
+#  define DBD_IB_INT64f "I64d"
+#elif defined (__FreeBSD__)  /* FreeBSD */
+#  define DBD_IB_INT64f "qd"
+#else                        /* others: linux, various unices */
+#  define DBD_IB_INT64f "lld"
+#endif
+            if (var->sqlscale == 0) {
+                snprintf(buf, sizeof(buf), "%"DBD_IB_INT64f, i);
+                sv_setpvn(sv, buf, strlen(buf));
+            } else {
+                bool sign = ( i < 0 );
+                ISC_INT64 divisor, remainder;
+                divisor   = scales[-var->sqlscale];
+                if (sign) divisor = -divisor;
+                remainder = (i%divisor);
+                if (remainder < 0) remainder = -remainder;
+
+                snprintf(buf+1, sizeof(buf)-1,
+                        "%"DBD_IB_INT64f".%0*"DBD_IB_INT64f,
+                        i/divisor, -var->sqlscale, remainder);
+			DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "-------------->SQLINT64=%"DBD_IB_INT64f".%0*"DBD_IB_INT64f,i/divisor, -var->sqlscale, remainder ));
+
+                if (sign) {
+                    *buf = '-';
+                    sv_setpvn(sv, buf, strlen(buf));
+                }
+                else {
+                    sv_setpvn(sv, buf+1, strlen(buf+1));
+                }
+            }
+        }
+        break;
+#endif
+
+        case SQL_FLOAT:
+            sv_setnv(sv, (double)(*(float *) (var->sqldata)));
+            break;
+
+        case SQL_DOUBLE:
+            if (var->sqlscale) /* handle NUMERICs */
+            {
+                double d = *(double *)var->sqldata;
+                short  q = -var->sqlscale;
+
+                sv_setnv(sv, d > 0?
+                         floor(d * pow(10.0, (double) q)) /
+                               pow(10.0, (double) q):
+                         ceil(d * pow(10.0, (double) q)) /
+                               pow(10.0, (double) q));
+            }
+            else
+                sv_setnv(sv, *(double *) (var->sqldata));
+            break;
+
+        case SQL_TEXT:
+        /*
+         * Thanks to DAM for pointing out that I
+         * don't need to null-terminate this
+         * buffer, and in fact it's a buffer
+         * overrun if I do!
+         */
+
+            DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "Fill in TEXT type..\nLength: %d\n", var->sqllen));
+
+            if (chopBlanks && (var->sqllen > 0))
+            {
+                short len = var->sqllen;
+                char *p = (char*)(var->sqldata);
+                while (len && (p[len-1] == ' ')) len--;
+                sv_setpvn(sv, p, len);
+                maybe_upgrade_to_utf8(imp_dbh, sv);
+            }
+            else
+            {
+                /* we need to shrink the string for multy-byte character
+                   sets. the padding spaces are too many in this case
+                   */
+                unsigned bpc = get_charset_bytes_per_char(
+                        var->sqlsubtype, sth);
+                unsigned len = var->sqllen;
+                sv_setpvn(sv, var->sqldata, len);
+                maybe_upgrade_to_utf8(imp_dbh, sv);
+                SvCUR_set(sv, len/bpc);
+            }
+            break;
+
+        case SQL_VARYING:
+        {
+            DBD_VARY *vary = (DBD_VARY *) var->sqldata;
+            sv_setpvn(sv, vary->vary_string, vary->vary_length);
+            /* Note that sqllen for VARCHARs is the max length */
+            if (i >= 0 && imp_dbh->ib_bignum && imp_sth->out_desc)
+            {
+                /* INT128 / DECFLOAT coerced to text, see
+                   ib_coerce_to_text(); the original type is in
+                   out_desc */
+                XSQLVAR *orig = &imp_sth->out_desc[i];
+                int otype = orig->sqltype & ~1;
+                if (otype == SQL_INT128 || otype == SQL_DEC16
+                    || otype == SQL_DEC34)
+                {
+                    ib_make_bignum(sv,
+                        (otype == SQL_INT128 && orig->sqlscale == 0)
+                            ? "Math::BigInt" : "Math::BigFloat");
+                    break;
+                }
+            }
+            maybe_upgrade_to_utf8(imp_dbh, sv);
+            break;
+        }
+
+
+        /*
+         * If user specifies a TimestampFormat, TimeFormat, or
+         * DateFormat property of the Statement class, then that
+         * string is the format string for strftime().
+         *
+         * If the user doesn't specify an XxxFormat, then format
+         * is %c, defined in /usr/lib/locale/<locale>/LC_TIME/time,
+         * where <locale> is the host's chosen locale.
+         */
+        case SQL_TIMESTAMP:
+        case SQL_TYPE_DATE:
+        case SQL_TYPE_TIME:
+        {
+            char     *format = NULL, buf[100];
+            struct tm times;
+            long int  fpsec = 0;
+
+            switch (dtype)
+            {
+                case SQL_TIMESTAMP:
+                    isc_decode_timestamp((ISC_TIMESTAMP *) var->sqldata, &times);
+                    format = imp_sth->timestampformat ?
+                        imp_sth->timestampformat :
+                        imp_dbh->timestampformat;
+                    fpsec = TIMESTAMP_FPSECS(var->sqldata);
+                    break;
+
+                case SQL_TYPE_DATE:
+                    isc_decode_sql_date((ISC_DATE *) var->sqldata, &times);
+                    format = imp_sth->dateformat ?
+                        imp_sth->dateformat :
+                        imp_dbh->dateformat;
+                    break;
+
+                case SQL_TYPE_TIME:
+                    isc_decode_sql_time((ISC_TIME *) var->sqldata, &times);
+                    format = imp_sth->timeformat ?
+                        imp_sth->timeformat :
+                        imp_dbh->timeformat;
+                    fpsec = TIME_FPSECS(var->sqldata);
+                    break;
+            }
+
+            DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "Decode passed.\n"));
+
+
+            /* hardcoded output format.... */
+            if (strEQ(format, "iso") || strEQ(format, "ISO"))
+            {
+                switch (dtype)
+                {
+                    case SQL_TIMESTAMP:
+                        snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%04ld",
+                                times.tm_year + 1900,
+                                times.tm_mon  + 1,
+                                times.tm_mday,
+                                times.tm_hour,
+                                times.tm_min,
+                                times.tm_sec,
+                                fpsec);
+                        break;
+                    case SQL_TYPE_DATE:
+                        snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                                times.tm_year + 1900,
+                                times.tm_mon  + 1,
+                                times.tm_mday);
+                        break;
+
+                    case SQL_TYPE_TIME:
+                        snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%04ld",
+                                times.tm_hour,
+                                times.tm_min,
+                                times.tm_sec,
+                                fpsec);
+                        break;
+                }
+
+                sv_setpvn(sv, buf, strlen(buf));
+                break;
+            }
+
+
+            /* output as array like perl's localtime? */
+            if (strEQ(format, "tm") || strEQ(format, "TM"))
+            {
+                AV *list = newAV();
+
+                av_push(list, newSViv(times.tm_sec));
+                av_push(list, newSViv(times.tm_min));
+                av_push(list, newSViv(times.tm_hour));
+                av_push(list, newSViv(times.tm_mday));
+                av_push(list, newSViv(times.tm_mon));
+                av_push(list, newSViv(times.tm_year));
+                av_push(list, newSViv(times.tm_wday));
+                av_push(list, newSViv(times.tm_yday));
+                av_push(list, newSViv(times.tm_isdst));
+
+                /* value returned is a reference to the array */
+                sv_setsv(sv, sv_2mortal(newRV_noinc((SV *) list)));
+                break;
+            }
+
+#ifndef WIN32
+            /*
+             * may be we must here copy additional fields needed on
+             * some platforms for some strftime formats. copy from a
+             * dummy struct passed to mktime(). calling mktime()
+             * directly with &times is wrong.
+             */
+
+            /* struct tm has 9 fields plus may be some more */
+            if (sizeof(struct tm) > (9*sizeof(int)))
+            {
+                struct tm dummy;
+                Zero(&dummy, 1, struct tm);
+                mktime(&dummy);
+                memcpy(((char *)&times) + 9*sizeof(int),
+                       ((char *)&dummy) + 9*sizeof(int),
+                       sizeof(struct tm) - (9*sizeof(int)));
+            }
+#endif
+
+            strftime(buf, sizeof(buf), format, &times);
+            sv_setpvn(sv, buf, strlen(buf));
+            break;
+        }
+
+        /*
+         * Firebird 4.0+: TIME WITH TIME ZONE and TIMESTAMP WITH TIME ZONE
+         *
+         * These types store the value in UTC plus a timezone identifier.
+         * The timezone identifier is either:
+         *   - An offset zone ID (0..2878): displacement = time_zone - FB_TZ_ONE_DAY_OFFSET
+         *   - FB_TZ_GMT_ZONE (65535): UTC, displacement = 0
+         *   - A named zone ID (> 2878 and < 65535): requires ICU timezone DB to decode
+         *
+         * We apply the offset (if available) to convert UTC to local time,
+         * and format the result with the timezone offset appended.
+         * For named zones, we display UTC with offset "+00:00".
+         *
+         * The *_EX variants (SQL_TIMESTAMP_TZ_EX, SQL_TIME_TZ_EX) carry
+         * an explicit signed-minute offset in the ext_offset field.
+         */
+        case SQL_TIMESTAMP_TZ:
+        case SQL_TIMESTAMP_TZ_EX:
+        case SQL_TIME_TZ:
+        case SQL_TIME_TZ_EX:
+        {
+            char     *format = NULL, buf[128];
+            struct tm times;
+            long int  fpsec = 0;
+            ISC_SHORT offset_minutes = 0;
+
+            Zero(&times, 1, struct tm);
+
+            switch (dtype)
+            {
+                case SQL_TIMESTAMP_TZ_EX:
+                {
+                    ISC_TIMESTAMP_TZ_EX *ts = (ISC_TIMESTAMP_TZ_EX *) var->sqldata;
+                    isc_decode_timestamp(&ts->utc_timestamp, &times);
+                    fpsec = ts->utc_timestamp.timestamp_time % ISC_TIME_SECONDS_PRECISION;
+                    offset_minutes = ts->ext_offset;
+                    break;
+                }
+                case SQL_TIMESTAMP_TZ:
+                {
+                    ISC_TIMESTAMP_TZ *ts = (ISC_TIMESTAMP_TZ *) var->sqldata;
+                    isc_decode_timestamp(&ts->utc_timestamp, &times);
+                    fpsec = ts->utc_timestamp.timestamp_time % ISC_TIME_SECONDS_PRECISION;
+                    if (ts->time_zone == FB_TZ_GMT_ZONE)
+                        offset_minutes = 0;
+                    else if (ts->time_zone <= FB_TZ_MAX_OFFSET_ZONE)
+                        offset_minutes = (ISC_SHORT)((int)ts->time_zone - FB_TZ_ONE_DAY_OFFSET);
+                    /* else named zone: use UTC (offset_minutes stays 0) */
+                    break;
+                }
+                case SQL_TIME_TZ_EX:
+                {
+                    ISC_TIME_TZ_EX *t = (ISC_TIME_TZ_EX *) var->sqldata;
+                    isc_decode_sql_time(&t->utc_time, &times);
+                    fpsec = t->utc_time % ISC_TIME_SECONDS_PRECISION;
+                    offset_minutes = t->ext_offset;
+                    break;
+                }
+                case SQL_TIME_TZ:
+                {
+                    ISC_TIME_TZ *t = (ISC_TIME_TZ *) var->sqldata;
+                    isc_decode_sql_time(&t->utc_time, &times);
+                    fpsec = t->utc_time % ISC_TIME_SECONDS_PRECISION;
+                    if (t->time_zone == FB_TZ_GMT_ZONE)
+                        offset_minutes = 0;
+                    else if (t->time_zone <= FB_TZ_MAX_OFFSET_ZONE)
+                        offset_minutes = (ISC_SHORT)((int)t->time_zone - FB_TZ_ONE_DAY_OFFSET);
+                    /* else named zone: use UTC (offset_minutes stays 0) */
+                    break;
+                }
+            }
+
+            /* Apply timezone offset: convert UTC to local time.
+             * Handle day boundary crossings by normalizing tm_mday,
+             * tm_mon, and tm_year to account for month/year rollover. */
+            {
+#define FB_TZ_IS_LEAP_YEAR(y) (((y)%4==0 && (y)%100!=0) || (y)%400==0)
+#define FB_TZ_DAYS_IN_MONTH(m, y) \
+    ((m)==1 ? (FB_TZ_IS_LEAP_YEAR(y) ? 29 : 28) : \
+    ((m)<7) ? (((m)%2==0) ? 31 : 30) : (((m)%2==0) ? 30 : 31))
+
+                int total_min = times.tm_hour * 60 + times.tm_min + (int)offset_minutes;
+                if (total_min < 0) {
+                    total_min += 24 * 60;
+                    times.tm_mday -= 1;
+                    if (times.tm_mday < 1) {
+                        times.tm_mon -= 1;
+                        if (times.tm_mon < 0) {
+                            times.tm_mon = 11;
+                            times.tm_year -= 1;
+                        }
+                        times.tm_mday = FB_TZ_DAYS_IN_MONTH(
+                            times.tm_mon, times.tm_year + 1900);
+                    }
+                } else if (total_min >= 24 * 60) {
+                    total_min -= 24 * 60;
+                    times.tm_mday += 1;
+                    if (times.tm_mday >
+                        FB_TZ_DAYS_IN_MONTH(times.tm_mon, times.tm_year + 1900))
+                    {
+                        times.tm_mday = 1;
+                        times.tm_mon += 1;
+                        if (times.tm_mon > 11) {
+                            times.tm_mon = 0;
+                            times.tm_year += 1;
+                        }
+                    }
+                }
+                times.tm_hour = total_min / 60;
+                times.tm_min  = total_min % 60;
+#undef FB_TZ_IS_LEAP_YEAR
+#undef FB_TZ_DAYS_IN_MONTH
+            }
+
+            /* Determine format string */
+            if (dtype == SQL_TIMESTAMP_TZ || dtype == SQL_TIMESTAMP_TZ_EX)
+                format = imp_sth->timestampformat ?
+                    imp_sth->timestampformat : imp_dbh->timestampformat;
+            else
+                format = imp_sth->timeformat ?
+                    imp_sth->timeformat : imp_dbh->timeformat;
+
+            DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth),
+                "Decode TZ type passed, offset=%d minutes.\n", (int)offset_minutes));
+
+            /* ISO format: YYYY-MM-DD HH:MM:SS.NNNN +HH:MM */
+            if (!format || strEQ(format, "iso") || strEQ(format, "ISO"))
+            {
+                int abs_off = offset_minutes < 0 ? -offset_minutes : offset_minutes;
+                char tz_str[10];
+                snprintf(tz_str, sizeof(tz_str), " %c%02d:%02d",
+                         offset_minutes < 0 ? '-' : '+',
+                         abs_off / 60, abs_off % 60);
+
+                if (dtype == SQL_TIMESTAMP_TZ || dtype == SQL_TIMESTAMP_TZ_EX)
+                    snprintf(buf, sizeof(buf),
+                             "%04d-%02d-%02d %02d:%02d:%02d.%04ld%s",
+                             times.tm_year + 1900, times.tm_mon + 1,
+                             times.tm_mday, times.tm_hour, times.tm_min,
+                             times.tm_sec, fpsec, tz_str);
+                else
+                    snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%04ld%s",
+                             times.tm_hour, times.tm_min, times.tm_sec,
+                             fpsec, tz_str);
+
+                sv_setpvn(sv, buf, strlen(buf));
+                break;
+            }
+
+            /* TM format: return as reference to array (like localtime()),
+             * with two extra elements: fractional seconds and offset minutes */
+            if (strEQ(format, "tm") || strEQ(format, "TM"))
+            {
+                AV *list = newAV();
+                av_push(list, newSViv(times.tm_sec));
+                av_push(list, newSViv(times.tm_min));
+                av_push(list, newSViv(times.tm_hour));
+                av_push(list, newSViv(times.tm_mday));
+                av_push(list, newSViv(times.tm_mon));
+                av_push(list, newSViv(times.tm_year));
+                av_push(list, newSViv(times.tm_wday));
+                av_push(list, newSViv(times.tm_yday));
+                av_push(list, newSViv(times.tm_isdst));
+                av_push(list, newSViv(fpsec));
+                av_push(list, newSViv((IV)offset_minutes));
+                sv_setsv(sv, sv_2mortal(newRV_noinc((SV *) list)));
+                break;
+            }
+
+            /* strftime() format - no timezone info in output */
+            strftime(buf, sizeof(buf), format, &times);
+            sv_setpvn(sv, buf, strlen(buf));
+            break;
+        }
+
+        default:
+            sv_setpvn(sv, "** unknown **", 13);
+    }
+}
+
+/* --- ARRAY columns ------------------------------------------------------- */
+
+/* blr type codes (also RDB$FIELD_TYPE), not all in old client headers */
+#define IB_BLR_SHORT        7
+#define IB_BLR_LONG         8
+#define IB_BLR_FLOAT        10
+#define IB_BLR_D_FLOAT      11
+#define IB_BLR_SQL_DATE     12
+#define IB_BLR_SQL_TIME     13
+#define IB_BLR_TEXT         14
+#define IB_BLR_INT64        16
+#define IB_BLR_BOOL         23
+#define IB_BLR_DEC64        24
+#define IB_BLR_DEC128       25
+#define IB_BLR_INT128       26
+#define IB_BLR_DOUBLE       27
+#define IB_BLR_SQL_TIME_TZ  28
+#define IB_BLR_TIMESTAMP_TZ 29
+#define IB_BLR_TIMESTAMP    35
+#define IB_BLR_VARYING      37
+#define IB_BLR_CSTRING      40
+
+#define IB_ARRAY_MAX_DIMS   16      /* Firebird's limit */
+#define IB_ARRAY_TEXT_LEN   256     /* bytes for an element read as text
+                                       (INT128, DECFLOAT) */
+#define IB_MAX_BYTES_PER_CHAR 4     /* the server takes a text element's
+                                       length as bytes of the connection
+                                       character set, so as length / 4
+                                       characters with UTF8 */
+
+/* an ARRAY column, from RDB$RELATION_FIELDS, RDB$FIELDS and
+   RDB$FIELD_DIMENSIONS */
+typedef struct
+{
+    int      dtype;                 /* RDB$FIELD_TYPE: a blr type code */
+    int      scale;
+    int      length;                /* bytes of one element */
+    int      charlen;               /* characters of a text element */
+    int      charset;
+    int      rid, fid;              /* RDB$RELATION_ID, RDB$FIELD_ID */
+    int      dims;
+    ISC_LONG lower[IB_ARRAY_MAX_DIMS], upper[IB_ARRAY_MAX_DIMS];
+} ib_array_desc;
+
+#define IB_ARRAY_COLS 10
+
+/*
+ * Look up the ARRAY column table.column (schema.table.column in Firebird
+ * 6.0+, the first table of that name on the search path without a schema).
+ * Same transaction handling as ib_declared_precision. Returns TRUE when
+ * found; errors are not reported.
+ */
+static int ib_array_lookup(imp_dbh_t *imp_dbh, SV *table, SV *column,
+                           SV *schema, ib_array_desc *d)
+{
+    static char tpb[] = { isc_tpb_version3, isc_tpb_read,
+                          isc_tpb_read_committed, isc_tpb_rec_version,
+                          isc_tpb_nowait };
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    isc_tr_handle tr = imp_dbh->tr;
+    isc_stmt_handle stmt = 0;
+    int own_tr = 0, rows = 0, k;
+    ISC_LONG val[IB_ARRAY_COLS];
+    ISC_SHORT ind[IB_ARRAY_COLS];
+    XSQLDA *out;
+    SV *sql;
+    int schemas;
+
+    if (!table || !column || !imp_dbh->db)
+        return FALSE;
+
+    schemas = ib_has_schemas(imp_dbh);
+
+    sql = newSVpvs("SELECT F.RDB$FIELD_TYPE, F.RDB$FIELD_SCALE,"
+                   " F.RDB$FIELD_LENGTH, F.RDB$CHARACTER_SET_ID,"
+                   " F.RDB$DIMENSIONS, R.RDB$RELATION_ID, RF.RDB$FIELD_ID,"
+                   " D.RDB$LOWER_BOUND, D.RDB$UPPER_BOUND,"
+                   " F.RDB$CHARACTER_LENGTH"
+                   " FROM RDB$RELATION_FIELDS RF"
+                   " JOIN RDB$RELATIONS R"
+                   " ON R.RDB$RELATION_NAME = RF.RDB$RELATION_NAME");
+    if (schemas)
+        sv_catpvs(sql, " AND R.RDB$SCHEMA_NAME = RF.RDB$SCHEMA_NAME");
+    sv_catpvs(sql, " JOIN RDB$FIELDS F ON F.RDB$FIELD_NAME = RF.RDB$FIELD_SOURCE");
+    if (schemas)
+        sv_catpvs(sql, " AND F.RDB$SCHEMA_NAME = RF.RDB$FIELD_SOURCE_SCHEMA_NAME");
+    sv_catpvs(sql, " JOIN RDB$FIELD_DIMENSIONS D ON D.RDB$FIELD_NAME = F.RDB$FIELD_NAME");
+    if (schemas)
+        sv_catpvs(sql, " AND D.RDB$SCHEMA_NAME = F.RDB$SCHEMA_NAME");
+    sv_catpvs(sql, " WHERE RF.RDB$RELATION_NAME = ");
+    ib_sv_cat_literal(sql, SvPVX(table), (int) SvCUR(table));
+    sv_catpvs(sql, " AND RF.RDB$FIELD_NAME = ");
+    ib_sv_cat_literal(sql, SvPVX(column), (int) SvCUR(column));
+    if (schemas && schema)
+    {
+        sv_catpvs(sql, " AND RF.RDB$SCHEMA_NAME = ");
+        ib_sv_cat_literal(sql, SvPVX(schema), (int) SvCUR(schema));
+    }
+    else if (schemas)
+        sv_catpvs(sql, " AND RF.RDB$SCHEMA_NAME = (SELECT FIRST 1 S.NAME"
+                       " FROM SYSTEM.RDB$SQL.PARSE_UNQUALIFIED_NAMES("
+                       "RDB$GET_CONTEXT('SYSTEM', 'SEARCH_PATH')) S"
+                       " JOIN RDB$RELATIONS R2 ON R2.RDB$SCHEMA_NAME = S.NAME"
+                       " AND R2.RDB$RELATION_NAME = RF.RDB$RELATION_NAME)");
+    sv_catpvs(sql, " ORDER BY D.RDB$DIMENSION");
+
+    out = (XSQLDA *) safecalloc(XSQLDA_LENGTH(IB_ARRAY_COLS), 1);
+    out->version = SQLDA_OK_VERSION;
+    out->sqln = IB_ARRAY_COLS;
+
+    if (!tr)
+    {
+        isc_start_transaction(status, &tr, 1, &(imp_dbh->db),
+                              (unsigned short) sizeof(tpb), tpb);
+        if (status[0] == 1 && status[1])
+            goto done;
+        own_tr = 1;
+    }
+
+    isc_dsql_alloc_statement2(status, &(imp_dbh->db), &stmt);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    isc_dsql_prepare(status, &tr, &stmt, 0, SvPV_nolen(sql),
+                     imp_dbh->sqldialect, out);
+    if ((status[0] == 1 && status[1]) || out->sqld != IB_ARRAY_COLS)
+        goto done;
+
+    for (k = 0; k < IB_ARRAY_COLS; k++)
+    {
+        out->sqlvar[k].sqltype = SQL_LONG | 1;
+        out->sqlvar[k].sqlscale = 0;
+        out->sqlvar[k].sqllen = sizeof(ISC_LONG);
+        out->sqlvar[k].sqldata = (char *) &val[k];
+        out->sqlvar[k].sqlind = &ind[k];
+    }
+
+    isc_dsql_execute(status, &tr, &stmt, 1, NULL);
+    if (status[0] == 1 && status[1])
+        goto done;
+
+    while (isc_dsql_fetch(status, &stmt, 1, out) == 0)
+    {
+        for (k = 0; k < IB_ARRAY_COLS; k++)
+            if (ind[k])
+                val[k] = 0;
+        if (rows >= IB_ARRAY_MAX_DIMS)
+        {
+            rows = -1;
+            break;
+        }
+        if (rows == 0)
+        {
+            d->dtype   = (int) val[0];
+            d->scale   = (int) val[1];
+            d->length  = (int) val[2];
+            d->charset = (int) val[3];
+            d->dims    = (int) val[4];
+            d->rid     = (int) val[5];
+            d->fid     = (int) val[6];
+            d->charlen = ind[9] ? d->length : (int) val[9];
+        }
+        d->lower[rows] = val[7];
+        d->upper[rows] = val[8];
+        rows++;
+    }
+
+done:
+    if (stmt)
+        isc_dsql_free_statement(status, &stmt, DSQL_drop);
+    if (own_tr)
+        isc_commit_transaction(status, &tr);
+    Safefree(out);
+    SvREFCNT_dec(sql);
+
+    return rows > 0 && rows == d->dims;
+}
+
+/*
+ * The descriptor of the ARRAY select-list item (input: parameter) i,
+ * looked up once per statement; NULL when it is not known.
+ */
+static const ib_array_desc *ib_array_desc_of(imp_dbh_t *imp_dbh,
+                                             imp_sth_t *imp_sth, int i,
+                                             int input)
+{
+    AV **cache = input ? &imp_sth->in_arrays : &imp_sth->out_arrays;
+    SV **svp;
+    SV *table, *column, *schema;
+    ib_array_desc d;
+    int found;
+
+    if (!*cache)
+        *cache = newAV();
+    svp = av_fetch(*cache, i, 0);
+    if (svp && SvPOK(*svp))
+        return (const ib_array_desc *) SvPVX(*svp);
+
+    table  = ib_st_name_io(imp_dbh, imp_sth, i, IB_NAME_TABLE, input);
+    column = ib_st_name_io(imp_dbh, imp_sth, i, IB_NAME_COLUMN, input);
+    schema = ib_st_name_io(imp_dbh, imp_sth, i, IB_NAME_SCHEMA, input);
+
+    Zero(&d, 1, ib_array_desc);
+    found = ib_array_lookup(imp_dbh, table, column, schema, &d);
+
+    if (table)  SvREFCNT_dec(table);
+    if (column) SvREFCNT_dec(column);
+    if (schema) SvREFCNT_dec(schema);
+
+    if (!found)
+        return NULL;
+    svp = av_store(*cache, i, newSVpvn((char *) &d, sizeof(d)));
+    return svp ? (const ib_array_desc *) SvPVX(*svp) : NULL;
+}
+
+/* number of elements */
+static double ib_array_count(const ib_array_desc *d)
+{
+    double n = 1;
+    int k;
+
+    for (k = 0; k < d->dims; k++)
+        n *= (double) (d->upper[k] - d->lower[k] + 1);
+    return n;
+}
+
+static int ib_sdl_literal(unsigned char *p, ISC_LONG v)
+{
+    if (v >= -128 && v <= 127)
+    {
+        p[0] = isc_sdl_tiny_integer;
+        p[1] = (unsigned char) (v & 0xff);
+        return 2;
+    }
+    if (v >= -32768 && v <= 32767)
+    {
+        p[0] = isc_sdl_short_integer;
+        p[1] = (unsigned char) (v & 0xff);
+        p[2] = (unsigned char) ((v >> 8) & 0xff);
+        return 3;
+    }
+    p[0] = isc_sdl_long_integer;
+    p[1] = (unsigned char) (v & 0xff);
+    p[2] = (unsigned char) ((v >> 8) & 0xff);
+    p[3] = (unsigned char) ((v >> 16) & 0xff);
+    p[4] = (unsigned char) ((v >> 24) & 0xff);
+    return 5;
+}
+
+#define IB_SDL_MAX (32 + IB_ARRAY_MAX_DIMS * 14)
+
+/*
+ * Slice description (SDL) of a whole array, its elements exchanged as eltype
+ * (scale for integers, length for text). ids: name the column by relation
+ * and field id, which writing needs; unlike names, ids are never cut and
+ * need no schema. Returns the length.
+ */
+static int ib_array_sdl(const ib_array_desc *d, int eltype, int scale,
+                        int ellen, int ids, unsigned char *buf)
+{
+    int n = 0, k;
+
+    buf[n++] = isc_sdl_version1;
+    buf[n++] = isc_sdl_struct;
+    buf[n++] = 1;
+    buf[n++] = (unsigned char) eltype;
+    switch (eltype)
+    {
+        case IB_BLR_SHORT:
+        case IB_BLR_LONG:
+        case IB_BLR_INT64:
+            buf[n++] = (unsigned char) (scale & 0xff);
+            break;
+        case IB_BLR_TEXT:
+        case IB_BLR_VARYING:
+            buf[n++] = (unsigned char) (ellen & 0xff);
+            buf[n++] = (unsigned char) ((ellen >> 8) & 0xff);
+            break;
+    }
+    if (ids)
+    {
+        buf[n++] = isc_sdl_rid;
+        buf[n++] = (unsigned char) (d->rid & 0xff);
+        buf[n++] = (unsigned char) ((d->rid >> 8) & 0xff);
+        buf[n++] = isc_sdl_fid;
+        buf[n++] = (unsigned char) (d->fid & 0xff);
+        buf[n++] = (unsigned char) ((d->fid >> 8) & 0xff);
+    }
+    for (k = 0; k < d->dims; k++)
+    {
+        if (d->lower[k] == 1)
+        {
+            buf[n++] = isc_sdl_do1;
+            buf[n++] = (unsigned char) k;
+        }
+        else
+        {
+            buf[n++] = isc_sdl_do2;
+            buf[n++] = (unsigned char) k;
+            n += ib_sdl_literal(buf + n, d->lower[k]);
+        }
+        n += ib_sdl_literal(buf + n, d->upper[k]);
+    }
+    buf[n++] = isc_sdl_element;
+    buf[n++] = 1;
+    buf[n++] = isc_sdl_scalar;
+    buf[n++] = 0;
+    buf[n++] = (unsigned char) d->dims;
+    for (k = 0; k < d->dims; k++)
+    {
+        buf[n++] = isc_sdl_variable;
+        buf[n++] = (unsigned char) k;
+    }
+    buf[n++] = isc_sdl_eoc;
+    return n;
+}
+
+/*
+ * How an element is read: the type it is asked for as, its length (text),
+ * the bytes it takes in the slice and the XSQLVAR type it is converted as,
+ * like a column of that type; 0 for a C string (text, and INT128 and
+ * DECFLOAT, which the server converts to text).
+ */
+static void ib_array_element(const ib_array_desc *d, int *eltype, int *ellen,
+                             int *size, int *sqltype)
+{
+    *ellen = 0;
+    switch (d->dtype)
+    {
+        case IB_BLR_SHORT:
+            *eltype = IB_BLR_SHORT; *size = 2; *sqltype = SQL_SHORT; break;
+        case IB_BLR_LONG:
+            *eltype = IB_BLR_LONG; *size = 4; *sqltype = SQL_LONG; break;
+        case IB_BLR_INT64:
+            *eltype = IB_BLR_INT64; *size = 8; *sqltype = SQL_INT64; break;
+        case IB_BLR_FLOAT:
+            *eltype = IB_BLR_FLOAT; *size = 4; *sqltype = SQL_FLOAT; break;
+        case IB_BLR_DOUBLE:
+        case IB_BLR_D_FLOAT:
+            *eltype = IB_BLR_DOUBLE; *size = 8; *sqltype = SQL_DOUBLE; break;
+        case IB_BLR_SQL_DATE:
+            *eltype = IB_BLR_SQL_DATE; *size = 4; *sqltype = SQL_TYPE_DATE; break;
+        case IB_BLR_SQL_TIME:
+            *eltype = IB_BLR_SQL_TIME; *size = 4; *sqltype = SQL_TYPE_TIME; break;
+        case IB_BLR_TIMESTAMP:
+            *eltype = IB_BLR_TIMESTAMP; *size = 8; *sqltype = SQL_TIMESTAMP; break;
+        case IB_BLR_TIMESTAMP_TZ:
+            *eltype = IB_BLR_TIMESTAMP_TZ; *size = sizeof(ISC_TIMESTAMP_TZ);
+            *sqltype = SQL_TIMESTAMP_TZ;
+            break;
+        case IB_BLR_SQL_TIME_TZ:
+            *eltype = IB_BLR_SQL_TIME_TZ; *size = sizeof(ISC_TIME_TZ);
+            *sqltype = SQL_TIME_TZ;
+            break;
+#ifdef SQL_BOOLEAN
+        case IB_BLR_BOOL:
+            *eltype = IB_BLR_BOOL; *size = 1; *sqltype = SQL_BOOLEAN; break;
+#endif
+        case IB_BLR_TEXT:           /* read as VARCHAR: padded to its
+                                       length in characters */
+        case IB_BLR_VARYING:
+        case IB_BLR_CSTRING:
+            *eltype = IB_BLR_VARYING;
+            *ellen = d->charlen * IB_MAX_BYTES_PER_CHAR;
+            if (*ellen > 32765 || *ellen <= 0)
+                *ellen = 32765;
+            *size = *ellen + 2; *sqltype = 0;
+            break;
+        default:
+            *eltype = IB_BLR_VARYING; *ellen = IB_ARRAY_TEXT_LEN;
+            *size = IB_ARRAY_TEXT_LEN + 2; *sqltype = 0;
+    }
+}
+
+/* the elements of dimension dim (and those below it) as a new AV */
+static AV *ib_array_build(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
+                          const ib_array_desc *d, int dim, char **p, int size,
+                          XSQLVAR *ev, int chopBlanks)
+{
+    AV *av = newAV();
+    ISC_LONG k, n = d->upper[dim] - d->lower[dim] + 1;
+
+    if (n > 0)
+        av_extend(av, n - 1);
+    for (k = 0; k < n; k++)
+    {
+        SV *sv;
+
+        if (dim + 1 < d->dims)
+        {
+            av_push(av, newRV_noinc((SV *) ib_array_build(sth, imp_sth,
+                        imp_dbh, d, dim + 1, p, size, ev, chopBlanks)));
+            continue;
+        }
+
+        sv = newSV(0);
+        if (ev->sqltype)
+        {
+            ev->sqldata = *p;
+            ib_sv_from_var(sth, imp_sth, imp_dbh, sv, ev, -1, chopBlanks);
+        }
+        else
+        {
+            const char *end = (const char *) memchr(*p, 0, size);
+
+            sv_setpvn(sv, *p, end ? (STRLEN) (end - *p) : (STRLEN) size);
+            if (imp_dbh->ib_bignum && (d->dtype == IB_BLR_INT128
+                    || d->dtype == IB_BLR_DEC64 || d->dtype == IB_BLR_DEC128))
+                ib_make_bignum(sv, (d->dtype == IB_BLR_INT128 && d->scale == 0)
+                                   ? "Math::BigInt" : "Math::BigFloat");
+            else
+            {
+                if (chopBlanks && d->dtype == IB_BLR_TEXT)
+                {
+                    STRLEN len = SvCUR(sv);
+                    while (len && SvPVX(sv)[len - 1] == ' ')
+                        len--;
+                    SvCUR_set(sv, len);
+                    *SvEND(sv) = '\0';
+                }
+                maybe_upgrade_to_utf8(imp_dbh, sv);
+            }
+        }
+        av_push(av, sv);
+        *p += size;
+    }
+    return av;
+}
+
+/* ARRAY select-list item i (its id is in var) to sv as nested array refs */
+static int ib_array_fetch(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
+                          SV *sv, XSQLVAR *var, int i, int chopBlanks)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    const ib_array_desc *d;
+    unsigned char sdl[IB_SDL_MAX];
+    int eltype, ellen, size, sqltype, sdl_len;
+    double bytes;
+    ISC_LONG got = 0;
+    char *buf, *p;
+    XSQLVAR ev;
+    AV *av;
+
+    d = ib_array_desc_of(imp_dbh, imp_sth, i, 0);
+    if (!d)
+    {
+        do_error(sth, 2, "Cannot read the ARRAY column: its table and column are not known\n");
+        return FALSE;
+    }
+
+    ib_array_element(d, &eltype, &ellen, &size, &sqltype);
+    bytes = ib_array_count(d) * size;
+    if (bytes > 2147483647.0)
+    {
+        do_error(sth, 2, "Cannot read the ARRAY column: it is too large\n");
+        return FALSE;
+    }
+    sdl_len = ib_array_sdl(d, eltype, d->scale, ellen, 0, sdl);
+
+    Newxz(buf, (size_t) bytes + 1, char);
+    isc_get_slice(status, &(imp_dbh->db), &(imp_dbh->tr),
+                  (ISC_QUAD *) var->sqldata, (short) sdl_len, (char *) sdl,
+                  0, NULL, (ISC_LONG) bytes, buf, &got);
+    if (ib_error_check(sth, status))
+    {
+        Safefree(buf);
+        return FALSE;
+    }
+
+    Zero(&ev, 1, XSQLVAR);
+    ev.sqltype    = sqltype;
+    ev.sqlscale   = d->scale;
+    ev.sqllen     = ellen;
+    ev.sqlsubtype = d->charset;
+
+    p = buf;
+    av = ib_array_build(sth, imp_sth, imp_dbh, d, 0, &p, size, &ev, chopBlanks);
+    Safefree(buf);
+
+    sv_setsv(sv, sv_2mortal(newRV_noinc((SV *) av)));
+    return TRUE;
+}
+
+/* what an element the bound value leaves out (or gives as undef) is stored
+   as: what Firebird puts in the elements of a new array */
+static const char *ib_array_zero(int dtype)
+{
+    switch (dtype)
+    {
+        case IB_BLR_TEXT:
+        case IB_BLR_VARYING:
+        case IB_BLR_CSTRING:      return "";
+        case IB_BLR_BOOL:         return "FALSE";
+        case IB_BLR_SQL_DATE:     return "1858-11-17";
+        case IB_BLR_SQL_TIME:     return "00:00:00";
+        case IB_BLR_TIMESTAMP:    return "1858-11-17 00:00:00";
+        case IB_BLR_SQL_TIME_TZ:  return "00:00:00 +00:00";
+        case IB_BLR_TIMESTAMP_TZ: return "1858-11-17 00:00:00 +00:00";
+        default:                  return "0";
+    }
+}
+
+/*
+ * Walk the value bound to an ARRAY parameter, dimension dim: check its shape
+ * and find its longest element (fill NULL), or copy the elements to *fill as
+ * C strings of size bytes each.
+ */
+static int ib_array_walk(SV *sth, const ib_array_desc *d, int dim, SV *value,
+                         STRLEN *maxlen, char **fill, STRLEN size)
+{
+    char err[ERRBUFSIZE];
+    AV *av = NULL;
+    ISC_LONG k, have = 0, n = d->upper[dim] - d->lower[dim] + 1;
+
+    if (value && SvOK(value))
+    {
+        if (!SvROK(value) || SvTYPE(SvRV(value)) != SVt_PVAV)
+        {
+            snprintf(err, sizeof(err), "ARRAY parameter: dimension %d must be an array reference (or undef)", dim + 1);
+            do_error(sth, 2, err);
+            return FALSE;
+        }
+        av = (AV *) SvRV(value);
+        have = (ISC_LONG) (av_len(av) + 1);
+        if (have > n)
+        {
+            snprintf(err, sizeof(err), "ARRAY parameter: %ld elements in dimension %d, the column has %ld",
+                     (long) have, dim + 1, (long) n);
+            do_error(sth, 2, err);
+            return FALSE;
+        }
+    }
+
+    for (k = 0; k < n; k++)
+    {
+        SV **svp = (av && k < have) ? av_fetch(av, k, 0) : NULL;
+        SV *e = svp ? *svp : NULL;
+        const char *s;
+        STRLEN len;
+
+        if (dim + 1 < d->dims)
+        {
+            if (!ib_array_walk(sth, d, dim + 1, e, maxlen, fill, size))
+                return FALSE;
+            continue;
+        }
+
+        if (!e || !SvOK(e))
+            s = ib_array_zero(d->dtype), len = strlen(s);
+        else if (SvROK(e) && !SvAMAGIC(e))
+        {
+            snprintf(err, sizeof(err), "ARRAY parameter: an element of dimension %d is a reference, not a value", dim + 1);
+            do_error(sth, 2, err);
+            return FALSE;
+        }
+        else if (d->dtype == IB_BLR_BOOL)
+            s = SvTRUE(e) ? "TRUE" : "FALSE", len = strlen(s);
+        else
+        {
+            s = SvPV(e, len);
+            if (memchr(s, 0, len))
+            {
+                do_error(sth, 2, "ARRAY parameter: an element contains a NUL character");
+                return FALSE;
+            }
+        }
+
+        if (fill)
+        {
+            Copy(s, *fill, len, char);
+            (*fill)[len] = '\0';
+            *fill += size;
+        }
+        else if (len > *maxlen)
+            *maxlen = len;
+    }
+    return TRUE;
+}
+
+/*
+ * Store the nested array refs bound to ARRAY parameter i as a new array and
+ * put its id in ivar. The elements go as text, which the server converts
+ * the way it converts a string bound to a column of the element's type.
+ */
+static int ib_array_write(SV *sth, imp_sth_t *imp_sth, XSQLVAR *ivar, int i,
+                          SV *value)
+{
+    D_imp_dbh_from_sth;
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    const ib_array_desc *d;
+    unsigned char sdl[IB_SDL_MAX];
+    STRLEN maxlen = 0, size;
+    double bytes;
+    char *buf, *p;
+    int sdl_len;
+
+    if (!SvROK(value) || SvTYPE(SvRV(value)) != SVt_PVAV)
+    {
+        do_error(sth, 2, "An ARRAY parameter takes an array reference");
+        return FALSE;
+    }
+
+    if (!imp_dbh->tr)
+        if (!ib_start_transaction(sth, imp_dbh))
+            return FALSE;
+
+    d = ib_array_desc_of(imp_dbh, imp_sth, i, 1);
+    if (!d)
+    {
+        do_error(sth, 2, "Cannot write the ARRAY parameter: its table and column are not known");
+        return FALSE;
+    }
+
+    if (!ib_array_walk(sth, d, 0, value, &maxlen, NULL, 0))
+        return FALSE;
+    if (maxlen > 32000)
+    {
+        do_error(sth, 2, "ARRAY parameter: an element is longer than 32000 bytes");
+        return FALSE;
+    }
+    size = maxlen + 2;
+    bytes = ib_array_count(d) * (double) size;
+    if (bytes > 2147483647.0)
+    {
+        do_error(sth, 2, "ARRAY parameter: the array is too large");
+        return FALSE;
+    }
+
+    Newxz(buf, (size_t) bytes + 1, char);
+    p = buf;
+    ib_array_walk(sth, d, 0, value, &maxlen, &p, size);
+    sdl_len = ib_array_sdl(d, IB_BLR_VARYING, 0, (int) maxlen, 1, sdl);
+
+    if (!ivar->sqldata)
+        Newxc(ivar->sqldata, 1, ISC_QUAD, ISC_SCHAR);
+    Zero(ivar->sqldata, sizeof(ISC_QUAD), char);
+
+    isc_put_slice(status, &(imp_dbh->db), &(imp_dbh->tr),
+                  (ISC_QUAD *) ivar->sqldata, (short) sdl_len, (char *) sdl,
+                  0, NULL, (ISC_LONG) bytes, buf);
+    Safefree(buf);
+    if (ib_error_check(sth, status))
+        return FALSE;
+
+    return TRUE;
+}
+
 AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
 {
     D_imp_dbh_from_sth;     /* declare imp_dbh from sth */
@@ -2440,503 +3630,6 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
              */
             switch (dtype)
             {
-#ifdef SQL_BOOLEAN
-                case SQL_BOOLEAN: 
-                    {
-                       FB_BOOLEAN b = (*((FB_BOOLEAN *) (var->sqldata)));
-#ifdef sv_set_bool
-                       sv_set_bool(sv, b == FB_TRUE);
-#else
-#ifdef sv_setbool
-                       sv_setbool(sv, b == FB_TRUE);
-#else
-                       sv_setiv(sv, (b == FB_TRUE) ? 1 : 0);
-#endif
-#endif
-                    } 
-                    break;
-#endif
-
-                case SQL_SHORT:
-                    if (var->sqlscale) /* handle NUMERICs */
-                    {
-                        double numeric;
-
-                        numeric = ((double) (*(short *) var->sqldata)) /
-                                   pow(10.0, (double) -var->sqlscale);
-                        sv_setnv(sv, numeric);
-                    }
-                    else
-                        sv_setiv(sv, *(short *) (var->sqldata));
-                    break;
-
-                case SQL_LONG:
-                    if (var->sqlscale) /* handle NUMERICs */
-                    {
-                        double numeric;
-
-                        numeric = ((double) (*(ISC_LONG *) var->sqldata)) /
-                                   pow(10.0, (double) -var->sqlscale);
-                        sv_setnv(sv, numeric);
-                    }
-                    else
-                        sv_setiv(sv, *(ISC_LONG *) (var->sqldata));
-                    break;
-#ifdef SQL_INT64
-                case SQL_INT64:
-                /*
-                 * This seemed difficult at first to return
-                 * a 64-bit scaled numeric to Perl through the
-                 * SV interface.  But as luck would have it,
-                 * Perl treats strings and numerics identically.
-                 * I can return this numeric as a string and
-                 * nobody has a problem with it.
-                 */
-                {
-                    static ISC_INT64 const scales[] = { 1LL,
-                                                        10LL,
-                                                        100LL,
-                                                        1000LL,
-                                                        10000LL,
-                                                        100000LL,
-                                                        1000000LL,
-                                                        10000000LL,
-                                                        100000000LL,
-                                                        1000000000LL,
-                                                        10000000000LL,
-                                                        100000000000LL,
-                                                        1000000000000LL,
-                                                        10000000000000LL,
-                                                        100000000000000LL,
-                                                        1000000000000000LL,
-                                                        10000000000000000LL,
-                                                        100000000000000000LL };
-                    ISC_INT64 i; /* significand */
-                    char buf[22]; /* NUMERIC(18,2) = -92233720368547758.08 + '\0' */
-
-                    i = *((ISC_INT64 *) (var->sqldata));
-
-                    /* We use the system snprintf(3) and system-specific
-                     * format codes. :(  On my perl, I was unable to
-                     * persuade sv_setpvf to handle INT64 values with
-                     * IVdf (and there is no I64f).
-                     *  - MJP 2010-03-25
-                     */
-#if defined(_MSC_VER)        /* Microsoft C compiler/library */
-#  define DBD_IB_INT64f "I64d"
-#elif defined (__FreeBSD__)  /* FreeBSD */
-#  define DBD_IB_INT64f "qd"
-#else                        /* others: linux, various unices */
-#  define DBD_IB_INT64f "lld"
-#endif
-                    if (var->sqlscale == 0) {
-                        snprintf(buf, sizeof(buf), "%"DBD_IB_INT64f, i);
-                        sv_setpvn(sv, buf, strlen(buf));
-                    } else {
-                        bool sign = ( i < 0 );
-                        ISC_INT64 divisor, remainder;
-                        divisor   = scales[-var->sqlscale];
-                        if (sign) divisor = -divisor;
-                        remainder = (i%divisor);
-                        if (remainder < 0) remainder = -remainder;
-
-                        snprintf(buf+1, sizeof(buf)-1,
-                                "%"DBD_IB_INT64f".%0*"DBD_IB_INT64f,
-                                i/divisor, -var->sqlscale, remainder);
-			DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "-------------->SQLINT64=%"DBD_IB_INT64f".%0*"DBD_IB_INT64f,i/divisor, -var->sqlscale, remainder ));
-
-                        if (sign) {
-                            *buf = '-';
-                            sv_setpvn(sv, buf, strlen(buf));
-                        }
-                        else {
-                            sv_setpvn(sv, buf+1, strlen(buf+1));
-                        }
-                    }
-                }
-                break;
-#endif
-
-                case SQL_FLOAT:
-                    sv_setnv(sv, (double)(*(float *) (var->sqldata)));
-                    break;
-
-                case SQL_DOUBLE:
-                    if (var->sqlscale) /* handle NUMERICs */
-                    {
-                        double d = *(double *)var->sqldata;
-                        short  q = -var->sqlscale;
-
-                        sv_setnv(sv, d > 0?
-                                 floor(d * pow(10.0, (double) q)) /
-                                       pow(10.0, (double) q):
-                                 ceil(d * pow(10.0, (double) q)) /
-                                       pow(10.0, (double) q));
-                    }
-                    else
-                        sv_setnv(sv, *(double *) (var->sqldata));
-                    break;
-
-                case SQL_TEXT:
-                /*
-                 * Thanks to DAM for pointing out that I
-                 * don't need to null-terminate this
-                 * buffer, and in fact it's a buffer
-                 * overrun if I do!
-                 */
-
-                    DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "Fill in TEXT type..\nLength: %d\n", var->sqllen));
-
-                    if (chopBlanks && (var->sqllen > 0))
-                    {
-                        short len = var->sqllen;
-                        char *p = (char*)(var->sqldata);
-                        while (len && (p[len-1] == ' ')) len--;
-                        sv_setpvn(sv, p, len);
-                        maybe_upgrade_to_utf8(imp_dbh, sv);
-                    }
-                    else
-                    {
-                        /* we need to shrink the string for multy-byte character
-                           sets. the padding spaces are too many in this case
-                           */
-                        unsigned bpc = get_charset_bytes_per_char(
-                                var->sqlsubtype, sth);
-                        unsigned len = var->sqllen;
-                        sv_setpvn(sv, var->sqldata, len);
-                        maybe_upgrade_to_utf8(imp_dbh, sv);
-                        SvCUR_set(sv, len/bpc);
-                    }
-                    break;
-
-                case SQL_VARYING:
-                {
-                    DBD_VARY *vary = (DBD_VARY *) var->sqldata;
-                    sv_setpvn(sv, vary->vary_string, vary->vary_length);
-                    /* Note that sqllen for VARCHARs is the max length */
-                    if (imp_dbh->ib_bignum && imp_sth->out_desc)
-                    {
-                        /* INT128 / DECFLOAT coerced to text, see
-                           ib_coerce_to_text(); the original type is in
-                           out_desc */
-                        XSQLVAR *orig = &imp_sth->out_desc[i];
-                        int otype = orig->sqltype & ~1;
-                        if (otype == SQL_INT128 || otype == SQL_DEC16
-                            || otype == SQL_DEC34)
-                        {
-                            ib_make_bignum(sv,
-                                (otype == SQL_INT128 && orig->sqlscale == 0)
-                                    ? "Math::BigInt" : "Math::BigFloat");
-                            break;
-                        }
-                    }
-                    maybe_upgrade_to_utf8(imp_dbh, sv);
-                    break;
-                }
-
-
-                /*
-                 * If user specifies a TimestampFormat, TimeFormat, or
-                 * DateFormat property of the Statement class, then that
-                 * string is the format string for strftime().
-                 *
-                 * If the user doesn't specify an XxxFormat, then format
-                 * is %c, defined in /usr/lib/locale/<locale>/LC_TIME/time,
-                 * where <locale> is the host's chosen locale.
-                 */
-                case SQL_TIMESTAMP:
-                case SQL_TYPE_DATE:
-                case SQL_TYPE_TIME:
-                {
-                    char     *format = NULL, buf[100];
-                    struct tm times;
-                    long int  fpsec = 0;
-
-                    switch (dtype)
-                    {
-                        case SQL_TIMESTAMP:
-                            isc_decode_timestamp((ISC_TIMESTAMP *) var->sqldata, &times);
-                            format = imp_sth->timestampformat ?
-                                imp_sth->timestampformat :
-                                imp_dbh->timestampformat;
-                            fpsec = TIMESTAMP_FPSECS(var->sqldata);
-                            break;
-
-                        case SQL_TYPE_DATE:
-                            isc_decode_sql_date((ISC_DATE *) var->sqldata, &times);
-                            format = imp_sth->dateformat ?
-                                imp_sth->dateformat :
-                                imp_dbh->dateformat;
-                            break;
-
-                        case SQL_TYPE_TIME:
-                            isc_decode_sql_time((ISC_TIME *) var->sqldata, &times);
-                            format = imp_sth->timeformat ?
-                                imp_sth->timeformat :
-                                imp_dbh->timeformat;
-                            fpsec = TIME_FPSECS(var->sqldata);
-                            break;
-                    }
-
-                    DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "Decode passed.\n"));
-
-
-                    /* hardcoded output format.... */
-                    if (strEQ(format, "iso") || strEQ(format, "ISO"))
-                    {
-                        switch (dtype)
-                        {
-                            case SQL_TIMESTAMP:
-                                snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%04ld",
-                                        times.tm_year + 1900,
-                                        times.tm_mon  + 1,
-                                        times.tm_mday,
-                                        times.tm_hour,
-                                        times.tm_min,
-                                        times.tm_sec,
-                                        fpsec);
-                                break;
-                            case SQL_TYPE_DATE:
-                                snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-                                        times.tm_year + 1900,
-                                        times.tm_mon  + 1,
-                                        times.tm_mday);
-                                break;
-
-                            case SQL_TYPE_TIME:
-                                snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%04ld",
-                                        times.tm_hour,
-                                        times.tm_min,
-                                        times.tm_sec,
-                                        fpsec);
-                                break;
-                        }
-
-                        sv_setpvn(sv, buf, strlen(buf));
-                        break;
-                    }
-
-
-                    /* output as array like perl's localtime? */
-                    if (strEQ(format, "tm") || strEQ(format, "TM"))
-                    {
-                        AV *list = newAV();
-
-                        av_push(list, newSViv(times.tm_sec));
-                        av_push(list, newSViv(times.tm_min));
-                        av_push(list, newSViv(times.tm_hour));
-                        av_push(list, newSViv(times.tm_mday));
-                        av_push(list, newSViv(times.tm_mon));
-                        av_push(list, newSViv(times.tm_year));
-                        av_push(list, newSViv(times.tm_wday));
-                        av_push(list, newSViv(times.tm_yday));
-                        av_push(list, newSViv(times.tm_isdst));
-
-                        /* value returned is a reference to the array */
-                        sv_setsv(sv, sv_2mortal(newRV_noinc((SV *) list)));
-                        break;
-                    }
-
-#ifndef WIN32
-                    /*
-                     * may be we must here copy additional fields needed on
-                     * some platforms for some strftime formats. copy from a
-                     * dummy struct passed to mktime(). calling mktime()
-                     * directly with &times is wrong.
-                     */
-
-                    /* struct tm has 9 fields plus may be some more */
-                    if (sizeof(struct tm) > (9*sizeof(int)))
-                    {
-                        struct tm dummy;
-                        Zero(&dummy, 1, struct tm);
-                        mktime(&dummy);
-                        memcpy(((char *)&times) + 9*sizeof(int),
-                               ((char *)&dummy) + 9*sizeof(int),
-                               sizeof(struct tm) - (9*sizeof(int)));
-                    }
-#endif
-
-                    strftime(buf, sizeof(buf), format, &times);
-                    sv_setpvn(sv, buf, strlen(buf));
-                    break;
-                }
-
-                /*
-                 * Firebird 4.0+: TIME WITH TIME ZONE and TIMESTAMP WITH TIME ZONE
-                 *
-                 * These types store the value in UTC plus a timezone identifier.
-                 * The timezone identifier is either:
-                 *   - An offset zone ID (0..2878): displacement = time_zone - FB_TZ_ONE_DAY_OFFSET
-                 *   - FB_TZ_GMT_ZONE (65535): UTC, displacement = 0
-                 *   - A named zone ID (> 2878 and < 65535): requires ICU timezone DB to decode
-                 *
-                 * We apply the offset (if available) to convert UTC to local time,
-                 * and format the result with the timezone offset appended.
-                 * For named zones, we display UTC with offset "+00:00".
-                 *
-                 * The *_EX variants (SQL_TIMESTAMP_TZ_EX, SQL_TIME_TZ_EX) carry
-                 * an explicit signed-minute offset in the ext_offset field.
-                 */
-                case SQL_TIMESTAMP_TZ:
-                case SQL_TIMESTAMP_TZ_EX:
-                case SQL_TIME_TZ:
-                case SQL_TIME_TZ_EX:
-                {
-                    char     *format = NULL, buf[128];
-                    struct tm times;
-                    long int  fpsec = 0;
-                    ISC_SHORT offset_minutes = 0;
-
-                    Zero(&times, 1, struct tm);
-
-                    switch (dtype)
-                    {
-                        case SQL_TIMESTAMP_TZ_EX:
-                        {
-                            ISC_TIMESTAMP_TZ_EX *ts = (ISC_TIMESTAMP_TZ_EX *) var->sqldata;
-                            isc_decode_timestamp(&ts->utc_timestamp, &times);
-                            fpsec = ts->utc_timestamp.timestamp_time % ISC_TIME_SECONDS_PRECISION;
-                            offset_minutes = ts->ext_offset;
-                            break;
-                        }
-                        case SQL_TIMESTAMP_TZ:
-                        {
-                            ISC_TIMESTAMP_TZ *ts = (ISC_TIMESTAMP_TZ *) var->sqldata;
-                            isc_decode_timestamp(&ts->utc_timestamp, &times);
-                            fpsec = ts->utc_timestamp.timestamp_time % ISC_TIME_SECONDS_PRECISION;
-                            if (ts->time_zone == FB_TZ_GMT_ZONE)
-                                offset_minutes = 0;
-                            else if (ts->time_zone <= FB_TZ_MAX_OFFSET_ZONE)
-                                offset_minutes = (ISC_SHORT)((int)ts->time_zone - FB_TZ_ONE_DAY_OFFSET);
-                            /* else named zone: use UTC (offset_minutes stays 0) */
-                            break;
-                        }
-                        case SQL_TIME_TZ_EX:
-                        {
-                            ISC_TIME_TZ_EX *t = (ISC_TIME_TZ_EX *) var->sqldata;
-                            isc_decode_sql_time(&t->utc_time, &times);
-                            fpsec = t->utc_time % ISC_TIME_SECONDS_PRECISION;
-                            offset_minutes = t->ext_offset;
-                            break;
-                        }
-                        case SQL_TIME_TZ:
-                        {
-                            ISC_TIME_TZ *t = (ISC_TIME_TZ *) var->sqldata;
-                            isc_decode_sql_time(&t->utc_time, &times);
-                            fpsec = t->utc_time % ISC_TIME_SECONDS_PRECISION;
-                            if (t->time_zone == FB_TZ_GMT_ZONE)
-                                offset_minutes = 0;
-                            else if (t->time_zone <= FB_TZ_MAX_OFFSET_ZONE)
-                                offset_minutes = (ISC_SHORT)((int)t->time_zone - FB_TZ_ONE_DAY_OFFSET);
-                            /* else named zone: use UTC (offset_minutes stays 0) */
-                            break;
-                        }
-                    }
-
-                    /* Apply timezone offset: convert UTC to local time.
-                     * Handle day boundary crossings by normalizing tm_mday,
-                     * tm_mon, and tm_year to account for month/year rollover. */
-                    {
-#define FB_TZ_IS_LEAP_YEAR(y) (((y)%4==0 && (y)%100!=0) || (y)%400==0)
-#define FB_TZ_DAYS_IN_MONTH(m, y) \
-    ((m)==1 ? (FB_TZ_IS_LEAP_YEAR(y) ? 29 : 28) : \
-    ((m)<7) ? (((m)%2==0) ? 31 : 30) : (((m)%2==0) ? 30 : 31))
-
-                        int total_min = times.tm_hour * 60 + times.tm_min + (int)offset_minutes;
-                        if (total_min < 0) {
-                            total_min += 24 * 60;
-                            times.tm_mday -= 1;
-                            if (times.tm_mday < 1) {
-                                times.tm_mon -= 1;
-                                if (times.tm_mon < 0) {
-                                    times.tm_mon = 11;
-                                    times.tm_year -= 1;
-                                }
-                                times.tm_mday = FB_TZ_DAYS_IN_MONTH(
-                                    times.tm_mon, times.tm_year + 1900);
-                            }
-                        } else if (total_min >= 24 * 60) {
-                            total_min -= 24 * 60;
-                            times.tm_mday += 1;
-                            if (times.tm_mday >
-                                FB_TZ_DAYS_IN_MONTH(times.tm_mon, times.tm_year + 1900))
-                            {
-                                times.tm_mday = 1;
-                                times.tm_mon += 1;
-                                if (times.tm_mon > 11) {
-                                    times.tm_mon = 0;
-                                    times.tm_year += 1;
-                                }
-                            }
-                        }
-                        times.tm_hour = total_min / 60;
-                        times.tm_min  = total_min % 60;
-#undef FB_TZ_IS_LEAP_YEAR
-#undef FB_TZ_DAYS_IN_MONTH
-                    }
-
-                    /* Determine format string */
-                    if (dtype == SQL_TIMESTAMP_TZ || dtype == SQL_TIMESTAMP_TZ_EX)
-                        format = imp_sth->timestampformat ?
-                            imp_sth->timestampformat : imp_dbh->timestampformat;
-                    else
-                        format = imp_sth->timeformat ?
-                            imp_sth->timeformat : imp_dbh->timeformat;
-
-                    DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth),
-                        "Decode TZ type passed, offset=%d minutes.\n", (int)offset_minutes));
-
-                    /* ISO format: YYYY-MM-DD HH:MM:SS.NNNN +HH:MM */
-                    if (!format || strEQ(format, "iso") || strEQ(format, "ISO"))
-                    {
-                        int abs_off = offset_minutes < 0 ? -offset_minutes : offset_minutes;
-                        char tz_str[10];
-                        snprintf(tz_str, sizeof(tz_str), " %c%02d:%02d",
-                                 offset_minutes < 0 ? '-' : '+',
-                                 abs_off / 60, abs_off % 60);
-
-                        if (dtype == SQL_TIMESTAMP_TZ || dtype == SQL_TIMESTAMP_TZ_EX)
-                            snprintf(buf, sizeof(buf),
-                                     "%04d-%02d-%02d %02d:%02d:%02d.%04ld%s",
-                                     times.tm_year + 1900, times.tm_mon + 1,
-                                     times.tm_mday, times.tm_hour, times.tm_min,
-                                     times.tm_sec, fpsec, tz_str);
-                        else
-                            snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%04ld%s",
-                                     times.tm_hour, times.tm_min, times.tm_sec,
-                                     fpsec, tz_str);
-
-                        sv_setpvn(sv, buf, strlen(buf));
-                        break;
-                    }
-
-                    /* TM format: return as reference to array (like localtime()),
-                     * with two extra elements: fractional seconds and offset minutes */
-                    if (strEQ(format, "tm") || strEQ(format, "TM"))
-                    {
-                        AV *list = newAV();
-                        av_push(list, newSViv(times.tm_sec));
-                        av_push(list, newSViv(times.tm_min));
-                        av_push(list, newSViv(times.tm_hour));
-                        av_push(list, newSViv(times.tm_mday));
-                        av_push(list, newSViv(times.tm_mon));
-                        av_push(list, newSViv(times.tm_year));
-                        av_push(list, newSViv(times.tm_wday));
-                        av_push(list, newSViv(times.tm_yday));
-                        av_push(list, newSViv(times.tm_isdst));
-                        av_push(list, newSViv(fpsec));
-                        av_push(list, newSViv((IV)offset_minutes));
-                        sv_setsv(sv, sv_2mortal(newRV_noinc((SV *) list)));
-                        break;
-                    }
-
-                    /* strftime() format - no timezone info in output */
-                    strftime(buf, sizeof(buf), format, &times);
-                    sv_setpvn(sv, buf, strlen(buf));
-                    break;
-                }
-
                 case SQL_BLOB:
                 {
                     isc_blob_handle blob_handle = 0;
@@ -3092,15 +3785,14 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
                 }
 
                 case SQL_ARRAY:
-#ifdef ARRAY_SUPPORT
-            !!! NOT IMPLEMENTED YET !!!
-#else
-                    sv_setpvn(sv, "** array **", 11);
-#endif
+                    if (!ib_array_fetch(sth, imp_sth, imp_dbh, sv, var, i,
+                                        chopBlanks))
+                        return Nullav;
                     break;
 
                 default:
-                    sv_setpvn(sv, "** unknown **", 13);
+                    ib_sv_from_var(sth, imp_sth, imp_dbh, sv, var, i,
+                                   chopBlanks);
             }
 
         /*
@@ -3192,6 +3884,21 @@ void dbd_st_destroy(SV *sth, imp_sth_t *imp_sth)
     {
         SvREFCNT_dec((SV *) imp_sth->out_names);
         imp_sth->out_names   = NULL;
+    }
+    if (imp_sth->in_names)
+    {
+        SvREFCNT_dec((SV *) imp_sth->in_names);
+        imp_sth->in_names    = NULL;
+    }
+    if (imp_sth->out_arrays)
+    {
+        SvREFCNT_dec((SV *) imp_sth->out_arrays);
+        imp_sth->out_arrays  = NULL;
+    }
+    if (imp_sth->in_arrays)
+    {
+        SvREFCNT_dec((SV *) imp_sth->in_arrays);
+        imp_sth->in_arrays   = NULL;
     }
 
     /* free all other resources */
@@ -4578,9 +5285,8 @@ static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
 
         /**********************************************************************/
         case SQL_ARRAY:
-#ifdef ARRAY_SUPPORT
-        !!! NOT IMPLEMENTED YET !!!
-#endif
+            DBI_TRACE_imp_xxh(imp_sth, 1, (DBIc_LOGPIO(imp_sth), "ib_fill_isqlda: SQL_ARRAY\n"));
+            retval = ib_array_write(sth, imp_sth, ivar, i, value);
             break;
 
         default:
