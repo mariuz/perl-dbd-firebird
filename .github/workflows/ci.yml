@@ -196,7 +196,9 @@ jobs:
     - name: Show Firebird log on failure
       if: failure()
       shell: pwsh
-      run: Get-Content C:\Firebird\firebird.log -Tail 100 -ErrorAction SilentlyContinue
+      run: |
+        Select-String -Path C:\Firebird\firebird.log -Pattern 'memory mapping' -Context 2,4 -ErrorAction SilentlyContinue | Select-Object -First 3
+        Get-Content C:\Firebird\firebird.log -Tail 60 -ErrorAction SilentlyContinue
 
   # macOS: the Firebird installer package (a framework, run by launchd)
   macos:
@@ -245,11 +247,8 @@ jobs:
           -e 's/^#?[[:space:]]*RemoteAuxPort[[:space:]]*=.*/RemoteAuxPort = 3051/' \
           $FB/firebird.conf
         grep -E '^(AuthServer|WireCrypt|RemoteAuxPort)' $FB/firebird.conf
-        # libfbclient.dylib and the plugins it loads (libChaCha for wire
-        # encryption) find libtommath and libfbclient through an rpath that
-        # is not set; dyld then looks in /usr/local/lib (see README.md)
-        sudo mkdir -p /usr/local/lib
-        sudo ln -sf $FB/lib/libfbclient.dylib $FB/lib/libtommath.dylib /usr/local/lib/
+        # the libraries load each other through an rpath that is not set
+        bash .github/scripts/macos-fbclient-paths.sh
         # a known SYSDBA password (the installer makes a random one)
         echo "create or alter user SYSDBA password 'masterkey';" \
           | sudo $FB/bin/isql -q -user SYSDBA $FB/security5.fdb

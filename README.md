@@ -81,14 +81,9 @@ Install Firebird with the official installer. `Makefile.PL` finds
 The client library of the Firebird 5 package loads its plugins (such as
 `libChaCha` for wire encryption) through an rpath it does not set, so a
 connection can fail with "Error loading plugin ChaCha64 ... no LC_RPATH's
-found". Then link the libraries into `/usr/local/lib`, where the dynamic
-loader looks next:
-
-```sh
-FB=/Library/Frameworks/Firebird.framework/Resources
-sudo mkdir -p /usr/local/lib
-sudo ln -sf $FB/lib/libfbclient.dylib $FB/lib/libtommath.dylib /usr/local/lib/
-```
+found". The script
+[`macos-fbclient-paths.sh`](.github/scripts/macos-fbclient-paths.sh), which
+the CI uses, replaces these references with absolute paths.
 
 ### Windows
 
