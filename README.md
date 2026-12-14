@@ -83,10 +83,12 @@ The client library of the Firebird 5 package loads its plugins (such as
 connection can fail with "Error loading plugin ChaCha64 ... no LC_RPATH's
 found". The script
 [`macos-fbclient-paths.sh`](.github/scripts/macos-fbclient-paths.sh), which
-the CI uses, replaces these references with absolute paths.
+the CI uses, replaces these references with absolute paths. It also links
+Homebrew's zlib under the wrong name the package looks for
+(`libz.dylib.1.dylib`); without it there is no wire compression and no zip
+backup.
 
-The same package cannot use wire compression (its client library looks for
-zlib under a wrong name) and its engine does not find an ICU library, so
+The engine of the package does not find an ICU library, so
 `DBD::FirebirdEmbedded` does not work with it.
 
 ### Windows
