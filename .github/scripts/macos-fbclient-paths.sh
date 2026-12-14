@@ -30,8 +30,13 @@ done
 
 if command -v brew >/dev/null; then
     brew list zlib >/dev/null 2>&1 || brew install zlib
-    sudo ln -sf "$(brew --prefix zlib)/lib/libz.1.dylib" "$FB/libz.dylib.1.dylib"
-    ls -l "$FB/libz.dylib.1.dylib"
+    # next to the server's binaries for the server, in a directory where
+    # dlopen looks for a bare name for the client library in any program
+    sudo mkdir -p /usr/local/lib
+    for link in "$FB/libz.dylib.1.dylib" /usr/local/lib/libz.dylib.1.dylib; do
+        sudo ln -sf "$(brew --prefix zlib)/lib/libz.1.dylib" "$link"
+        ls -l "$link"
+    done
 else
     echo "no Homebrew: wire compression and zip backups stay unavailable"
 fi
