@@ -299,7 +299,9 @@ SWITCH: {
         # For some reason, the framework file can be a broken symlink, see issue #??
         #  We can use -e to check if the symlink is broken:
         if ( -e $framework_name ) {
-            $MakeParams{LDDLFLAGS} = $Config{lddlflags} . " -framework Firebird ";
+            # newer linkers no longer look in /Library/Frameworks by default
+            my $frameworks = dirname $framework_dir;
+            $MakeParams{LDDLFLAGS} = $Config{lddlflags} . qq{ -F"$frameworks" -framework Firebird };
         }
         else {
             $MakeParams{LDDLFLAGS} = $Config{lddlflags};

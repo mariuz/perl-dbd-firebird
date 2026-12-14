@@ -223,7 +223,8 @@ jobs:
         gh release download "$TAG" -R FirebirdSQL/firebird -p "$ASSET" -D "$RUNNER_TEMP"
         sudo installer -pkg "$RUNNER_TEMP/$ASSET" -target /
         FB=/Library/Frameworks/Firebird.framework/Resources
-        ls $FB
+        ls $FB /Library/Frameworks/Firebird.framework/Headers
+        grep -rn 'FB_API_VER' /Library/Frameworks/Firebird.framework/Headers/ | head -5 || true
         ls /Library/LaunchDaemons | grep -i firebird || true
 
     - name: Set up and restart the Firebird server

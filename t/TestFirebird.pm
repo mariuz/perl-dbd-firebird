@@ -180,7 +180,7 @@ sub check_and_set_cached_configs {
     # The database path
     $self->{path} = $self->get_path;
 
-    my (undef, $path, $file) = File::Spec->splitpath($self->{path});
+    my ($volume, $path, $file) = File::Spec->splitpath($self->{path});
 
     my ($base, $type) = $file =~ /^(.*?)(\.fdb)\z/i;
     defined $type or $type = ""; # type might be undef when using FIREBIRD_DATABASE
@@ -188,7 +188,8 @@ sub check_and_set_cached_configs {
     # Check database path only if local
     if ( !$self->{host} or $self->{host} eq 'localhost' ) {
         $error_str .= "wrong path ($path, base $base)"
-            if $type eq q{.fdb} and $path and not( -d $path and $base );
+            if $type eq q{.fdb} and $path
+               and not( -d File::Spec->catpath( $volume, $path, '' ) and $base );
 
         # if no .fdb extension, then it may be an alias
     }
