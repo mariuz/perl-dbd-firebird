@@ -135,6 +135,10 @@ sub wire_compressed {
     SKIP: {
         my $c = ctx( $h, 'WIRE_COMPRESSED' );
         skip 'embedded connection, no wire', 1 unless defined $c;
+        # the client of the Firebird macOS package looks for
+        # libz.dylib.1.dylib, which does not exist, and goes on uncompressed
+        skip 'the macOS client library cannot load zlib', 1
+          if $^O eq 'darwin' && $c eq 'FALSE';
         is( $c, 'TRUE', $name );
     }
 }

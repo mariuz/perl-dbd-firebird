@@ -278,13 +278,9 @@ jobs:
       run: make
 
     - name: Test
-      # the embedded engine cannot share the lock files of the server,
-      # which runs as another user
-      env:
-        FIREBIRD_LOCK: ${{ runner.temp }}/fblock
-      run: |
-        mkdir -p $FIREBIRD_LOCK
-        make test TEST_VERBOSE=1
+      # Not the embedded tests: the engine of the Firebird macOS package
+      # does not find an ICU library (see README.md)
+      run: make test TEST_VERBOSE=1 TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
 
     - name: Show Firebird log on failure
       if: failure()

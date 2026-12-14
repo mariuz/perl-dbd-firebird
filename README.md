@@ -85,6 +85,10 @@ found". The script
 [`macos-fbclient-paths.sh`](.github/scripts/macos-fbclient-paths.sh), which
 the CI uses, replaces these references with absolute paths.
 
+The same package cannot use wire compression (its client library looks for
+zlib under a wrong name) and its engine does not find an ICU library, so
+`DBD::FirebirdEmbedded` does not work with it.
+
 ### Windows
 
 Use [Strawberry Perl](https://strawberryperl.com/), which includes a
