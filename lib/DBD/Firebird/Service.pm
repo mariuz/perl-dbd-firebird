@@ -1383,7 +1383,8 @@ Closes the connection; this also happens when the object goes away. The
 object cannot be used any more.
 
 Perl runs signal handlers while a method waits for output of the server, but
-not while the server starts an action. For C<sweep>, C<shutdown> and
+not while the server starts an action, and on Windows C<alarm> does not
+reach a waiting method at all. For C<sweep>, C<shutdown> and
 C<online> that can be the whole time.
 
 After an error, or when a callback dies, the

@@ -301,7 +301,10 @@ SWITCH: {
         if ( -e $framework_name ) {
             # newer linkers no longer look in /Library/Frameworks by default
             my $frameworks = dirname $framework_dir;
-            $MakeParams{LDDLFLAGS} = $Config{lddlflags} . qq{ -F"$frameworks" -framework Firebird };
+            # libfbclient finds its libtommath through the rpath of the
+            # program, which the Firebird package does not set
+            $MakeParams{LDDLFLAGS} = $Config{lddlflags}
+              . qq{ -F"$frameworks" -framework Firebird -Wl,-rpath,"$FB::HOME" };
         }
         else {
             $MakeParams{LDDLFLAGS} = $Config{lddlflags};
