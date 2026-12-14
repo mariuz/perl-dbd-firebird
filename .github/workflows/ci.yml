@@ -186,7 +186,13 @@ jobs:
       run: gmake
 
     - name: Test
-      run: gmake test TEST_VERBOSE=1
+      # the embedded engine cannot share the lock files of the service,
+      # which runs as another user
+      env:
+        FIREBIRD_LOCK: ${{ runner.temp }}\fblock
+      run: |
+        New-Item -ItemType Directory -Force $env:FIREBIRD_LOCK | Out-Null
+        gmake test TEST_VERBOSE=1
 
     - name: Show Firebird log on failure
       if: failure()
@@ -240,6 +246,10 @@ jobs:
           -e 's/^#?[[:space:]]*RemoteAuxPort[[:space:]]*=.*/RemoteAuxPort = 3051/' \
           $FB/firebird.conf
         grep -E '^(AuthServer|WireCrypt|RemoteAuxPort)' $FB/firebird.conf
+        # libfbclient.dylib has no rpath, but it and the plugins it loads
+        # (libChaCha for wire encryption) need one (see README.md)
+        sudo install_name_tool -add_rpath /Library/Frameworks/Firebird.framework/Resources $FB/lib/libfbclient.dylib
+        sudo codesign --force --sign - $FB/lib/libfbclient.dylib
         # a known SYSDBA password (the installer makes a random one)
         echo "create or alter user SYSDBA password 'masterkey';" \
           | sudo $FB/bin/isql -q -user SYSDBA $FB/security5.fdb
@@ -269,7 +279,13 @@ jobs:
       run: make
 
     - name: Test
-      run: make test TEST_VERBOSE=1
+      # the embedded engine cannot share the lock files of the server,
+      # which runs as another user
+      env:
+        FIREBIRD_LOCK: ${{ runner.temp }}/fblock
+      run: |
+        mkdir -p $FIREBIRD_LOCK
+        make test TEST_VERBOSE=1
 
     - name: Show Firebird log on failure
       if: failure()

@@ -78,6 +78,17 @@ a Firebird server does not need it.
 Install Firebird with the official installer. `Makefile.PL` finds
 `/Library/Frameworks/Firebird.framework` on its own.
 
+The client library of the Firebird 5 package loads its plugins (such as
+`libChaCha` for wire encryption) through an rpath it does not set, so a
+connection can fail with "Error loading plugin ChaCha64 ... no LC_RPATH's
+found". Add the rpath to the library once:
+
+```sh
+FB=/Library/Frameworks/Firebird.framework/Resources
+sudo install_name_tool -add_rpath $FB $FB/lib/libfbclient.dylib
+sudo codesign --force --sign - $FB/lib/libfbclient.dylib
+```
+
 ### Windows
 
 Use [Strawberry Perl](https://strawberryperl.com/), which includes a
