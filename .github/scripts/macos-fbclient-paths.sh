@@ -21,6 +21,6 @@ for f in "$FB"/lib/*.dylib "$FB"/plugins/*.dylib; do
     if [ $changed = 1 ]; then
         sudo codesign --force --sign - "$f"
         echo "$f:"
-        otool -L "$f" | sed -n '2,$p' | grep /opt/fb
+        otool -L "$f" | sed -n '2,$p' | grep /opt/fb || true
     fi
 done
