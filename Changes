@@ -1,4 +1,15 @@
 Revision history for Perl extension DBD::Firebird.
+1.66 [unreleased]
+ * Windows: the Firebird API version is found in firebird/ibase.h of the
+   Windows kit, so DBD::FirebirdEmbedded is built; the tests find a test
+   database on another drive; the embedded tests use the default lock
+   directory, which a running server shares
+ * macOS: links with -F for the Firebird framework (newer linkers do not
+   search /Library/Frameworks) and an rpath for libfbclient; README: how
+   to make the client library of the Firebird 5 package load its plugins
+   and zlib
+ * CI: Windows (Strawberry Perl) and macOS jobs with Firebird 5
+
 1.65 [2026-12-14]
  * Services API: user management with add_user, modify_user, delete_user
    and users, the work of gsec. See DBD::Firebird::Service
