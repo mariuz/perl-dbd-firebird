@@ -147,7 +147,8 @@ jobs:
         echo "using $TAG / $ASSET"
         gh release download "$TAG" -R FirebirdSQL/firebird -p "$ASSET" -D "$RUNNER_TEMP"
         mkdir -p /c/Firebird /c/fbdata
-        unzip -q "$RUNNER_TEMP/$ASSET" -d /c/Firebird
+        7z x -y -oC:/Firebird "$RUNNER_TEMP/$ASSET" > /dev/null
+        ls /c/Firebird
 
     - name: Set up and start the Firebird service
       shell: pwsh
