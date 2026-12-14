@@ -6,8 +6,10 @@
 # their headers to add an rpath; replace the @rpath dependencies with
 # absolute paths of the same length instead, through the symlink /opt/fb.
 #
-# They also look for zlib (wire compression, zip backups) as
-# libz.dylib.1.dylib; with Homebrew, link its zlib under that name.
+# The server also looks for zlib (zip backups, wire compression) as
+# libz.dylib.1.dylib; with Homebrew, link its zlib under that name next to
+# the server's binaries. (The client library in another program still finds
+# no zlib: no wire compression.)
 set -euo pipefail
 
 FB=/Library/Frameworks/Firebird.framework/Resources
@@ -30,13 +32,8 @@ done
 
 if command -v brew >/dev/null; then
     brew list zlib >/dev/null 2>&1 || brew install zlib
-    # next to the server's binaries for the server, in a directory where
-    # dlopen looks for a bare name for the client library in any program
-    sudo mkdir -p /usr/local/lib
-    for link in "$FB/libz.dylib.1.dylib" /usr/local/lib/libz.dylib.1.dylib; do
-        sudo ln -sf "$(brew --prefix zlib)/lib/libz.1.dylib" "$link"
-        ls -l "$link"
-    done
+    sudo ln -sf "$(brew --prefix zlib)/lib/libz.1.dylib" "$FB/libz.dylib.1.dylib"
+    ls -l "$FB/libz.dylib.1.dylib"
 else
-    echo "no Homebrew: wire compression and zip backups stay unavailable"
+    echo "no Homebrew: zip backups stay unavailable"
 fi

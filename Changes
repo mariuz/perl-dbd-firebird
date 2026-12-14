@@ -6,8 +6,8 @@ Revision history for Perl extension DBD::Firebird.
    directory, which a running server shares
  * macOS: links with -F for the Firebird framework (newer linkers do not
    search /Library/Frameworks) and an rpath for libfbclient; README: how
-   to make the client library of the Firebird 5 package load its plugins
-   and zlib
+   to make the client library of the Firebird 5 package load its plugins,
+   and its limits
  * CI: Windows (Strawberry Perl) and macOS jobs with Firebird 5
 
 1.65 [2026-12-14]
