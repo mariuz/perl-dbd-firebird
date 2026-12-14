@@ -82,6 +82,7 @@ t/rt101393.t
 t/services-backup.t
 t/services-maintenance.t
 t/services-repair.t
+t/services-users.t
 t/services-trace.t
 t/rt110979.t
 t/rt49896.t

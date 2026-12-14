@@ -27,6 +27,9 @@ my %ACTION = (
     backup        => 1,
     restore       => 2,
     repair        => 3,
+    add_user      => 4,
+    delete_user   => 5,
+    modify_user   => 6,
     properties    => 8,
     statistics    => 11,
     trace_start   => 22,
@@ -34,6 +37,7 @@ my %ACTION = (
     trace_suspend => 24,
     trace_resume  => 25,
     trace_list    => 26,
+    users         => 29,    # isc_action_svc_display_user_adm
     validate      => 30,
 );
 my %INFO = (
@@ -47,6 +51,7 @@ my %INFO = (
     running        => 67,
     stdin          => 78,
     limbo          => 66,     # isc_info_svc_limbo_trans: binary
+    users          => 68,     # isc_info_svc_get_users: binary
 );
 
 # parameters of the actions: [ 'flag', bit in isc_spb_options ],
@@ -258,7 +263,8 @@ sub _query
             $pos += 4;
         }
         elsif ( $item == $INFO{line} || $item == $INFO{to_eof}
-            || $item == $INFO{server_version} || $item == $INFO{limbo} )
+            || $item == $INFO{server_version} || $item == $INFO{limbo}
+            || $item == $INFO{users} )
         {
             my $len = unpack 'v', substr $reply, $pos, 2;
             $r{data} = substr $reply, $pos + 2, $len;
@@ -276,8 +282,8 @@ sub server_version
 }
 
 # start an action and see it through: output lines go to $cb->{line}, raw
-# output to $cb->{output}, the binary limbo list to $cb->{limbo}, the
-# action's input comes from $cb->{input}
+# output to $cb->{output}, binary output (the item $cb->{item}) to
+# $cb->{data}, the action's input comes from $cb->{input}
 sub _run
 {
     my ( $self, $spb, $cb ) = @_;
@@ -311,7 +317,7 @@ sub _follow
 
     # wake up every second, so that Perl can run signal handlers
     my $wait = $cb->{input} ? '' : pack( 'C v V', $INFO{timeout}, 4, 1 );
-    my $item = $cb->{output} ? 'to_eof' : $cb->{limbo} ? 'limbo' : 'line';
+    my $item = $cb->{output} ? 'to_eof' : $cb->{item} || 'line';
     my @input = $cb->{input} ? 'stdin' : ();
     my $send  = $wait;
     my $eof   = 0;
@@ -325,7 +331,7 @@ sub _follow
         my $got = defined $r->{data} && length $r->{data};
         if ($got) {
             if    ( $cb->{output} ) { $cb->{output}->( $r->{data} ) }
-            elsif ( $cb->{limbo} )  { $cb->{limbo}->( $r->{data} ) }
+            elsif ( $cb->{data} )   { $cb->{data}->( $r->{data} ) }
             elsif ( $cb->{line} ) {
                 ( my $line = $r->{data} ) =~ s/\s+\z//;
                 $cb->{line}->($line);
@@ -594,7 +600,7 @@ sub limbo
         pack( 'C', $ACTION{repair} )
           . _str( $SPB{dbname}, $params->{database} )
           . _int( $SPB{options}, 0x08 ),    # isc_spb_rpr_list_limbo_trans
-        { limbo => sub { $data .= $_[0] } }
+        { item => 'limbo', data => sub { $data .= $_[0] } }
     );
     return _parse_limbo($data);
 }
@@ -621,6 +627,102 @@ sub _limbo_action
 sub commit_limbo   { $_[0]->_limbo_action( 'commit_limbo',   $_[1], 15, 49 ) }
 sub rollback_limbo { $_[0]->_limbo_action( 'rollback_limbo', $_[1], 34, 50 ) }
 sub recover_limbo  { $_[0]->_limbo_action( 'recover_limbo',  $_[1], 17, 51 ) }
+
+# isc_spb_sec_*
+my %USER_STR = ( first_name => 10, middle_name => 11, last_name => 12 );
+my %USER_INT = ( user_id => 5, group_id => 6, admin => 13 );
+my @USER_FIELDS = ( 'password', sort( keys %USER_STR, keys %USER_INT ) );
+
+sub _user_spb
+{
+    my ( $method, $params ) = @_;
+    _check_params( $method, $params, 'name', @USER_FIELDS );
+    my $name = $params->{name};
+    croak "$method: 'name' is required" unless _given($name);
+    # the server would cut the name there
+    croak "$method: 'name' must not contain spaces" if $name =~ /\s/;
+
+    my $spb = pack( 'C', $ACTION{$method} ) . _str( 7, $name );
+    $spb .= _str( 8, $params->{password} ) if _given( $params->{password} );
+    for my $key ( sort keys %USER_STR ) {
+        $spb .= _str( $USER_STR{$key}, $params->{$key} ) if defined $params->{$key};
+    }
+    for my $key ( sort keys %USER_INT ) {
+        my $v = $params->{$key};
+        next unless defined $v;
+        $v = $v ? 1 : 0 if $key eq 'admin';
+        croak "$method: $key: not a number"
+          unless $v =~ /\A[0-9]{1,10}\z/ && $v < 2147483648;
+        $spb .= _int( $USER_INT{$key}, $v );
+    }
+    return $spb;
+}
+
+sub add_user
+{
+    my ( $self, $params ) = @_;
+    my $spb = _user_spb( 'add_user', $params );
+    croak "add_user: 'password' is required" unless _given( $params->{password} );
+    return $self->_run( $spb, {} );
+}
+
+sub modify_user
+{
+    my ( $self, $params ) = @_;
+    my $spb = _user_spb( 'modify_user', $params );
+    croak 'modify_user: nothing to change'
+      unless grep { defined $params->{$_} } @USER_FIELDS;
+    return $self->_run( $spb, {} );
+}
+
+sub delete_user
+{
+    my ( $self, $params ) = @_;
+    _check_params( 'delete_user', $params, 'name' );
+    return $self->_run( _user_spb( 'delete_user', $params ), {} );
+}
+
+sub _parse_users
+{
+    my ($data) = @_;
+    my %name = ( 7 => 'name', reverse(%USER_STR), reverse(%USER_INT) );
+    my @users;
+    my $pos = 0;
+    while ( $pos < length $data ) {
+        my $tag = ord substr $data, $pos++, 1;
+        last if $tag == $INFO{end};
+        my $key = $name{$tag};
+        croak "users: unexpected item $tag in the reply"
+          unless $key && ( $tag == 7 || @users );
+        my $value;
+        if ( exists $USER_INT{$key} ) {
+            $value = unpack 'V', substr $data, $pos, 4;
+            $pos += 4;
+        }
+        else {
+            my $len = unpack 'v', substr $data, $pos, 2;
+            $value = substr $data, $pos + 2, $len;
+            $pos += 2 + $len;
+            utf8::decode($value);
+        }
+        push @users, {} if $tag == 7;
+        $users[-1]{$key} = $value;
+    }
+    return @users;
+}
+
+sub users
+{
+    my ( $self, $params ) = @_;
+    $params ||= {};
+    _check_params( 'users', $params, 'name' );
+    my $spb = pack 'C', $ACTION{users};
+    $spb .= _str( 7, $params->{name} ) if _given( $params->{name} );
+
+    my $data = '';
+    $self->_run( $spb, { item => 'users', data => sub { $data .= $_[0] } } );
+    return _parse_users($data);
+}
 
 sub _mode
 {
@@ -736,7 +838,7 @@ __END__
 
 =head1 NAME
 
-DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace
+DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace, users
 
 =head1 SYNOPSIS
 
@@ -782,6 +884,12 @@ DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace
       $service->rollback_limbo( { %db, id => $t->{id} } );
   }
 
+  # users of the security database
+  $service->add_user( { name => 'ANNA', password => $new_password } );
+  $service->modify_user( { name => 'ANNA', last_name => 'Smith' } );
+  print "$_->{name}\n" for $service->users;
+  $service->delete_user( { name => 'ANNA' } );
+
   # watch the slow statements for a minute
   $service->trace( {
       config => <<'END', timeout => 60, line => sub { print "$_[0]\n" } } );
@@ -796,7 +904,7 @@ DBD::Firebird::Service - Firebird services: backup, restore, maintenance, trace
 =head1 DESCRIPTION
 
 A connection to the services manager of a Firebird server, which does the
-work of C<gbak>, C<gstat>, C<gfix> and C<fbtracemgr> inside the server. No database connection is needed, and no
+work of C<gbak>, C<gstat>, C<gfix>, C<gsec> and C<fbtracemgr> inside the server. No database connection is needed, and no
 Firebird tools on this computer. Since 1.59.
 
 All methods throw an exception (C<die>) on error; DBI's C<RaiseError> and
@@ -1212,6 +1320,58 @@ has one, C<name>. Since 1.61.
 
 Stops, suspends or resumes the trace session with this number, which may
 belong to another program. It is an error if there is none. Since 1.61.
+
+=head2 $service->add_user( { params } )
+
+Adds a user to the security database, like C<CREATE USER> in SQL. Since
+1.65. The parameters:
+
+=over
+
+=item name (required)
+
+The user name. The server turns it into upper case; a name with spaces is
+refused, as the server would cut it at the first space. For a name in mixed
+case use SQL: C<CREATE USER "Anna" PASSWORD '...'>.
+
+=item password (required)
+
+=item first_name, middle_name, last_name
+
+=item admin
+
+True to give the user the C<RDB$ADMIN> role in the security database, so
+that it can manage users.
+
+=item user_id, group_id
+
+Numbers kept for the user; Firebird itself does not use them.
+
+=back
+
+The user is added by the first user manager plugin of the server
+(C<UserManager> in F<firebird.conf>), in the security database of the
+connection: the one of C<expected_db> (see above) if it has one of its own.
+C<CREATE USER> in SQL can also choose the plugin, set tags and make a user
+inactive.
+
+=head2 $service->modify_user( { params } )
+
+Changes a user: C<name> (required) and any of the parameters of C<add_user>.
+An empty string clears a name; C<< admin => 0 >> takes C<RDB$ADMIN> away.
+Since 1.65.
+
+=head2 $service->delete_user( { name => $name } )
+
+Deletes a user. Since 1.65.
+
+=head2 $service->users, $service->users( { name => $name } )
+
+Returns the users of the security database, or the one with this name (an
+empty list if there is none). Each is a hash reference with C<name>,
+C<first_name>, C<middle_name>, C<last_name>, C<user_id>, C<group_id> and
+C<admin> (1 when the user has C<RDB$ADMIN> in the security database). A
+user that is not an administrator only sees itself. Since 1.65.
 
 =head2 $service->server_version
 
