@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.67 [unreleased]
+1.67 [2026-12-15]
  * Documentation: DBD::Firebird is a shorter reference of what is specific
    to Firebird, without the parts that repeated DBI; examples and the FAQ
    moved to the new DBD::Firebird::Cookbook. Corrected: do and rows return
