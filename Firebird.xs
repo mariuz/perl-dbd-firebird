@@ -2244,6 +2244,19 @@ DESTROY(self)
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::st
 
 int
+_scroll_set(sth, op, arg)
+    SV *sth
+    int op
+    int arg
+    CODE:
+{
+    D_imp_sth(sth);
+    RETVAL = ib_scroll_set(sth, imp_sth, op, arg);
+}
+    OUTPUT:
+    RETVAL
+
+int
 cancel(sth)
     SV *sth
     CODE:

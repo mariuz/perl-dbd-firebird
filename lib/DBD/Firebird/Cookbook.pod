@@ -188,6 +188,18 @@ On every version, C<ROWS>:
   my $rows = $dbh->selectall_arrayref(
       'SELECT * FROM employee ORDER BY emp_no ROWS 11 TO 20');
 
+=head2 Moving back and forth in a result
+
+With Firebird 5.0 a cursor can move to any row (see
+L<DBD::Firebird/SCROLLABLE CURSORS>):
+
+  my $sth = $dbh->prepare( 'SELECT * FROM employee ORDER BY emp_no',
+      { fb_scrollable => 1 } );
+  $sth->execute;
+  my $last  = $sth->func( 'last', 'fb_scroll' );
+  my $tenth = $sth->func( 'absolute', 10, 'fb_scroll' );
+  $sth->finish;
+
 =head1 DATES AND TIMES
 
 DATE, TIME and TIMESTAMP values are formatted with C<strftime> patterns,
