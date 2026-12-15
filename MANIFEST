@@ -7,6 +7,7 @@ Firebird.h
 Firebird.pm
 Firebird.xs
 inc/FirebirdMaker.pm
+lib/DBD/Firebird/Cookbook.pod
 lib/DBD/Firebird/GetInfo.pm
 lib/DBD/Firebird/Service.pm
 lib/DBD/Firebird/TableInfo.pm

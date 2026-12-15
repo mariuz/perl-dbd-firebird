@@ -193,7 +193,8 @@ the Rust Firebird client, which can talk to the server either through
 - [x] Releases to CPAN from version tags, 1.40
 - [x] README rewritten (requirements, installation, quick start), 1.42
 - [x] Windows (Strawberry Perl) and macOS jobs in CI, 1.66
-- [ ] POD: split the long `DBD::Firebird` page (DBI basics duplicated from
-      the DBI docs) into a short reference and a `DBD::Firebird::Cookbook`
+- [x] POD: split the long `DBD::Firebird` page (DBI basics duplicated from
+      the DBI docs) into a short reference and a `DBD::Firebird::Cookbook`,
+      1.67
 - [x] Bug tracker: GitHub issues in the POD and in the CPAN metadata
       (MetaCPAN linked to rt.cpan.org), 1.42

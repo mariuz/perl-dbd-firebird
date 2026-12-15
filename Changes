@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+1.67 [unreleased]
+ * Documentation: DBD::Firebird is a shorter reference of what is specific
+   to Firebird, without the parts that repeated DBI; examples and the FAQ
+   moved to the new DBD::Firebird::Cookbook. Corrected: do and rows return
+   the number of rows changed by INSERT, UPDATE and DELETE
+
 1.66 [2026-12-15]
  * Windows: the Firebird API version is found in firebird/ibase.h of the
    Windows kit, so DBD::FirebirdEmbedded is built; the tests find a test

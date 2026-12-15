@@ -36,9 +36,10 @@ while (my $row = $sth->fetchrow_hashref) {
 - Creating and dropping databases, `gfix`-style settings
 - `DBD::FirebirdEmbedded` for the embedded engine (no server needed)
 
-See the [roadmap](ROADMAP.md) for what is planned next, and the full
-documentation with `perldoc DBD::Firebird` or on
-[MetaCPAN](https://metacpan.org/pod/DBD::Firebird).
+See the [roadmap](ROADMAP.md) for what is planned next. The reference is
+`perldoc DBD::Firebird` ([MetaCPAN](https://metacpan.org/pod/DBD::Firebird)),
+examples and common questions are in `perldoc DBD::Firebird::Cookbook`
+([MetaCPAN](https://metacpan.org/pod/DBD::Firebird::Cookbook)).
 
 ## Installation
 
