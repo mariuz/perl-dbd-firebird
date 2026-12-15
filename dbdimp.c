@@ -1044,7 +1044,7 @@ static const struct {
 #define HAVE_FB_TIMEOUT 1
 #endif
 
-#define IB_NO_SCROLL_MSG "scrollable cursors need DBD::Firebird built with a Firebird 5.0.2 or later client kit (fb_c_api.h)"
+#define IB_NO_SCROLL_MSG "scrollable cursors need DBD::Firebird built with firebird/fb_c_api.h (in the Linux and macOS kits of Firebird 5.0.2 and later)"
 
 /*
  * Scrollable cursors (fb_scrollable) need the object-oriented API, which a C

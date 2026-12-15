@@ -1447,8 +1447,9 @@ C<finish> or the next C<execute> closes it, and under C<AutoCommit> that
 ends the transaction. Only a C<SELECT> without C<FOR UPDATE> can be
 scrollable.
 
-Needs the driver built with a Firebird 5.0.2 or later client kit, which
-has the header F<firebird/fb_c_api.h>; otherwise C<fb_scrollable> makes
+Needs the driver built with the header F<firebird/fb_c_api.h>, which the
+Linux and macOS kits of Firebird 5.0.2 and later have (the Windows kits,
+up to 5.0.4 at least, do not); otherwise C<fb_scrollable> makes
 C<prepare> fail. A Firebird server before 5.0 has scrollable cursors only
 in the embedded engine (L<DBD::FirebirdEmbedded>): over the network
 C<execute> fails with "feature is not supported". The server reads the
