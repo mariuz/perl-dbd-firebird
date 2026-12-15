@@ -853,20 +853,24 @@ DBD::Firebird - DBI driver for Firebird RDBMS server
 
   use DBI;
 
-  $dbh = DBI->connect("dbi:Firebird:db=$dbname", $user, $password);
+  my $dbh = DBI->connect( "dbi:Firebird:db=$dbname;host=$host;fb_charset=UTF8",
+      $user, $password, { RaiseError => 1, fb_enable_utf8 => 1 } );
 
-  # See the DBI module documentation for full details
+  my $sth = $dbh->prepare('SELECT id, name FROM customers WHERE city = ?');
+  $sth->execute($city);
+  while ( my ( $id, $name ) = $sth->fetchrow_array ) { ... }
+
+  # the interface: DBI; examples: DBD::Firebird::Cookbook
 
 =head1 DESCRIPTION
 
-DBD::Firebird is a Perl module which works with the DBI module to provide
-access to Firebird databases.
-
-=head1 MODULE DOCUMENTATION
-
-This documentation describes driver specific behavior and restrictions. 
-It is not supposed to be used as the only reference for the user. In any
-case consult the DBI documentation first !
+DBD::Firebird is the L<DBI> driver for Firebird databases. Use it through
+the DBI interface, as documented in L<DBI>; this page describes only what is
+specific to Firebird: connecting, the driver's own attributes and methods,
+the data types and how the standard methods behave with Firebird.
+L<DBD::Firebird::Cookbook> has worked examples and answers to common
+questions, L<DBD::Firebird::Service> the services API (backup, restore,
+maintenance, trace, users).
 
 =head2 fb_ and ib_ names
 
@@ -882,47 +886,18 @@ The driver-specific columns of C<table_info>, C<column_info> and
 C<statistics_info> are named C<FB_...>; the same values follow at the end
 of the row under their old C<IB_...> names.
 
-=head1 THE DBI CLASS
+=head1 CONNECTING
 
-=head2 DBI Class Methods
-
-=over 4
-
-=item B<connect>
-
-To connect to a database with a minimum of parameters, use the 
-following syntax: 
-
-  $dbh = DBI->connect("dbi:Firebird:dbname=$dbname", $user, $password);
+  $dbh = DBI->connect("dbi:Firebird:db=$dbname", $user, $password);
 
 If omitted, C<$user> defaults to the ISC_USER environment variable
 (or, failing that, the DBI-standard DBI_USER environment variable).
-Similarly, C<$password> defaults to ISC_PASSWORD (or DBI_PASS).  If
-C<$dbname> is blank, that is, I<"dbi:Firebird:dbname=">, the
+Similarly, C<$password> defaults to ISC_PASSWORD (or DBI_PASS). If
+C<$dbname> is blank, that is, I<"dbi:Firebird:db=">, the
 environment variable ISC_DATABASE is substituted.
 
-The DSN may take several optional parameters, which may be split
-over multiple lines.  Here is an example of connect statement which
-uses all possible parameters: 
-
-   $dsn =<< "DSN";
- dbi:Firebird:dbname=$dbname;
- host=$host;
- port=$port;
- fb_dialect=$dialect;
- fb_role=$role;
- fb_charset=$charset;
- fb_cache=$cache;
- fb_db_triggers=0;
- timeout=$timeout
- DSN
-
- $dbh =  DBI->connect($dsn, $username, $password);
-
-The C<$dsn> is prefixed by 'dbi:Firebird:', and consists of key-value
-parameters separated by B<semicolons>. New line may be added after the
-semicolon. The following is the list of valid parameters and their
-respective meanings:
+The DSN is C<dbi:Firebird:> followed by C<name=value> parameters separated
+by semicolons; a new line may follow a semicolon:
 
     parameter       meaning                                 optional?
     -----------------------------------------------------------------
@@ -948,6 +923,13 @@ respective meanings:
     fb_config               firebird.conf settings (FB3)    optional
     fb_max_inline_blob_size inline BLOB limit (FB5)         optional
     fb_search_path          schema search path (FB6)        optional
+
+The database is a path on the server or an alias from F<databases.conf>.
+For a server on another computer give B<host>; a port other than 3050 is
+given as B<port> or after the host name with a slash (C<host=server/3060>).
+B<fb_dialect> is 3 by default; dialect 1 is for databases of InterBase 5
+and older. B<fb_cache> is the number of cache pages for this connection,
+otherwise the database's default.
 
 The B<fb_db_triggers> and B<fb_session_time_zone> to B<fb_search_path>
 parameters can also be given as C<connect> attributes, which is the only
@@ -1007,257 +989,87 @@ C<SYSTEM, PUBLIC>.
 
 =back
 
-B<database> could be used interchangebly with B<dbname> and B<db>. 
-To connect to a remote host, use the B<host> parameter. 
-Here is an example of DSN to connect to a remote Windows host:
+=head1 DBI METHODS
 
- $dsn = "dbi:Firebird:db=C:/temp/test.gdb;host=example.com;fb_dialect=3";
+All DBI methods work as described in L<DBI>. This section lists what is
+particular to Firebird.
 
-Database file alias can be used too in connection string. In the following 
-example, "billing" is defined in aliases.conf:
-
- $dsn = 'dbi:Firebird:hostname=192.168.88.5;db=billing;fb_dialect=3';
-
-Firebird as of version 1.0 listens on port specified within the services
-file. To connect to port other than the default 3050, add the port number at
-the end of host name, separated by a slash. Example:
-
- $dsn = 'dbi:Firebird:db=/data/test.gdb;host=localhost/3060';
-
-Firebird 1.0 introduces B<SQL dialect> to provide backward compatibility with
-databases created by older versions of Firebird (pre 1.0). In short, SQL
-dialect controls how Firebird interprets:
-
- - double quotes
- - the DATE datatype
- - decimal and numeric datatypes
- - new 1.0 reserved keywords
-
-Valid values for B<fb_dialect> are 1 and 3 .The driver's default value is
-3 (Currently it is possible to create databases in Dialect 1 and 3 only,
-however it is recommended that you use Dialect 3 exclusively, since Dialect 1
-will eventually be deprecated. Dialect 2 cannot be used to create a database
-since it only serves to convert Dialect 1 to Dialect 3).
-
-http://www.firebirdsql.org/file/documentation/reference_manuals/user_manuals/html/isql-dialects.html 
-
-B<fb_role> specifies the role of the connecting user. B<SQL role> is
-implemented by Firebird to make database administration easier when dealing
-with lots of users. A detailed reading can be found at:
-
- http://www.ibphoenix.com/resources/documents/general/doc_59
-
-If B<fb_cache> is not specified, the default database's cache size value will
-be used. The Firebird Operation Guide discusses in full length the importance
-of this parameter to gain the best performance.
-
-=item B<available_drivers>
-
-  @driver_names = DBI->available_drivers;
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<data_sources>
-
-This method is not yet implemented.
-
-=item B<trace>
-
-  DBI->trace($trace_level, $trace_file)
-
-Implemented by DBI, no driver-specific impact.
-
-=back
-
-
-=head2 DBI Dynamic Attributes
-
-See Common Methods. 
-
-=head1 METHODS COMMON TO ALL DBI HANDLES
+=head2 Statements and transactions
 
 =over 4
 
-=item B<err>
-
-  $rv = $h->err;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<errstr>
-
-  $str = $h->errstr;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<state>
-
-This method is not yet implemented.
-
-=item B<trace>
-
-  $h->trace($trace_level, $trace_filename);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<trace_msg>
-
-  $h->trace_msg($message_text);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<func>
-
-See B<Transactions> section for information about invoking
-C<fb_set_tx_param()> from func() method.
-
-=back
-
-=head1 ATTRIBUTES COMMON TO ALL DBI HANDLES
-
-=over 4
-
-=item B<Warn> (boolean, inherited)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<Active> (boolean, read-only)
-
-Supported by the driver as proposed by DBI. A database 
-handle is active while it is connected and  statement 
-handle is active until it is finished. 
-
-=item B<Kids> (integer, read-only)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<ActiveKids> (integer, read-only)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<CachedKids> (hash ref)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<CompatMode> (boolean, inherited)
-
-Not used by this driver. 
-
-=item B<InactiveDestroy> (boolean)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<PrintError> (boolean, inherited)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<RaiseError> (boolean, inherited)
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<ChopBlanks> (boolean, inherited)
-
-Supported by the driver as proposed by DBI. 
-
-=item B<LongReadLen> (integer, inherited)
-
-Supported by the driver as proposed by DBI.The default value is 80 bytes. 
-
-=item B<LongTruncOk> (boolean, inherited)
-
-Supported by the driver as proposed by DBI.
-
-=item B<Taint> (boolean, inherited)
-
-Implemented by DBI, no driver-specific impact.
-
-=back
-
-=head1 DATABASE HANDLE OBJECTS
-
-=head2 Database Handle Methods
-
-=over 4
-
-=item B<selectrow_array>
-
-  @row_ary = $dbh->selectrow_array($statement, \%attr, @bind_values);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<selectall_arrayref>
-
-  $ary_ref = $dbh->selectall_arrayref($statement, \%attr, @bind_values);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<selectcol_arrayref>
-
-  $ary_ref = $dbh->selectcol_arrayref($statement, \%attr, @bind_values);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<prepare>
-
-  $sth = $dbh->prepare($statement, \%attr);
-
-Supported by the driver as proposed by DBI.
-When AutoCommit is On, this method implicitly starts a new transaction,
-which will be automatically committed after the following execute() or the
-last fetch(), depending on the statement type. For select statements,
-commit automatically takes place after the last fetch(), or by explicitly 
-calling finish() method if there are any rows remaining. For non-select
-statements, execute() will implicitly commits the transaction. 
-
-=item B<prepare_cached>
-
-  $sth = $dbh->prepare_cached($statement, \%attr);
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<do>
-
-  $rv  = $dbh->do($statement, \%attr, @bind_values);
-
-Supported by the driver as proposed by DBI.
-This should be used for non-select statements, where the driver doesn't take
-the conservative prepare - execute steps, thereby speeding up the execution
-time. But if this method is used with bind values, the speed advantage
-diminishes as this method calls prepare() for binding the placeholders.
-Instead of calling this method repeatedly with bind values, it would be
-better to call prepare() once, and execute() many times.
-
-See the notes for the execute method elsewhere in this document. Unlike the
-execute method, currently this method doesn't return the number of affected
-rows. 
-
-=item B<commit>
-
-  $rc  = $dbh->commit;
-
-Supported by the driver as proposed by DBI. See also the 
-notes about B<Transactions> elsewhere in this document. 
-
-=item B<rollback>
-
-  $rc  = $dbh->rollback;
-
-Supported by the driver as proposed by DBI. See also the 
-notes about B<Transactions> elsewhere in this document. 
-
-=item B<disconnect>
-
-  $rc  = $dbh->disconnect;
-
-Supported by the driver as proposed by DBI. 
+=item B<prepare>, B<execute>, B<do> under AutoCommit
+
+Firebird runs every statement in a transaction. With C<AutoCommit> on (the
+default), C<prepare> starts one if none is open; it is committed after
+C<execute> for a statement without a result, and after the last fetch, or
+by C<finish>, for one with a result. C<do> commits right after the
+statement. See L</TRANSACTION SUPPORT> and, for nested statements and
+positioned updates, L<DBD::Firebird::Cookbook>.
+
+C<execute> and C<do> return the number of rows changed by INSERT, UPDATE,
+DELETE and MERGE.
+
+=item B<rows>
+
+The number of rows fetched so far for a C<SELECT>, the number of rows
+changed for INSERT, UPDATE, DELETE and MERGE.
+
+=item B<INSERT/UPDATE/DELETE/MERGE ... RETURNING>
+
+A DML statement with C<RETURNING> is executed and its rows fetched like a
+C<SELECT>; C<execute> (and C<do>) return the number of rows it changed
+(since 1.56):
+
+  my $sth = $dbh->prepare(
+      'UPDATE orders SET status = ? WHERE customer = ? RETURNING id, total');
+  my $n = $sth->execute( 'shipped', $customer );   # rows changed
+  while ( my ( $id, $total ) = $sth->fetchrow_array ) { ... }
+
+Firebird 5.0 and later return a row for each row changed. Before 5.0 the
+statement may change at most one row ("multiple rows in singleton select"
+otherwise). A statement that changed no row returns no row on every
+version.
+
+The server changes all the rows when C<execute> opens the cursor, not as
+they are fetched, so C<< $sth->rows >> is right before the first fetch.
+Under C<AutoCommit> the transaction is committed after the last row is
+fetched, or by C<finish>. L</last_insert_id> comes from the last row
+fetched.
+
+=item B<bind_param>, B<bind_param_array>, B<bind_param_inout>
+
+The SQL type given to C<bind_param> and the attributes given to
+C<bind_param_array> are ignored: the server knows the type of each
+parameter. C<bind_param_inout> is not supported.
+
+=item B<cancel>
+
+  $rc = $sth->cancel;
+
+Cancels the operation running on the statement's connection, from a signal
+handler or another thread: the C<execute>, C<fetch> or C<do> that is running
+fails with an "operation was cancelled" error. The connection, the
+transaction and the statement stay usable. Returns true if an operation was
+cancelled, and false (without an error) if nothing was running.
+
+Perl defers ordinary signal handlers (C<%SIG>) until the running C call
+returns, which is too late; install the handler with C<POSIX::sigaction> and
+make it unsafe:
+
+  use POSIX ();
+  my $action = POSIX::SigAction->new( sub { $sth->cancel } );
+  $action->safe(0);
+  POSIX::sigaction( POSIX::SIGALRM(), $action );
+  alarm 10;
+  eval { $sth->execute };
+  alarm 0;
+
+For a time limit, L</fb_timeout> (Firebird 4.0+) needs no signal handler.
+Needs a Firebird 2.5 or later client library and server (since 1.52).
+C<< $dbh->func('fb_cancel') >> does the same on a database handle.
 
 =item B<ping>
-
-  $rc = $dbh->ping;
-
-This driver supports the ping-method, which can be used to check the
-validity of a database-handle. This is especially required by
-C<Apache::DBI>.
 
 C<ping> makes one round trip to the server with C<fb_ping> (Firebird 2.5+
 client; with an older client or provider it asks for database information
@@ -1266,16 +1078,85 @@ connection works, and false if it was disconnected, killed or lost; a false
 C<ping> sets no error, so it neither dies under C<RaiseError> nor warns under
 C<PrintError> (since 1.53).
 
+=item B<last_insert_id>
+
+  $id = $dbh->last_insert_id(undef, $schema, $table, $column);
+
+Supported since 1.48. Firebird has no session-wide "last identity" value,
+so the driver remembers the integer columns returned by the last
+C<INSERT ... RETURNING> executed on the database handle (through
+C<prepare>/C<execute>) and C<last_insert_id> returns one of them:
+C<$column> if given, otherwise the only one, or the table's identity
+column. C<$table> and C<$column> may be omitted; unquoted names may be
+given in lower case. The value belongs to this connection only, so
+concurrent inserts by other connections do not change it. C<$schema>
+(since 1.58) may be omitted too; it is ignored before Firebird 6.0.
+
+  my $sth = $dbh->prepare('INSERT INTO orders (item) VALUES (?) RETURNING id');
+  $sth->execute('book');
+  my ($id) = $sth->fetchrow_array;     # or, later:
+  $id = $dbh->last_insert_id(undef, undef, 'ORDERS', 'ID');
+
+An INSERT without C<RETURNING> clears the value (C<last_insert_id> returns
+C<undef>), so a stale id is never reported. Set L</fb_auto_returning> to
+have the driver add C<RETURNING> to plain INSERTs into tables with an
+identity column, which is what generic code (such as C<DBIx::*> modules)
+calling C<last_insert_id> after a plain INSERT needs. A RETURNING of
+several rows (Firebird 5.0+) keeps the last row fetched; through C<do>,
+which fetches none, it keeps nothing.
+
+=item Not implemented
+
+C<data_sources>, C<state>, the C<Name> database handle attribute and the
+C<RowCache> statement handle attribute. C<< $sth->blob_read >> is not
+supported either; see L</STREAMING BLOBS>.
+
+=back
+
+=head2 Catalog methods
+
+The catalog argument is ignored everywhere and returned as C<undef>:
+Firebird has no catalogs. Names are matched as stored: unquoted identifiers
+are upper case.
+
+=over 4
+
+=item B<table_info>
+
+  $sth = $dbh->table_info;
+
+All Firebird versions support the basic DBI-specified columns
+(TABLE_NAME, TABLE_TYPE, etc.) as well as C<FB_OWNER_NAME>, and from
+Firebird 2.1 C<FB_RELATION_TYPE>. The same values follow under the old
+names C<IB_OWNER_NAME> and C<IB_RELATION_TYPE>.
+
+B<SQL schemas> (Firebird 6.0+): C<TABLE_SCHEM> is the table's schema
+(C<RDB$SCHEMA_NAME>; user tables are in C<PUBLIC> unless created
+elsewhere, system tables in C<SYSTEM>), the schema argument is a pattern
+like the table name, and C<table_info('', '%', '')> lists the schemas.
+The other catalog methods (L</column_info>, L</primary_key_info>,
+L</foreign_key_info>, L</statistics_info>) report and take schemas the same
+way, and C<get_info> reports C<SQL_SCHEMA_TERM> (39) as C<'SCHEMA'>.
+Before Firebird 6 C<TABLE_SCHEM> is C<undef> and the schema argument is
+ignored.
+
+=item B<tables>
+
+  @names = $dbh->tables;
+
+Returns a list of quoted table names, as built by DBI from
+L</table_info>. On Firebird 6.0+ they are qualified with their schema,
+for example C<"PUBLIC"."ORDERS">, and can be used in SQL as they are.
+
 =item B<column_info>
 
   $sth = $dbh->column_info(undef, $schema_pattern, $table_pattern,
                            $column_pattern);
 
 Supported as proposed by DBI (since 1.46), for tables and views. Table and
-column names are C<LIKE> patterns (C<%>, C<_>, escape character C<\>)
-matched against the names as stored: unquoted identifiers are upper case.
-The catalog is ignored and returned as C<undef>; so is the schema before
-Firebird 6 (see L</table_info> for SQL schemas).
+column names are C<LIKE> patterns (C<%>, C<_>, escape character C<\>).
+The schema is ignored before Firebird 6 (see L</table_info> for SQL
+schemas).
 
 C<DATA_TYPE> uses the same codes as the C<TYPE> statement attribute with
 L</fb_dbi_metadata>; C<COLUMN_SIZE> is the declared precision of
@@ -1284,9 +1165,19 @@ columns (C<CHAR_OCTET_LENGTH> is the length in bytes). C<COLUMN_DEF> is
 the default as SQL text (column default, else domain default),
 C<REMARKS> the column comment. Of the extra SQL/CLI columns,
 C<CHAR_SET_NAME>, C<COLLATION_NAME> and C<DOMAIN_NAME> (for user-defined
-domains, with C<DOMAIN_SCHEM> on Firebird 6) are filled in. Driver-specific columns: C<FB_COMPUTED_SOURCE>
-(the expression of a C<COMPUTED BY> column) and C<FB_IDENTITY>
-(C<'BY DEFAULT'> or C<'ALWAYS'> for identity columns, Firebird 3.0+).
+domains, with C<DOMAIN_SCHEM> on Firebird 6) are filled in. Driver-specific
+columns: C<FB_COMPUTED_SOURCE> (the expression of a C<COMPUTED BY> column)
+and C<FB_IDENTITY> (C<'BY DEFAULT'> or C<'ALWAYS'> for identity columns,
+Firebird 3.0+).
+
+=item B<primary_key_info>
+
+  $sth = $dbh->primary_key_info('', $schema, $table_name);
+  @pks = $dbh->primary_key('', $schema, $table_name);
+
+The schema is ignored before Firebird 6. On Firebird 6 an empty or
+undefined schema returns the keys of the tables of that name in every
+schema.
 
 =item B<foreign_key_info>
 
@@ -1316,137 +1207,16 @@ has one row with C<COLUMN_NAME> C<undef>) and C<FB_INACTIVE> (1 for an
 inactive index). On Firebird 6 without C<$schema> the table is the one an
 unqualified name refers to, found through the search path.
 
-=item B<last_insert_id>
-
-  $id = $dbh->last_insert_id(undef, $schema, $table, $column);
-
-Supported since 1.48. Firebird has no session-wide "last identity" value,
-so the driver remembers the integer columns returned by the last
-C<INSERT ... RETURNING> executed on the database handle (through
-C<prepare>/C<execute>) and C<last_insert_id> returns one of them:
-C<$column> if given, otherwise the only one, or the table's identity
-column. C<$table> and C<$column> may be omitted; unquoted names may be
-given in lower case. The value belongs to this connection only, so
-concurrent inserts by other connections do not change it. C<$schema>
-(since 1.58) may be omitted too; it is ignored before Firebird 6.0.
-
-  my $sth = $dbh->prepare('INSERT INTO orders (item) VALUES (?) RETURNING id');
-  $sth->execute('book');
-  my ($id) = $sth->fetchrow_array;     # or, later:
-  $id = $dbh->last_insert_id(undef, undef, 'ORDERS', 'ID');
-
-An INSERT without C<RETURNING> clears the value (C<last_insert_id> returns
-C<undef>), so a stale id is never reported. Set L</fb_auto_returning> to
-have the driver add C<RETURNING> to plain INSERTs into tables with an
-identity column, which is what generic code (such as C<DBIx::*> modules)
-calling C<last_insert_id> after a plain INSERT needs. A RETURNING of
-several rows (Firebird 5.0+) keeps the last row fetched; through C<do>,
-which fetches none, it keeps nothing.
-
-=item B<primary_key_info>
-
-  $sth = $dbh->primary_key_info('', $schema, $table_name);
-  @pks = $dbh->primary_key('', $schema, $table_name);
-
-Supported by the driver as proposed by DBI. The catalog is ignored, and so
-is the schema before Firebird 6. On Firebird 6 an empty or undefined
-schema returns the keys of the tables of that name in every schema.
-
-=item B<table_info>
-
-  $sth = $dbh->table_info;
-
-All Firebird versions support the basic DBI-specified columns
-(TABLE_NAME, TABLE_TYPE, etc.) as well as C<FB_OWNER_NAME>, and from
-Firebird 2.1 C<FB_RELATION_TYPE>. The same values follow under the old
-names C<IB_OWNER_NAME> and C<IB_RELATION_TYPE>.
-
-Table searching may not work as expected on older Interbase/Firebird engines
-which do not natively offer a TRIM() function.  Some engines store TABLE_NAME
-in a blank-padded CHAR field, and a search for table name is performed via a
-SQL C<LIKE> predicate, which is sensitive to blanks.  That is:
-
-  $dbh->table_info('', '', 'FOO');  # May not find table "FOO", depending on
-                                    # FB version
-  $dbh->table_info('', '', 'FOO%'); # Will always find "FOO", but also tables
-                                    # "FOOD", "FOOT", etc.
-
-Future versions of DBD::Firebird may attempt to work around this irritating
-limitation, at the expense of efficiency.
-
-Firebird has no catalogs: the catalog argument is ignored and
-C<TABLE_CAT> is C<undef>.
-
-B<SQL schemas> (Firebird 6.0+): C<TABLE_SCHEM> is the table's schema
-(C<RDB$SCHEMA_NAME>; user tables are in C<PUBLIC> unless created
-elsewhere, system tables in C<SYSTEM>), the schema argument is a pattern
-like the table name, and C<table_info('', '%', '')> lists the schemas.
-The other catalog methods (L</column_info>, L</primary_key_info>,
-L</foreign_key_info>, L</statistics_info>) report and take schemas the same
-way, and C<get_info> reports C<SQL_SCHEMA_TERM> (39) as C<'SCHEMA'>.
-Before Firebird 6 C<TABLE_SCHEM> is C<undef> and the schema argument is
-ignored.
-
-=item B<tables>
-
-  @names = $dbh->tables;
-
-Returns a list of quoted table names, as built by DBI from
-L</table_info>. On Firebird 6.0+ they are qualified with their schema,
-for example C<"PUBLIC"."ORDERS">, and can be used in SQL as they are.
-
-=item B<type_info_all>
-
-  $type_info_all = $dbh->type_info_all;
-
-Supported by the driver as proposed by DBI. 
-
-For further details concerning the Firebird specific data-types 
-please read the Firebird Data Definition Guide 
-
-http://www.firebirdsql.org/en/reference-manuals/ 
-
-=item B<type_info>
-
-  @type_info = $dbh->type_info($data_type);
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<quote>
-
-  $sql = $dbh->quote($value, $data_type);
-
-Implemented by DBI, no driver-specific impact. 
-
 =back
 
 =head2 Database Handle Attributes
 
+C<AutoCommit> is on by default, as DBI specifies; see
+L</TRANSACTION SUPPORT>. C<LongReadLen> defaults to 80 bytes and limits
+BLOBs fetched as strings (see L</fb_blob_stream> for BLOBs of any size).
+The driver-specific attributes:
+
 =over 4
-
-=item B<AutoCommit>  (boolean)
-
-Supported by the driver as proposed by DBI. According to the 
-classification of DBI, Firebird is a database, in which a 
-transaction must be explicitly started. Without starting a 
-transaction, every change to the database becomes immediately 
-permanent. The default of AutoCommit is on, which corresponds 
-to the DBI's default. When setting AutoCommit to off, a transaction 
-will be started and every commit or rollback 
-will automatically start a new transaction. For details see the 
-notes about B<Transactions> elsewhere in this document. 
-
-=item B<Driver>  (handle)
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<Name>  (string, read-only)
-
-Not yet implemented.
-
-=item B<RowCacheSize>  (integer)
-
-Implemented by DBI, not used by the driver.
 
 =item B<fb_softcommit>  (driver-specific, boolean)
 
@@ -1479,7 +1249,7 @@ set may be implemented.
 Example:
 
     $dbh = DBI->connect( 'dbi:Firebird:db=database.fdb;fb_charset=UTF8',
-        { fb_enable_utf8 => 1 } );
+        $user, $password, { fb_enable_utf8 => 1 } );
 
 =item B<fb_bignum>  (driver-specific, boolean)
 
@@ -1570,186 +1340,17 @@ connection can be closed by the server with C<SET SESSION IDLE TIMEOUT>.
 
 =back
 
-=head1 STATEMENT HANDLE OBJECTS
-
-=head2 Statement Handle Methods
-
-=over 4
-
-=item B<bind_param>
-
-Supported by the driver as proposed by DBI. 
-The SQL data type passed as the third argument is ignored. 
-
-=item B<bind_param_array>
-
-Supported by the driver as proposed by DBI.
-The attributes, supplied in the optional third parameter are ignored.
-
-=item B<bind_param_inout>
-
-Not supported by this driver. 
-
-=item B<execute>
-
-  $rv = $sth->execute(@bind_values);
-
-Supported by the driver as proposed by DBI. 
-
-=item B<fetchrow_arrayref>
-
-  $ary_ref = $sth->fetchrow_arrayref;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<fetchrow_array>
-
-  @ary = $sth->fetchrow_array;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<fetchrow_hashref>
-
-  $hash_ref = $sth->fetchrow_hashref;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<fetchall_arrayref>
-
-  $tbl_ary_ref = $sth->fetchall_arrayref;
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<finish>
-
-  $rc = $sth->finish;
-
-Supported by the driver as proposed by DBI. 
-
-=item B<rows>
-
-  $rv = $sth->rows;
-
-Supported by the driver as proposed by DBI.
-It returns the number of B<fetched> rows for select statements, otherwise
-it returns -1 (unknown number of affected rows).
-
-=item B<INSERT/UPDATE/DELETE/MERGE ... RETURNING>
-
-A DML statement with C<RETURNING> is executed and its rows fetched like a
-C<SELECT>; C<execute> (and C<do>) return the number of rows it changed
-(since 1.56):
-
-  my $sth = $dbh->prepare(
-      'UPDATE orders SET status = ? WHERE customer = ? RETURNING id, total');
-  my $n = $sth->execute( 'shipped', $customer );   # rows changed
-  while ( my ( $id, $total ) = $sth->fetchrow_array ) { ... }
-
-Firebird 5.0 and later return a row for each row changed. Before 5.0 the
-statement may change at most one row ("multiple rows in singleton select"
-otherwise). A statement that changed no row returns no row on every
-version.
-
-The server changes all the rows when C<execute> opens the cursor, not as
-they are fetched, so C<< $sth->rows >> is right before the first fetch.
-Under C<AutoCommit> the transaction is committed after the last row is
-fetched, or by C<finish>. L</last_insert_id> comes from the last row
-fetched.
-
-=item B<bind_col>
-
-  $rc = $sth->bind_col($column_number, \$var_to_bind, \%attr);
-
-Supported by the driver as proposed by DBI. 
-
-=item B<bind_columns>
-
-  $rc = $sth->bind_columns(\%attr, @list_of_refs_to_vars_to_bind);
-
-Supported by the driver as proposed by DBI. 
-
-=item B<dump_results>
-
-  $rows = $sth->dump_results($maxlen, $lsep, $fsep, $fh);
-
-Implemented by DBI, no driver-specific impact.
-
-=item B<cancel>
-
-  $rc = $sth->cancel;
-
-Cancels the operation running on the statement's connection, from a signal
-handler or another thread: the C<execute>, C<fetch> or C<do> that is running
-fails with an "operation was cancelled" error. The connection, the
-transaction and the statement stay usable. Returns true if an operation was
-cancelled, and false (without an error) if nothing was running.
-
-Perl defers ordinary signal handlers (C<%SIG>) until the running C call
-returns, which is too late; install the handler with C<POSIX::sigaction> and
-make it unsafe:
-
-  use POSIX ();
-  my $action = POSIX::SigAction->new( sub { $sth->cancel } );
-  $action->safe(0);
-  POSIX::sigaction( POSIX::SIGALRM(), $action );
-  alarm 10;
-  eval { $sth->execute };
-  alarm 0;
-
-For a time limit, L</fb_timeout> (Firebird 4.0+) needs no signal handler.
-Needs a Firebird 2.5 or later client library and server (since 1.52).
-C<< $dbh->func('fb_cancel') >> does the same on a database handle.
-
-=back
-
 =head2 Statement Handle Attributes
 
 The column attributes (C<NUM_OF_FIELDS>, C<NAME>, C<TYPE>, C<PRECISION>,
 C<SCALE>, C<NULLABLE>) are available right after C<prepare>; there is no need
-to call C<execute> first (since 1.44).
+to call C<execute> first (since 1.44). Since 1.62 names of more than 31
+bytes (possible since Firebird 4.0) are complete in C<NAME>; before, they
+were cut. C<TYPE>, C<PRECISION> and C<SCALE> follow the DBI specification
+only with L</fb_dbi_metadata>. C<CursorName> is set for C<SELECT ... FOR
+UPDATE>, for C<WHERE CURRENT OF>.
 
 =over 4
-
-=item B<NUM_OF_FIELDS>  (integer, read-only)
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<NUM_OF_PARAMS>  (integer, read-only)
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<NAME>  (array-ref, read-only)
-
-Supported by the driver as proposed by DBI. Since 1.62 names of more than 31
-bytes (possible since Firebird 4.0) are complete; before, they were cut. For
-a statement with such names the server is asked once more.
-
-=item B<NAME_lc>  (array-ref, read-only)
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<NAME_uc>  (array-ref, read-only)
-
-Implemented by DBI, no driver-specific impact. 
-
-=item B<TYPE>  (array-ref, read-only)
-
-Supported by the driver as proposed by DBI, with 
-the restriction, that the types are Firebird
-specific data-types which do not correspond to 
-international standards.
-
-=item B<PRECISION>  (array-ref, read-only)
-
-Supported by the driver as proposed by DBI. 
-
-=item B<SCALE>  (array-ref, read-only)
-
-Supported by the driver as proposed by DBI. 
-
-=item B<NULLABLE>  (array-ref, read-only)
-
-Supported by the driver as proposed by DBI. 
 
 =item B<fb_table>  (driver-specific, array-ref, read-only)
 
@@ -1764,22 +1365,6 @@ server once per statement (since 1.58).
                           FROM orders o, crm.customers c');
   # $sth->{fb_table}   [ 'ORDERS', 'CUSTOMERS', undef ]
   # $sth->{fb_schema}  [ 'PUBLIC', 'CRM', undef ]
-
-=item B<CursorName>  (string, read-only)
-
-Supported by the driver as proposed by DBI. 
-
-=item B<Statement>  (string, read-only)
-
-Supported by the driver as proposed by DBI. 
-
-=item B<RowCache>  (integer, read-only)
-
-Not supported by the driver. 
-
-=item B<ParamValues> (hashref, read-only)
-
-Supported by the driver as proposed by DBI.
 
 =item B<fb_timeout>  (driver-specific, milliseconds)
 
@@ -2399,8 +1984,9 @@ kinds): prepare in all of them, then commit in all of them.
 If the program dies or loses the connection between the two phases, the
 transaction stays I<in limbo>: its changes are neither visible nor undone,
 and the records it changed cannot be changed by others, until somebody
-decides with L<DBD::Firebird::Service/limbo> and C<commit_limbo> or
-C<rollback_limbo> (or C<gfix>). Needs C<AutoCommit> off. Since 1.64.
+decides with C<limbo> and C<commit_limbo> or
+C<rollback_limbo> of L<DBD::Firebird::Service> (or C<gfix>). Needs
+C<AutoCommit> off. Since 1.64.
 
 =back
 
@@ -2414,7 +2000,7 @@ problem, because their functionality are already provided by the DBI methods.
 
 =item * SET TRANSACTION
 
-Use C<$dbh->func(..., 'set_tx_param')> instead.
+Use C<< $dbh->func(..., 'fb_set_tx_param') >> instead.
 
 =item * DESCRIBE
 
@@ -2439,18 +2025,6 @@ Similar functionalities are obtained by using prepare(), execute(), and
 fetch() methods.
 
 =back
-
-=head1 COMPATIBILITY WITH DBIx::* MODULES 
-
-C<DBD::Firebird> is known to work with C<DBIx::Recordset> 0.21, and
-C<Apache::DBI> 0.87. Yuri Vasiliev <I<yuri.vasiliev@targuscom.com>> reported 
-successful usage with Apache::AuthDBI (part of C<Apache::DBI> 0.87 
-distribution).
-
-The driver is untested with C<Apache::Session::DBI>. Doesn't work with 
-C<Tie::DBI>. C<Tie::DBI> calls $dbh->prepare("LISTFIELDS $table_name") on 
-which Firebird fails to parse. I think that the call should be made within 
-an eval block.
 
 =head1 SERVICE METHODS
 
@@ -2554,165 +2128,6 @@ what happens on the server (since 1.61). See L<DBD::Firebird::Service>.
                       file     => '/srv/backup/orders.fbk' } );
   $service->sweep( { database => '/srv/db/orders.fdb' } );
 
-=head1 FAQ
-
-=head2 Why do some operations performing positioned update and delete fail when AutoCommit is on? 
-
-For example, the following code snippet fails:
-
- $sth = $dbh->prepare(
- "SELECT * FROM ORDERS WHERE user_id < 5 FOR UPDATE OF comment");
- $sth->execute;
- while (@res = $sth->fetchrow_array) {
-     $dbh->do("UPDATE ORDERS SET comment = 'Wonderful' WHERE 
-     CURRENT OF $sth->{CursorName}");
- }
-
-When B<AutoCommit is on>, a transaction is started within prepare(), and
-committed automatically after the last fetch(), or within finish(). Within
-do(), a transaction is started right before the statement is executed, and
-gets committed right after the statement is executed. The transaction handle
-is stored within the database handle. The driver is smart enough not to
-override an active transaction handle with a new one. So, if you notice the
-snippet above, after the first fetchrow_array(), the do() is still using the
-same transaction context, but as soon as it has finished executing the
-statement, it B<commits> the transaction, whereas the next fetchrow_array()
-still needs the transaction context!
-
-So the secret to make this work is B<to keep the transaction open>. This can
-be done in two ways:
-
-=over 4
-
-=item * Using AutoCommit = 0
-
-If yours is default to AutoCommit on, you can put the snippet within a block:
-
- {
-     $dbh->{AutoCommit} = 0;
-     # same actions like above ....
-     $dbh->commit;
- }
-
-=item * Using $dbh->{fb_softcommit} = 1
-
-This is a driver-specific attribute,You may want to look at
-t/70-nested-sth.t to see it in action.
-
-=back
-
-=head2 Why do nested statement handles break under AutoCommit mode?
-
-The same explanation as above applies. The workaround is also
-much alike:
-
- {
-     $dbh->{AutoCommit} = 0;
-     $sth1 = $dbh->prepare("SELECT * FROM $table");
-     $sth2 = $dbh->prepare("SELECT * FROM $table WHERE id = ?");
-     $sth1->execute;
-
-     while ($row = $sth1->fetchrow_arrayref) {
-        $sth2->execute($row->[0]);
-        $res = $sth2->fetchall_arrayref;
-     }
-     $dbh->commit;
- }
-
-You may also use $dbh->{fb_softcommit}  please check
-t/70nested-sth.t for an example on how to use it.
-
-=head2 Why do placeholders fail to bind, generating unknown datatype error message?
-
-You can't bind a field name. The following example will fail:
-
- $sth = $dbh->prepare("SELECT (?) FROM $table");
- $sth->execute('user_id');
-
-There are cases where placeholders can't be used in conjunction with COLLATE
-clause, such as this:
-
- SELECT * FROM $table WHERE UPPER(author) LIKE UPPER(? COLLATE FR_CA);
-
-This deals with the Firebird's SQL parser, not with C<DBD::Firebird>. The
-driver just passes SQL statements through the engine.
-
-
-=head2 How to do automatic increment for a specific field?
-
-Create a sequence and a trigger to associate it with the field. The
-following example creates a sequence named PROD_ID_SEQ, and a trigger for
-table ORDERS which uses the generator to perform auto increment on field
-PRODUCE_ID with increment size of 1.
-
- $dbh->do("create sequence PROD_ID_SEQ");
- $dbh->do(
- "CREATE TRIGGER INC_PROD_ID FOR ORDERS
- BEFORE INSERT POSITION 0
- AS BEGIN
-   NEW.PRODUCE_ID = NEXT VALUE FOR PROD_ID_SEQ;
- END");
-
-From Firebird 3.0 there are identity columns, which need no sequence or
-trigger:
-
- $dbh->do("CREATE TABLE ORDERS (ID INTEGER GENERATED BY DEFAULT AS IDENTITY, ITEM VARCHAR(40))");
-
-To get the generated value use C<INSERT ... RETURNING ID>, or
-L</last_insert_id>, which with L</fb_auto_returning> also works after a
-plain INSERT.
-
-=head2 How can I perform LIMIT clause as I usually do in MySQL?
-
-C<LIMIT> clause let users to fetch only a portion rather than the whole 
-records as the result of a query. This is particularly efficient and useful 
-for paging feature on web pages, where users can navigate back and forth 
-between pages. 
-
-Using Firebird 2.5.x this can be implemented by using C<ROWS> .
-
- http://www.firebirdsql.org/refdocs/langrefupd21-select.html#langrefupd21-select-rows
-
-For example, to display a portion of table employee within your application:
-
- # fetch record 1 - 5:
- $res = $dbh->selectall_arrayref("SELECT * FROM employee rows 1 to 5)");
-
- # fetch record 6 - 10: 
- $res = $dbh->selectall_arrayref("SELECT * FROM employee rows 6 to 10)");
-
-=head2 How can I use the date/time formatting attributes?
-
-Those attributes take the same format as the C function strftime()'s.
-Examples:
-
- $attr = {
-    fb_timestampformat => '%m-%d-%Y %H:%M',
-    fb_dateformat => '%m-%d-%Y',
-    fb_timeformat => '%H:%M',
- };
-
-Then, pass it to prepare() method. 
-
- $sth = $dbh->prepare($stmt, $attr);
- # followed by execute() and fetch(), or:
-
- $res = $dbh->selectall_arrayref($stmt, $attr);
-
-
-=head2 Can I set the date/time formatting attributes between prepare and fetch?
-
-No. C<fb_dateformat>, C<fb_timeformat>, and C<fb_timestampformat> can only
-be set during $sth->prepare. If this is a problem to you, let me know, and
-probably I'll add this capability for the next release.
-
-
-=head2 Can I change fb_dialect after DBI->connect ?
-
-No. If this is a problem to you, let me know, and probably I'll add this 
-capability for the next release.
-
-
 =head1 OBSOLETE FEATURES
 
 =over 
@@ -2731,25 +2146,11 @@ L</fb_ and ib_ names>.
 
 =head1 TESTED PLATFORMS
 
-=head2 Clients
-
-=over 4
-
-=item Linux
-
-=item FreeBSD
-
-=item Solaris
-
-=item Win32
-
-=back
-
-=head2 Servers
-
 Every change is tested on Linux (x86_64) against Firebird 3.0, 4.0, 5.0 and
-6.0 development snapshots, with several Perl versions, see
-L<https://github.com/mariuz/perl-dbd-firebird/actions>.
+6.0 development snapshots with several Perl versions, and against Firebird
+5.0 on Windows (Strawberry Perl) and macOS, see
+L<https://github.com/mariuz/perl-dbd-firebird/actions>. The driver has also
+been used on FreeBSD and Solaris.
 
 Firebird 2.5 (SuperServer, SuperClassic and Classic on Linux, Windows,
 FreeBSD and Solaris) was tested in the past and is expected to keep working.
@@ -2788,18 +2189,12 @@ Perl
 
 On FreeBSD you need a Perl compiled with thread support. 
 
-Limitations:
-
-=over 4
-
-=item * C<< $sth->blob_read >> is not supported; see L</STREAMING BLOBS>
-for reading BLOBs piece by piece.
-
-=back
+See L</Not implemented> for what the driver does not support.
 
 =head1 SEE ALSO
 
-DBI(3).
+L<DBI>, L<DBD::Firebird::Cookbook>, L<DBD::Firebird::Service>,
+L<DBD::FirebirdEmbedded>.
 
 =head1 COPYRIGHT & LICENSE
 
