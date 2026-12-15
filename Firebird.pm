@@ -19,7 +19,7 @@ require Exporter;
 require DynaLoader;
 
 @ISA = qw(Exporter DynaLoader);
-$VERSION = '1.67';
+$VERSION = '1.68';
 
 bootstrap DBD::Firebird $VERSION;
 
