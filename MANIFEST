@@ -76,6 +76,7 @@ t/dbi-statement-timeout.t
 t/dbi-last_insert_id.t
 t/dbi-primary_key_info.t
 t/dbi-rowcount.t
+t/dbi-scrollable.t
 t/dbi-schemas.t
 t/dbi-table_info.t
 t/dbi-tables.t

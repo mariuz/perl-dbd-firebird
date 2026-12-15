@@ -1044,6 +1044,280 @@ static const struct {
 #define HAVE_FB_TIMEOUT 1
 #endif
 
+#define IB_NO_SCROLL_MSG "scrollable cursors need DBD::Firebird built with firebird/fb_c_api.h (in the Linux and macOS kits of Firebird 5.0.2 and later)"
+
+/*
+ * Scrollable cursors (fb_scrollable) need the object-oriented API, which a C
+ * program reaches through fb_c_api.h (in the Firebird 5.0.2 and later kits).
+ * The statement stays a legacy handle: fb_get_statement_interface() gives its
+ * IStatement, openCursor() opens the cursor, and each row is copied from the
+ * message buffer to the out_sqlda, so the usual conversion code reads it.
+ */
+#if defined(__has_include) && !defined(IB_NO_FB_C_API)
+#  if __has_include(<firebird/fb_c_api.h>)
+#    include <firebird/fb_c_api.h>
+#    define HAVE_FB_C_API 1
+#  elif __has_include(<fb_c_api.h>)
+#    include <fb_c_api.h>
+#    define HAVE_FB_C_API 1
+#  endif
+#endif
+
+#ifdef HAVE_FB_C_API
+
+static struct IMaster *ib_master(void)
+{
+    static struct IMaster *master = NULL;
+    if (!master)
+        master = fb_get_master_interface();
+    return master;
+}
+
+/* an error in an IStatus: record it on the handle, as for a status vector */
+static int ib_oo_error(SV *h, struct IStatus *st)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    const intptr_t *e;
+    int i = 0;
+
+    if (!(IStatus_getState(st) & IStatus_STATE_ERRORS))
+        return FALSE;
+
+    e = IStatus_getErrors(st);
+    while (e[i] != isc_arg_end && i < ISC_STATUS_LENGTH - 4)
+    {
+        int n = (e[i] == isc_arg_cstring) ? 3 : 2;
+        int k;
+        for (k = 0; k < n; k++, i++)
+            status[i] = (ISC_STATUS) e[i];
+    }
+    status[i] = isc_arg_end;
+    if (status[0] != isc_arg_gds)       /* never empty: ib_error_check */
+    {
+        status[0] = isc_arg_gds; status[1] = isc_random; status[2] = isc_arg_end;
+    }
+    ib_error_check(h, status);
+    return TRUE;
+}
+
+/* the message layout of an XSQLDA: the server's, with the types the driver
+   gave the XSQLVARs (binding a value may change one) */
+static struct IMessageMetadata *ib_sqlda_meta(SV *sth, struct IStatus *st,
+                                              struct IMessageMetadata *base,
+                                              XSQLDA *sqlda)
+{
+    struct IMetadataBuilder *b;
+    struct IMessageMetadata *meta;
+    int i;
+
+    b = IMessageMetadata_getBuilder(base, st);
+    if (ib_oo_error(sth, st))
+        return NULL;
+
+    for (i = 0; i < sqlda->sqld; i++)
+    {
+        XSQLVAR *var = &sqlda->sqlvar[i];
+        unsigned type = var->sqltype & ~1;
+
+        IMetadataBuilder_setType(b, st, i, type);
+        if (type != SQL_TEXT && type != SQL_VARYING)    /* else a charset */
+            IMetadataBuilder_setSubType(b, st, i, var->sqlsubtype);
+        IMetadataBuilder_setLength(b, st, i, var->sqllen);
+        IMetadataBuilder_setScale(b, st, i, var->sqlscale);
+        if (ib_oo_error(sth, st))
+        {
+            IMetadataBuilder_release(b);
+            return NULL;
+        }
+    }
+
+    meta = IMetadataBuilder_getMetadata(b, st);
+    IMetadataBuilder_release(b);
+    if (ib_oo_error(sth, st))
+        return NULL;
+    return meta;
+}
+
+/* the bytes of a value in a message, as in an XSQLVAR's sqldata */
+static unsigned ib_var_bytes(XSQLVAR *var)
+{
+    return var->sqllen + (((var->sqltype & ~1) == SQL_VARYING) ? 2 : 0);
+}
+
+/* close the scrollable cursor, if open */
+static void ib_scroll_close(SV *sth, imp_sth_t *imp_sth)
+{
+    if (imp_sth->scroll_rs)
+    {
+        struct IStatus *st = IMaster_getStatus(ib_master());
+        struct IResultSet *rs = (struct IResultSet *) imp_sth->scroll_rs;
+
+        /* an error (the transaction ended, which closed it) only leaves
+           the interface to release */
+        IResultSet_close(rs, st);
+        if (IStatus_getState(st) & IStatus_STATE_ERRORS)
+            IResultSet_release(rs);
+        IStatus_dispose(st);
+        imp_sth->scroll_rs = NULL;
+    }
+    if (imp_sth->scroll_meta)
+    {
+        IMessageMetadata_release((struct IMessageMetadata *) imp_sth->scroll_meta);
+        imp_sth->scroll_meta = NULL;
+    }
+    FREE_SETNULL(imp_sth->scroll_msg);
+    imp_sth->scroll_op = IB_SCROLL_NEXT;
+}
+
+/* execute: open the statement as a scrollable cursor */
+static int ib_scroll_open(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    struct IStatus *st = IMaster_getStatus(ib_master());
+    struct IStatement *stmt = NULL;
+    struct ITransaction *tr = NULL;
+    struct IMessageMetadata *base, *in_meta = NULL, *out_meta = NULL;
+    unsigned char *in_msg = NULL;
+    struct IResultSet *rs = NULL;
+    int ok = FALSE, i;
+
+    fb_get_statement_interface(status, &stmt, &(imp_sth->stmt));
+    if (ib_error_check(sth, status))
+        goto done;
+    fb_get_transaction_interface(status, &tr, &(imp_dbh->tr));
+    if (ib_error_check(sth, status))
+        goto done;
+
+    /* the parameters */
+    base = IStatement_getInputMetadata(stmt, st);
+    if (ib_oo_error(sth, st))
+        goto done;
+    if (imp_sth->in_sqlda && imp_sth->in_sqlda->sqld > 0)
+    {
+        in_meta = ib_sqlda_meta(sth, st, base, imp_sth->in_sqlda);
+        IMessageMetadata_release(base);
+        if (!in_meta)
+            goto done;
+        Newxz(in_msg, IMessageMetadata_getMessageLength(in_meta, st), unsigned char);
+        for (i = 0; i < imp_sth->in_sqlda->sqld; i++)
+        {
+            XSQLVAR *var = &imp_sth->in_sqlda->sqlvar[i];
+            short *null = (short *) (in_msg + IMessageMetadata_getNullOffset(in_meta, st, i));
+
+            if (!var->sqldata || (var->sqlind && *(var->sqlind) == -1))
+                *null = -1;
+            else
+                Copy(var->sqldata, in_msg + IMessageMetadata_getOffset(in_meta, st, i),
+                     ib_var_bytes(var), char);
+        }
+    }
+    else
+        in_meta = base;
+
+    /* the columns */
+    base = IStatement_getOutputMetadata(stmt, st);
+    if (ib_oo_error(sth, st))
+        goto done;
+    out_meta = ib_sqlda_meta(sth, st, base, imp_sth->out_sqlda);
+    IMessageMetadata_release(base);
+    if (!out_meta)
+        goto done;
+
+    rs = IStatement_openCursor(stmt, st, tr, in_meta, in_msg, out_meta,
+                               IStatement_CURSOR_TYPE_SCROLLABLE);
+    if (ib_oo_error(sth, st))
+        goto done;
+
+    imp_sth->scroll_rs   = rs;
+    imp_sth->scroll_meta = out_meta;
+    out_meta = NULL;
+    Newxz(imp_sth->scroll_msg,
+          IMessageMetadata_getMessageLength((struct IMessageMetadata *) imp_sth->scroll_meta, st),
+          unsigned char);
+    imp_sth->scroll_op = IB_SCROLL_NEXT;
+    ok = TRUE;
+
+done:
+    if (in_msg)
+        Safefree(in_msg);
+    if (in_meta)
+        IMessageMetadata_release(in_meta);
+    if (out_meta)
+        IMessageMetadata_release(out_meta);
+    if (tr)
+        ITransaction_release(tr);
+    if (stmt)
+        IStatement_release(stmt);
+    IStatus_dispose(st);
+    return ok;
+}
+
+/* fetch the row the cursor moves to into the out_sqlda: 0 a row, 100 none,
+   -1 an error */
+static int ib_scroll_fetch(SV *sth, imp_sth_t *imp_sth)
+{
+    struct IStatus *st = IMaster_getStatus(ib_master());
+    struct IResultSet *rs = (struct IResultSet *) imp_sth->scroll_rs;
+    struct IMessageMetadata *meta = (struct IMessageMetadata *) imp_sth->scroll_meta;
+    unsigned char *msg = imp_sth->scroll_msg;
+    int rc, i, result;
+
+    switch (imp_sth->scroll_op)
+    {
+        case IB_SCROLL_PRIOR:    rc = IResultSet_fetchPrior(rs, st, msg); break;
+        case IB_SCROLL_FIRST:    rc = IResultSet_fetchFirst(rs, st, msg); break;
+        case IB_SCROLL_LAST:     rc = IResultSet_fetchLast(rs, st, msg); break;
+        case IB_SCROLL_ABSOLUTE: rc = IResultSet_fetchAbsolute(rs, st, imp_sth->scroll_arg, msg); break;
+        case IB_SCROLL_RELATIVE: rc = IResultSet_fetchRelative(rs, st, imp_sth->scroll_arg, msg); break;
+        default:                 rc = IResultSet_fetchNext(rs, st, msg); break;
+    }
+    imp_sth->scroll_op = IB_SCROLL_NEXT;
+
+    if (ib_oo_error(sth, st))
+        result = -1;
+    else if (rc != IStatus_RESULT_OK)
+        result = 100;
+    else
+    {
+        for (i = 0; i < imp_sth->out_sqlda->sqld; i++)
+        {
+            XSQLVAR *var = &imp_sth->out_sqlda->sqlvar[i];
+            short null = *(short *) (msg + IMessageMetadata_getNullOffset(meta, st, i));
+
+            if (var->sqlind)
+                *(var->sqlind) = null ? -1 : 0;
+            if (!null)
+                Copy(msg + IMessageMetadata_getOffset(meta, st, i), var->sqldata,
+                     ib_var_bytes(var), char);
+        }
+        result = 0;
+    }
+    IStatus_dispose(st);
+    return result;
+}
+
+#endif /* HAVE_FB_C_API */
+
+/* $sth->func($where, $n, 'fb_scroll'): where the next fetch goes */
+int ib_scroll_set(SV *sth, imp_sth_t *imp_sth, int op, int arg)
+{
+#ifdef HAVE_FB_C_API
+    if (!imp_sth->scroll_rs || !DBIc_ACTIVE(imp_sth))
+    {
+        do_error(sth, 2, imp_sth->scrollable
+            ? "fb_scroll: the statement has no open cursor (execute it first)"
+            : "fb_scroll: the statement was not prepared with fb_scrollable");
+        return FALSE;
+    }
+    imp_sth->scroll_op  = op;
+    imp_sth->scroll_arg = arg;
+    return TRUE;
+#else
+    do_error(sth, 2, "fb_scroll: " IB_NO_SCROLL_MSG);
+    return FALSE;
+#endif
+}
+
 /* fb_timeout value in milliseconds; undef or 0 is no timeout */
 static unsigned long ib_timeout_value(SV *value)
 {
@@ -1798,6 +2072,11 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     imp_sth->timeout     = imp_dbh->timeout;
     imp_sth->timeout_set = imp_dbh->timeout_set;
     imp_sth->blob_stream = FALSE;
+    imp_sth->scrollable  = FALSE;
+    imp_sth->scroll_rs   = NULL;
+    imp_sth->scroll_meta = NULL;
+    imp_sth->scroll_msg  = NULL;
+    imp_sth->scroll_op   = IB_SCROLL_NEXT;
 
     /* prepare attributes come with ib_ names: DBD::Firebird::db::prepare
        renames fb_ ones */
@@ -1813,6 +2092,9 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
 
         if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_blob_stream", 14)) != NULL)
             imp_sth->blob_stream = SvTRUE(*svp) ? TRUE : FALSE;
+
+        if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_scrollable", 13)) != NULL)
+            imp_sth->scrollable = SvTRUE(*svp) ? TRUE : FALSE;
 
         if ((svp = DBD_ATTRIB_GET_SVP(attribs, "ib_time_all", 11)) != NULL)
         {
@@ -1956,6 +2238,27 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
             break;
     }
 
+    if (imp_sth->scrollable)
+    {
+#ifdef HAVE_FB_C_API
+        if (imp_sth->type != isc_info_sql_stmt_select)
+        {
+            do_error(sth, 2, "fb_scrollable needs a SELECT statement (without FOR UPDATE)");
+            /* a prepared statement keeps its tables in use: drop it */
+            isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
+            imp_sth->stmt = 0;
+            ib_cleanup_st_prepare(imp_sth);
+            return FALSE;
+        }
+#else
+        do_error(sth, 2, "fb_scrollable: " IB_NO_SCROLL_MSG);
+        isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
+        imp_sth->stmt = 0;
+        ib_cleanup_st_prepare(imp_sth);
+        return FALSE;
+#endif
+    }
+
     /* INSERT/UPDATE/DELETE/MERGE ... RETURNING of one row is executed like a
        procedure (isc_dsql_execute2); the row is kept for last_insert_id */
     imp_sth->dml_returning =
@@ -2081,6 +2384,11 @@ int dbd_st_finish_internal(SV *sth, imp_sth_t *imp_sth, int honour_auto_commit)
         return TRUE;
     }
 
+#ifdef HAVE_FB_C_API
+    if (imp_sth->scroll_rs)
+        ib_scroll_close(sth, imp_sth);
+    else
+#endif
     /* Close the cursor, not drop the statement! */
     if (imp_sth->type != isc_info_sql_stmt_exec_procedure) {
         isc_dsql_free_statement(status, (isc_stmt_handle *)&(imp_sth->stmt), DSQL_close);
@@ -2143,6 +2451,7 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
     ISC_STATUS status[ISC_STATUS_LENGTH];
     int        result = -2;
     int        row_count = 0;
+    int        failed;
 
     if (DBIc_ACTIVE(imp_sth))
         dbd_st_finish_internal( sth, imp_sth, TRUE);
@@ -2224,11 +2533,19 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
             return result;
         }
 
-        isc_dsql_execute(status, &(imp_dbh->tr), &(imp_sth->stmt),
-                         imp_dbh->sqldialect,
-                         imp_sth->in_sqlda->sqld > 0 ? imp_sth->in_sqlda: NULL);
+#ifdef HAVE_FB_C_API
+        if (imp_sth->scrollable)
+            failed = !ib_scroll_open(sth, imp_sth, imp_dbh);
+        else
+#endif
+        {
+            isc_dsql_execute(status, &(imp_dbh->tr), &(imp_sth->stmt),
+                             imp_dbh->sqldialect,
+                             imp_sth->in_sqlda->sqld > 0 ? imp_sth->in_sqlda: NULL);
+            failed = ib_error_check(sth, status);
+        }
 
-        if (ib_error_check(sth, status))
+        if (failed)
         {
             ib_cleanup_st_execute(imp_sth);
 
@@ -3551,6 +3868,17 @@ AV *dbd_st_fetch(SV *sth, imp_sth_t *imp_sth)
      * if it's an execute procedure, we've already got the
      * output from the isc_dsql_execute2() call in dbd_st_execute().
      */
+#ifdef HAVE_FB_C_API
+    if (imp_sth->scroll_rs)
+    {
+        /* a scrollable cursor stays open after its last row: it can move
+           back; finish closes it (and commits under AutoCommit) */
+        fetch = ib_scroll_fetch(sth, imp_sth);
+        if (fetch != 0)
+            return Nullav;
+    }
+    else
+#endif
     if (imp_sth->type != isc_info_sql_stmt_exec_procedure)
     {
         fetch = isc_dsql_fetch(status, &(imp_sth->stmt), imp_dbh->sqldialect,
@@ -3836,6 +4164,11 @@ void dbd_st_destroy(SV *sth, imp_sth_t *imp_sth)
     ISC_STATUS  status[ISC_STATUS_LENGTH];
 
     DBI_TRACE_imp_xxh(imp_dbh, 2, (DBIc_LOGPIO(imp_dbh), "dbd_st_destroy\n"));
+
+#ifdef HAVE_FB_C_API
+    /* a scrollable cursor still open (the statement was not finished) */
+    ib_scroll_close(sth, imp_sth);
+#endif
 
     /* freeing cursor name */
     FREE_SETNULL(imp_sth->cursor_name);
@@ -4132,6 +4465,8 @@ SV* dbd_st_FETCH_attrib(SV *sth, imp_sth_t *imp_sth, SV *keysv)
         cacheit = FALSE;    /* can change with STORE */
         result = imp_sth->timeout_set ? newSVuv(imp_sth->timeout) : newSV(0);
     }
+    else if ((kl==13 && strEQ(key, "ib_scrollable")) || (kl==13 && strEQ(key, "fb_scrollable")))
+        result = newSViv(imp_sth->scrollable ? 1 : 0);
     else if ((kl==14 && strEQ(key, "ib_blob_stream")) || (kl==14 && strEQ(key, "fb_blob_stream")))
     {
         cacheit = FALSE;    /* can change with STORE */

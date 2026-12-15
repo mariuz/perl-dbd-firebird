@@ -807,6 +807,24 @@ __eosql
 
 package DBD::Firebird::st;
 
+# $sth->func($where, $n, 'fb_scroll'): move a scrollable cursor and fetch
+my %SCROLL = ( next => 0, prior => 1, first => 2, last => 3,
+               absolute => 4, relative => 5 );
+
+sub fb_scroll
+{
+    my ( $sth, $where, $n ) = @_;
+    my $op = defined $where ? $SCROLL{ lc $where } : undef;
+    return $sth->set_err( $DBI::stderr, "fb_scroll: unknown direction '"
+          . ( $where // '' ) . "' (next, prior, first, last, absolute or relative)" )
+      unless defined $op;
+    return $sth->set_err( $DBI::stderr, "fb_scroll: $where needs a number of rows" )
+      if $op >= 4 and !( defined $n and $n =~ /^[-+]?\d+\z/ );
+    _scroll_set( $sth, $op, $op >= 4 ? $n : 0 ) or return undef;
+    return $sth->fetch;
+}
+*ib_scroll = \&fb_scroll;
+
 # taken from DBI.pm, with this only change:
 #  - remove the call to bind_param without value when $attr is set
 #    * it fails when the column can't contain NULLs
@@ -1394,7 +1412,49 @@ handle before fetching:
 
 (since 1.55)
 
+=item B<fb_scrollable>  (driver-specific, boolean, read-only)
+
+True if the statement was prepared with C<fb_scrollable>, see
+L</SCROLLABLE CURSORS>.
+
 =back
+
+=head1 SCROLLABLE CURSORS
+
+A C<SELECT> prepared with C<fb_scrollable> is opened as a scrollable
+cursor, which C<fb_scroll> moves in any direction:
+
+  my $sth = $dbh->prepare( 'SELECT id, name FROM customers ORDER BY name',
+      { fb_scrollable => 1 } );
+  $sth->execute;
+  my $row = $sth->func( 'last', 'fb_scroll' );        # the last row
+  $row = $sth->func( 'prior', 'fb_scroll' );          # the one before
+  $row = $sth->func( 'absolute', 21, 'fb_scroll' );   # the 21st row
+  $row = $sth->func( 'relative', -5, 'fb_scroll' );   # 5 rows back
+  while ( my $r = $sth->fetchrow_arrayref ) { ... }   # on from there
+  $sth->finish;
+
+C<< $sth->func($where, [$n,] 'fb_scroll') >> moves the cursor and fetches
+the row it moves to, which it returns as C<fetchrow_arrayref> does, and
+sets the bound columns; C<undef> if there is no row there. C<$where> is
+C<next>, C<prior>, C<first>, C<last>, C<absolute> (row C<$n>, counted
+from 1; a negative C<$n> counts back from the last row) or C<relative>
+(C<$n> rows on, or back if negative). The ordinary fetch methods go on
+with the next row.
+
+The cursor stays open after its last row, so that it can move back;
+C<finish> or the next C<execute> closes it, and under C<AutoCommit> that
+ends the transaction. Only a C<SELECT> without C<FOR UPDATE> can be
+scrollable.
+
+Needs the driver built with the header F<firebird/fb_c_api.h>, which the
+Linux and macOS kits of Firebird 5.0.2 and later have (the Windows kits,
+up to 5.0.4 at least, do not); otherwise C<fb_scrollable> makes
+C<prepare> fail. A Firebird server before 5.0 has scrollable cursors only
+in the embedded engine (L<DBD::FirebirdEmbedded>): over the network
+C<execute> fails with "feature is not supported". The server reads the
+rows of a scrollable cursor in advance, so a plain cursor is better for
+reading a result once from start to end. (since 1.68)
 
 =head1 TRANSACTION SUPPORT
 

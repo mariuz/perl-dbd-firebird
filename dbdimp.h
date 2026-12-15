@@ -445,7 +445,18 @@ struct imp_sth_st
     HV              *param_values;      /* For storing the ParamValues attribute */
     bool            blob_stream;        /* fb_blob_stream: fetch BLOB columns
                                            as DBD::Firebird::Blob objects */
+    bool            scrollable;         /* fb_scrollable: a SELECT opened as
+                                           a scrollable cursor */
+    void            *scroll_rs;         /* its IResultSet, while open */
+    void            *scroll_meta;       /* IMessageMetadata of its rows */
+    unsigned char   *scroll_msg;        /* the buffer a row is fetched to */
+    int             scroll_op;          /* the next fetch: IB_SCROLL_* */
+    int             scroll_arg;         /* its position or offset */
 };
+
+/* where the next fetch of a scrollable cursor goes ($sth->func('fb_scroll')) */
+enum { IB_SCROLL_NEXT, IB_SCROLL_PRIOR, IB_SCROLL_FIRST, IB_SCROLL_LAST,
+       IB_SCROLL_ABSOLUTE, IB_SCROLL_RELATIVE };
 
 /* a streaming BLOB: DBD::Firebird::Blob, from a fetch with fb_blob_stream
    (reader) or from $dbh->func('fb_blob_create') (writer) */
@@ -521,6 +532,7 @@ int ib_rollback_transaction(SV *h, imp_dbh_t *imp_dbh);
 long ib_rows(SV *xxh, isc_stmt_handle *h_stmt, char count_type);
 long ib_rows_dml(SV *xxh, isc_stmt_handle *h_stmt);
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth);
+int     ib_scroll_set(SV *sth, imp_sth_t *imp_sth, int op, int arg);
 
 FB_BLOB *ib_blob_set(SV *sv, imp_dbh_t *imp_dbh, const ISC_QUAD *id,
                      short subtype, int writer);

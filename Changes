@@ -1,4 +1,12 @@
 Revision history for Perl extension DBD::Firebird.
+1.68 [unreleased]
+ * Scrollable cursors: a SELECT prepared with fb_scrollable is opened as a
+   scrollable cursor, which $sth->func($where, $n, 'fb_scroll') moves to the
+   first, last, prior, next, absolute or relative row. Needs a driver built
+   with fb_c_api.h (the Linux and macOS kits of Firebird 5.0.2 and later;
+   not the Windows kits) and a Firebird 5.0 or later server (Firebird 3.0
+   and 4.0 only in the embedded engine)
+
 1.67 [2026-12-15]
  * Documentation: DBD::Firebird is a shorter reference of what is specific
    to Firebird, without the parts that repeated DBI; examples and the FAQ
