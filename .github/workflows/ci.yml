@@ -115,3 +115,173 @@ jobs:
           docker exec firebird sh -c 'tail -n 100 /var/firebird/log/firebird.log' || true
         docker ps -a
         docker logs firebird --tail 50
+
+  # Windows: Strawberry Perl (MinGW gcc) and the Firebird zip kit
+  windows:
+    name: Windows / Strawberry Perl ${{ matrix.perl }} / Firebird 5
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: [ '5.40' ]
+
+    env:
+      ISC_USER: SYSDBA
+      ISC_PASSWORD: masterkey
+      DBI_PASS: masterkey
+      FIREBIRD_HOME: C:\Firebird
+      FIREBIRD_DATABASE: C:\fbdata\dbd-fb-test.fdb
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download Firebird 5
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        read TAG ASSET < <(bash .github/scripts/firebird-asset.sh 5 'windows-x64\.zip')
+        echo "using $TAG / $ASSET"
+        gh release download "$TAG" -R FirebirdSQL/firebird -p "$ASSET" -D "$RUNNER_TEMP"
+        mkdir -p /c/Firebird /c/fbdata
+        7z x -y -oC:/Firebird "$RUNNER_TEMP/$ASSET" > /dev/null
+        ls /c/Firebird
+
+    - name: Set up and start the Firebird server
+      shell: pwsh
+      run: |
+        Set-Location C:\Firebird
+        # the same settings as the Linux jobs' server
+        $conf = Get-Content firebird.conf -Raw
+        $conf = $conf -replace '(?m)^#?\s*AuthServer\s*=.*$', 'AuthServer = Srp256, Srp, Legacy_Auth'
+        $conf = $conf -replace '(?m)^#?\s*WireCrypt\s*=.*$', 'WireCrypt = Enabled'
+        $conf = $conf -replace '(?m)^#?\s*RemoteAuxPort\s*=.*$', 'RemoteAuxPort = 3051'
+        Set-Content firebird.conf $conf
+        Select-String -Path firebird.conf -Pattern '^(AuthServer|WireCrypt|RemoteAuxPort)'
+        # the zip kit has no SYSDBA: create it in the security database
+        "create user SYSDBA password 'masterkey';" | .\isql.exe -q -user SYSDBA security5.fdb
+        # as an application of this user, not a service: the embedded tests
+        # share its lock files and shared memory
+        Start-Process -FilePath .\firebird.exe -ArgumentList '-a' -WindowStyle Hidden
+        for ($i = 1; $i -le 30; $i++) {
+          $out = 'quit;' | .\isql.exe -user SYSDBA -password masterkey -z localhost:employee 2>&1
+          if ($LASTEXITCODE -eq 0) { 'Firebird is ready'; break }
+          if ($i -eq 30) { $out; throw 'Firebird did not start' }
+          Start-Sleep -Seconds 2
+        }
+        "C:\Firebird" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Setup Strawberry Perl ${{ matrix.perl }}
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: ${{ matrix.perl }}
+        distribution: strawberry
+
+    - name: Install Perl dependencies
+      run: |
+        perl -V
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+
+    - name: Configure
+      run: perl Makefile.PL
+
+    - name: Build
+      run: gmake
+
+    - name: Test
+      run: gmake test TEST_VERBOSE=1
+
+    - name: Show Firebird log on failure
+      if: failure()
+      shell: pwsh
+      run: |
+        Select-String -Path C:\Firebird\firebird.log -Pattern 'memory mapping' -Context 2,4 -ErrorAction SilentlyContinue | Select-Object -First 3
+        Get-Content C:\Firebird\firebird.log -Tail 60 -ErrorAction SilentlyContinue
+
+  # macOS: the Firebird installer package (a framework, run by launchd)
+  macos:
+    name: macOS / Perl ${{ matrix.perl }} / Firebird 5
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: [ '5.40' ]
+
+    env:
+      ISC_USER: SYSDBA
+      ISC_PASSWORD: masterkey
+      DBI_PASS: masterkey
+      FIREBIRD_DATABASE: /Users/Shared/fbdata/dbd-fb-test.fdb
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Firebird 5
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        case $(uname -m) in arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
+        read TAG ASSET < <(bash .github/scripts/firebird-asset.sh 5 "macos-$ARCH\\.pkg")
+        echo "using $TAG / $ASSET"
+        gh release download "$TAG" -R FirebirdSQL/firebird -p "$ASSET" -D "$RUNNER_TEMP"
+        sudo installer -pkg "$RUNNER_TEMP/$ASSET" -target /
+        FB=/Library/Frameworks/Firebird.framework/Resources
+        ls $FB /Library/Frameworks/Firebird.framework/Headers
+        grep -rn 'FB_API_VER' /Library/Frameworks/Firebird.framework/Headers/ | head -5 || true
+        ls /Library/LaunchDaemons | grep -i firebird || true
+
+    - name: Set up and restart the Firebird server
+      run: |
+        FB=/Library/Frameworks/Firebird.framework/Resources
+        PLIST=$(ls /Library/LaunchDaemons/*irebird*.plist | head -1)
+        echo "launchd: $PLIST"
+        sudo launchctl unload "$PLIST"
+        # the same settings as the Linux jobs' server
+        sudo sed -i '' -E \
+          -e 's/^#?[[:space:]]*AuthServer[[:space:]]*=.*/AuthServer = Srp256, Srp, Legacy_Auth/' \
+          -e 's/^#?[[:space:]]*WireCrypt[[:space:]]*=.*/WireCrypt = Enabled/' \
+          -e 's/^#?[[:space:]]*RemoteAuxPort[[:space:]]*=.*/RemoteAuxPort = 3051/' \
+          $FB/firebird.conf
+        grep -E '^(AuthServer|WireCrypt|RemoteAuxPort)' $FB/firebird.conf
+        # the libraries load each other through an rpath that is not set
+        bash .github/scripts/macos-fbclient-paths.sh
+        # a known SYSDBA password (the installer makes a random one)
+        echo "create or alter user SYSDBA password 'masterkey';" \
+          | sudo $FB/bin/isql -q -user SYSDBA $FB/security5.fdb
+        sudo launchctl load "$PLIST"
+        sudo mkdir -p /Users/Shared/fbdata
+        sudo chmod 777 /Users/Shared/fbdata
+        for i in $(seq 1 30); do
+          echo 'quit;' | $FB/bin/isql -user SYSDBA -password masterkey -z localhost:employee >/dev/null 2>&1 && { echo "Firebird is ready"; break; }
+          [ "$i" -eq 30 ] && { echo "ERROR: Firebird did not start"; sudo tail -50 $FB/firebird.log; exit 1; }
+          sleep 2
+        done
+
+    - name: Setup Perl ${{ matrix.perl }}
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: ${{ matrix.perl }}
+
+    - name: Install Perl dependencies
+      run: |
+        perl -V
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+
+    - name: Configure
+      run: perl Makefile.PL
+
+    - name: Build
+      run: make
+
+    - name: Test
+      # Not the embedded tests: the engine of the Firebird macOS package
+      # does not find an ICU library (see README.md)
+      run: make test TEST_VERBOSE=1 TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
+    - name: Show Firebird log on failure
+      if: failure()
+      run: sudo tail -n 100 /Library/Frameworks/Firebird.framework/Resources/firebird.log || true

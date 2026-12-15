@@ -147,11 +147,14 @@ sub ended
     ok ended($id), 'the session is gone';
 
     # nothing is reported meanwhile
-    local $SIG{ALRM} = sub { die "enough\n" };
-    $start = time;
-    fails( sub { $svc->trace( { config => config(), timeout => 60,
-                line => sub { $id = $_[1]; alarm 2 } } ) }, qr/^enough\n\z/, 'a signal handler that dies' );
-    cmp_ok time - $start, '<', 20, 'at once';
+    SKIP: {
+        skip 'alarm does not reach a waiting method on Windows', 3 if $^O eq 'MSWin32';
+        local $SIG{ALRM} = sub { die "enough\n" };
+        $start = time;
+        fails( sub { $svc->trace( { config => config(), timeout => 60,
+                    line => sub { $id = $_[1]; alarm 2 } } ) }, qr/^enough\n\z/, 'a signal handler that dies' );
+        cmp_ok time - $start, '<', 20, 'at once';
+    }
     ok ended($id), 'the session is gone';
 }
 

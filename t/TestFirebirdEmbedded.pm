@@ -49,8 +49,10 @@ sub read_cached_configs {
         $self->{firebird_lock_dir} = $dir;
     }
 
-    # this is embedded, no server involved
-    $ENV{FIREBIRD_LOCK} = $self->{firebird_lock_dir};
+    # this is embedded, no server involved; but on Windows the names of the
+    # shared memory are the same for all lock directories, so a lock
+    # directory of its own fails while a server runs with the default one
+    $ENV{FIREBIRD_LOCK} = $self->{firebird_lock_dir} unless $^O eq 'MSWin32';
 
     # no authentication either
     delete $ENV{ISC_USER};

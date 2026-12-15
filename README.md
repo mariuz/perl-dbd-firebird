@@ -78,6 +78,19 @@ a Firebird server does not need it.
 Install Firebird with the official installer. `Makefile.PL` finds
 `/Library/Frameworks/Firebird.framework` on its own.
 
+The client library of the Firebird 5 package loads its plugins (such as
+`libChaCha` for wire encryption) through an rpath it does not set, so a
+connection can fail with "Error loading plugin ChaCha64 ... no LC_RPATH's
+found". The script
+[`macos-fbclient-paths.sh`](.github/scripts/macos-fbclient-paths.sh), which
+the CI uses, replaces these references with absolute paths. It also links
+Homebrew's zlib under the wrong name the server looks for
+(`libz.dylib.1.dylib`), so that zip backups work.
+
+Other limits of this package: the client library finds no zlib, so there
+is no wire compression, and the engine finds no ICU library, so
+`DBD::FirebirdEmbedded` does not work with it.
+
 ### Windows
 
 Use [Strawberry Perl](https://strawberryperl.com/), which includes a

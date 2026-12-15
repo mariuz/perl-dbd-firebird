@@ -175,8 +175,12 @@ like $svc->server_version, qr/Firebird/, 'server_version';
     }
   SKIP: {
         skip 'zip and include_data need Firebird 4.0', 1 if $major < 4;
-        is_deeply $count->( { zip => 1, include_data => $other } ), [ 0, 1 ],
-          'zip and include_data';
+        my $n = eval { $count->( { zip => 1, include_data => $other } ) };
+        # e.g. the Firebird macOS package, which looks for libz.dylib.1.dylib
+        skip 'the server cannot load zlib', 1
+          if !$n && $@ =~ /Compe?ssion support library not loaded/;
+        die $@ unless $n;
+        is_deeply $n, [ 0, 1 ], 'zip and include_data';
     }
   SKIP: {
         skip 'parallel_workers needs Firebird 5.0', 1 if $major < 5;

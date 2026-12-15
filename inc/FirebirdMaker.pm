@@ -168,12 +168,18 @@ sub detect_firebird_api_version {
           . " development package or set FIREBIRD_INCLUDE\n";
     }
 
-    open( my $fh, '<', File::Spec->catfile( $FB::INC, 'ibase.h' ) )
-        or die "open($FB::INC/ibase.h): $!";
-    while (<$fh>) {
-        $FB::API_VER = $1, last if /^#define FB_API_VER (\w+)/;
+    # ibase.h, or firebird/ibase.h that it includes (Windows, macOS kits)
+    my @headers = grep { -f }
+      map { File::Spec->catfile( $FB::INC, @$_ ) } [ 'ibase.h' ], [ 'firebird', 'ibase.h' ];
+    die "ibase.h not found in $FB::INC\n" unless @headers;
+    for my $header (@headers) {
+        open( my $fh, '<', $header ) or die "open($header): $!";
+        while (<$fh>) {
+            $FB::API_VER = $1, last if /^#define FB_API_VER (\w+)/;
+        }
+        close($fh);
+        last if $FB::API_VER;
     }
-    close($fh);
 
     warn "Detected Firebird API version $FB::API_VER\n" if $FB::API_VER;
 }
