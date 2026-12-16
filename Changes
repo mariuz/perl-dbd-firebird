@@ -1,4 +1,11 @@
 Revision history for Perl extension DBD::Firebird.
+1.71 [unreleased]
+ * DBD::FirebirdFFI (dbi:FirebirdFFI:), a prototype of a second backend:
+   the same client library calls through FFI::Platypus, so it needs no C
+   compiler and no Firebird headers. Connect, transactions, prepare,
+   execute and fetch, BLOBs, UTF-8. eg/ffi-bench.pl compares it with the XS
+   driver. FFI::Platypus is a recommended, not a required, dependency
+
 1.70 [2026-12-16]
  * Scrollable cursors and batch execution on Windows, and with the Firebird
    4.0 kits: the driver ships a copy of fb_c_api.h (from Firebird 5), used

@@ -76,7 +76,7 @@ jobs:
         bash .github/scripts/install-fbclient.sh ${{ matrix.firebird }} $FB
         # libfbclient needs libtommath (and libncurses for Firebird 3)
         sudo apt-get update
-        sudo apt-get install -y libtommath1 libncurses6
+        sudo apt-get install -y libtommath1 libncurses6 libffi-dev
         LD_LIBRARY_PATH=$FB/lib ldd $FB/lib/libfbclient.so
         ls -l $FB/lib
         echo "FIREBIRD_HOME=$FB" >> $GITHUB_ENV
@@ -91,7 +91,7 @@ jobs:
     - name: Install Perl dependencies
       run: |
         perl -V
-        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception FFI::Platypus
 
     - name: Configure
       run: perl Makefile.PL
@@ -182,7 +182,7 @@ jobs:
     - name: Install Perl dependencies
       run: |
         perl -V
-        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception FFI::Platypus
 
     - name: Configure
       run: perl Makefile.PL
@@ -269,7 +269,7 @@ jobs:
     - name: Install Perl dependencies
       run: |
         perl -V
-        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception FFI::Platypus
 
     - name: Configure
       run: perl Makefile.PL
