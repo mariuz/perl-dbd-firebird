@@ -1080,7 +1080,16 @@ static int ib_oo_client(void)
 {
     static int ok = -1;
     if (ok < 0)
-        ok = isc_get_client_major_version() >= 4;
+    {
+        /* "LI-V6.3.7.3271 Firebird 4.0": isc_get_client_major_version()
+           is the InterBase-compatible 6 for every Firebird client */
+        char version[256] = "";
+        const char *p;
+
+        isc_get_client_version(version);
+        p = strstr(version, "Firebird ");
+        ok = p != NULL && atoi(p + 9) >= 4;
+    }
     return ok;
 }
 
