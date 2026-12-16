@@ -148,7 +148,7 @@ client library (`libfbclient` / `fbclient.dll`) at run time through
 the client library but no C compiler and no Firebird headers:
 
 - [x] Prototype the core calls (attach, transactions, `isc_dsql_*`, BLOBs)
-      with FFI::Platypus and measure the overhead against XS: 1.71,
+      with FFI::Platypus and measure the overhead against XS: 1.72,
       `DBD::FirebirdFFI` (`dbi:FirebirdFFI:`). `eg/ffi-bench.pl`, Firebird
       5 over TCP in Docker, 20,000 rows of 5 columns: INSERT and single-row
       SELECTs about as fast as XS (the network round trips dominate);
