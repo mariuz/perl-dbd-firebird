@@ -174,6 +174,16 @@ Before Firebird 3.0, use a sequence (generator) and a trigger:
    NEW.produce_id = NEXT VALUE FOR prod_id_seq;
  END");
 
+=head1 MANY ROWS AT ONCE
+
+C<execute_array> sends the rows to the server in batches (Firebird 4.0+;
+see L<DBD::Firebird/BATCH EXECUTION>), which is much faster than
+C<execute> in a loop:
+
+  my $sth = $dbh->prepare('INSERT INTO orders (id, item) VALUES (?, ?)');
+  $sth->execute_array( { ArrayTupleStatus => \my @status }, \@ids, \@items )
+      or warn "some rows failed\n";
+
 =head1 A PAGE OF ROWS (LIMIT)
 
 Firebird has no C<LIMIT>. From Firebird 3.0 use the standard C<OFFSET> and

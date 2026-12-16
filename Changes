@@ -1,4 +1,12 @@
 Revision history for Perl extension DBD::Firebird.
+1.69 [unreleased]
+ * execute_array and execute_for_fetch send the rows of an INSERT, UPDATE
+   or DELETE to the server in batches (IBatch), many rows in one round
+   trip, with a status for each row as before. Needs a Firebird 4.0 or
+   later server and a driver built with fb_c_api.h; otherwise, and for
+   statements with BLOB or ARRAY parameters or RETURNING, the rows are
+   executed one by one
+
 1.68 [2026-12-15]
  * Scrollable cursors: a SELECT prepared with fb_scrollable is opened as a
    scrollable cursor, which $sth->func($where, $n, 'fb_scroll') moves to the

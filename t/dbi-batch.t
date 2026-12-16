@@ -1,0 +1,136 @@
+#!perl
+#
+#   execute_array: the rows go to the server in batches (Firebird 4.0+,
+#   a driver built with fb_c_api.h); otherwise one by one. The results
+#   are the same either way.
+#
+
+use strict;
+use warnings;
+
+use Test::More;
+use DBI;
+
+use lib 't', '.';
+
+use TestFirebird;
+my $T = TestFirebird->new;
+
+my ( $dbh, $error_str ) =
+  $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+
+if ($error_str) {
+    BAIL_OUT("Unknown: $error_str!");
+}
+
+unless ( $dbh->isa('DBI::db') ) {
+    plan skip_all => 'Connection to database failed, cannot continue testing';
+}
+
+my $table = 'TEST_BATCH';
+eval { $dbh->do("DROP TABLE $table") };
+$dbh->do(
+    "CREATE TABLE $table (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(20), d DATE, n NUMERIC(9,2))");
+$dbh->{fb_dateformat} = '%Y-%m-%d';
+
+my $ins = $dbh->prepare("INSERT INTO $table (id, name, d, n) VALUES (?, ?, ?, ?)");
+note( 'batches: ' . ( DBD::Firebird::st::_batch_usable($ins) ? 'yes' : 'no (one by one)' ) );
+
+sub all_rows {
+    $dbh->selectall_arrayref("SELECT id, name, d, n FROM $table ORDER BY id");
+}
+
+# many rows
+my @ids = ( 1 .. 2500 );
+my @status;
+my ( $tuples, $rows ) = $ins->execute_array(
+    { ArrayTupleStatus => \@status },
+    \@ids, [ map {"name $_"} @ids ], [ ('2026-12-16') x @ids ], [ map { $_ / 4 } @ids ]
+);
+is $tuples, 2500, 'execute_array: 2500 tuples';
+is $rows,   2500, '... 2500 rows';
+is scalar(@status), 2500, 'a status for each';
+is_deeply [ grep { $_ ne 1 } @status ], [], '... each 1';
+my $all = all_rows();
+is scalar(@$all), 2500, 'all inserted';
+is_deeply $all->[1], [ 2, 'name 2', '2026-12-16', '0.5' ], 'the values';
+
+# NULLs, dates given in different ways, bind_param_array
+$dbh->do("DELETE FROM $table");
+$ins->bind_param_array( 1, [ 1, 2, 3, 4 ] );
+$ins->bind_param_array( 2, [ undef, 'b', '', 'd' ] );
+$ins->bind_param_array( 3, [ '2026-01-01', undef, '1 JAN 2027', '2026-12-31' ] );
+$ins->bind_param_array( 4, 1.5 );    # the same for all
+@status = ();
+is $ins->execute_array( { ArrayTupleStatus => \@status } ), 4, 'bind_param_array';
+is_deeply all_rows(), [
+    [ 1, undef, '2026-01-01', '1.5' ],
+    [ 2, 'b',   undef,        '1.5' ],
+    [ 3, '',    '2027-01-01', '1.5' ],
+    [ 4, 'd',   '2026-12-31', '1.5' ],
+  ],
+  '... NULL, empty string, dates in two forms';
+
+# errors: a duplicate key and a bad date; the other rows are inserted
+$dbh->do("DELETE FROM $table");
+@status = ();
+my $rc = eval {
+    $ins->execute_array( { ArrayTupleStatus => \@status },
+        [ 1, 2, 2, 3, 4 ], 'x', [ '2026-01-01', '2026-01-02', '2026-01-03', 'not a date', '2026-01-05' ], 0 );
+};
+my $error = $@;
+ok !defined $rc, 'execute_array with errors fails';
+like $error, qr/executing 5 generated 2 errors/, '... and says how many';
+is_deeply [ @status[ 0, 1, 4 ] ], [ 1, 1, 1 ], 'the good rows: 1';
+is ref $status[2], 'ARRAY', 'the duplicate: an error';
+like $status[2][1], qr/PRIMARY or UNIQUE KEY/, '... the message';
+ok $status[2][0], '... an error code';
+is ref $status[3], 'ARRAY', 'the bad date: an error';
+like $status[3][1], qr/conversion error/i, '... the message';
+is_deeply [ map { $_->[0] } @{ all_rows() } ], [ 1, 2, 4 ], 'the good rows are in the table';
+
+# UPDATE and DELETE
+my $upd = $dbh->prepare("UPDATE $table SET name = ? WHERE id = ?");
+( $tuples, $rows ) = $upd->execute_array( {}, [ 'one', 'two', 'none' ], [ 1, 2, 99 ] );
+is $tuples, 3, 'UPDATE: 3 tuples';
+is $rows,   2, '... 2 rows changed';
+my $del = $dbh->prepare("DELETE FROM $table WHERE id > ?");
+@status = ();
+$del->execute_array( { ArrayTupleStatus => \@status }, [ 1, 100 ] );
+is_deeply \@status, [ 2, '0E0' ], 'DELETE: rows per tuple (0E0 for none, as execute)';
+is_deeply [ map { $_->[0] } @{ all_rows() } ], [1], 'deleted';
+
+# AutoCommit off: rollback undoes the batch
+$dbh->{AutoCommit} = 0;
+$ins->execute_array( {}, [ 10, 11, 12 ], 'r', undef, undef );
+is scalar @{ all_rows() }, 4, 'in the transaction';
+$dbh->rollback;
+is scalar @{ all_rows() }, 1, 'rollback undoes it';
+$ins->execute_array( {}, [ 10, 11 ], 'c', undef, undef );
+$dbh->commit;
+$dbh->{AutoCommit} = 1;
+is scalar @{ all_rows() }, 3, 'commit keeps it';
+
+# ArrayTupleFetch: rows from a code ref
+my @source = ( [ 20, 'f', undef, 1 ], [ 21, 'g', undef, 2 ] );
+is $ins->execute_array( { ArrayTupleFetch => sub { shift @source } } ), 2, 'ArrayTupleFetch';
+
+# a tuple with too few values: an error for that row only
+@status = ();
+$rc = eval { $ins->execute_for_fetch( do { my @t = ( [ 30, 'a', undef, 1 ], [31], [ 32, 'b', undef, 1 ] ); sub { shift @t } }, \@status ) };
+is_deeply [ @status[ 0, 2 ] ], [ 1, 1 ], 'a short tuple: the others are inserted';
+is ref $status[1], 'ARRAY', '... it is an error';
+
+# statements that do not go in batches still work
+my $ret = $dbh->prepare("INSERT INTO $table (id) VALUES (?) RETURNING id");
+@status = ();
+is $ret->execute_array( { ArrayTupleStatus => \@status }, [ 40, 41 ] ), 2, 'RETURNING: one by one';
+is scalar( grep { $_->[0] >= 40 } @{ all_rows() } ), 2, '... inserted';
+
+# nothing to do
+is $ins->execute_for_fetch( sub { undef } ), '0E0', 'no tuples';
+
+undef $_ for $ins, $upd, $del, $ret;
+$dbh->do("DROP TABLE $table");
+$dbh->disconnect;
+done_testing;

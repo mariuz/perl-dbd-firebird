@@ -373,6 +373,9 @@ struct imp_dbh_st
                                            from the last INSERT/UPDATE/...
                                            RETURNING (for last_insert_id) */
 
+    bool            no_batch;           /* the server has no batches
+                                           (Firebird 3): execute_array runs
+                                           statements one by one */
     unsigned int    sth_ddl;            /* number of open DDL statments */
     imp_sth_t       *first_sth;         /* pointer to first statement */
     imp_sth_t       *last_sth;          /* pointer to last statement */
@@ -533,6 +536,8 @@ long ib_rows(SV *xxh, isc_stmt_handle *h_stmt, char count_type);
 long ib_rows_dml(SV *xxh, isc_stmt_handle *h_stmt);
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth);
 int     ib_scroll_set(SV *sth, imp_sth_t *imp_sth, int op, int arg);
+int     ib_batch_usable(SV *sth, imp_sth_t *imp_sth);
+AV     *ib_batch_execute(SV *sth, imp_sth_t *imp_sth, AV *tuples);
 
 FB_BLOB *ib_blob_set(SV *sv, imp_dbh_t *imp_dbh, const ISC_QUAD *id,
                      short subtype, int writer);

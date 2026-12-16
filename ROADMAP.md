@@ -116,8 +116,8 @@ The driver uses the legacy ISC API (`isc_dsql_*`, XSQLDA). The OO API
 
 - [x] scrollable cursors (`fb_scrollable`, `fb_scroll`; Firebird 5.0
       server, 5.0.2 client kit), 1.68
-- [ ] batch execution (`IBatch`) for `execute_array` / `bind_param_array`
-      *(FB4)*: one round trip for many rows
+- [x] batch execution (`IBatch`) for `execute_array` / `bind_param_array`
+      *(FB4)*: one round trip for many rows, 1.69
 
 This is the largest item; it can be done step by step behind the current
 interface.
