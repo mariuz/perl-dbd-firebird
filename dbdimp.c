@@ -1173,7 +1173,8 @@ static void ib_scroll_close(SV *sth, imp_sth_t *imp_sth)
 
         /* an error (the transaction ended, which closed it) only leaves
            the interface to release */
-        IResultSet_close(rs, st);
+        /* not IResultSet_close(): perl on Windows makes close() a macro */
+        (rs->vtable->close)(rs, st);
         if (IStatus_getState(st) & IStatus_STATE_ERRORS)
             IResultSet_release(rs);
         IStatus_dispose(st);
@@ -1431,7 +1432,7 @@ static void ib_batch_close(ib_batch_run *r)
 {
     if (r->batch)
     {
-        IBatch_close(r->batch, r->st);
+        (r->batch->vtable->close)(r->batch, r->st);    /* as IResultSet's */
         if (IStatus_getState(r->st) & IStatus_STATE_ERRORS)
             IBatch_release(r->batch);
         IStatus_init(r->st);
