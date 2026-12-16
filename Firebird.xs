@@ -2244,6 +2244,34 @@ DESTROY(self)
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::st
 
 int
+_batch_usable(sth)
+    SV *sth
+    CODE:
+{
+    D_imp_sth(sth);
+    RETVAL = ib_batch_usable(sth, imp_sth);
+}
+    OUTPUT:
+    RETVAL
+
+SV *
+_batch_execute(sth, tuples)
+    SV *sth
+    SV *tuples
+    CODE:
+{
+    D_imp_sth(sth);
+    AV *status;
+
+    if (!SvROK(tuples) || SvTYPE(SvRV(tuples)) != SVt_PVAV)
+        croak("_batch_execute: an array reference of rows is needed");
+    status = ib_batch_execute(sth, imp_sth, (AV *) SvRV(tuples));
+    RETVAL = status ? newRV_inc((SV *) status) : &PL_sv_undef;
+}
+    OUTPUT:
+    RETVAL
+
+int
 _scroll_set(sth, op, arg)
     SV *sth
     int op

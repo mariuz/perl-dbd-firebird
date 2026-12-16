@@ -825,6 +825,50 @@ sub fb_scroll
 }
 *ib_scroll = \&fb_scroll;
 
+# execute_array (and execute_for_fetch): the rows of an INSERT, UPDATE or
+# DELETE go to the server in batches (Firebird 4.0+); see BATCH EXECUTION
+my $BATCH_ROWS = 1000;
+
+sub execute_for_fetch
+{
+    my ( $sth, $fetch_tuple_sub, $tuple_status ) = @_;
+
+    return $sth->SUPER::execute_for_fetch( $fetch_tuple_sub, $tuple_status )
+      unless _batch_usable($sth);
+
+    ($tuple_status) ? @$tuple_status = () : $tuple_status = [];
+    my ( $rc_total, $err_count ) = ( 0, 0 );
+    my $more = 1;
+    while ($more) {
+        my @rows;
+        while ( @rows < $BATCH_ROWS ) {
+            my $tuple = $fetch_tuple_sub->();
+            unless ($tuple) { $more = 0; last }
+            push @rows, [@$tuple];
+        }
+        last unless @rows;
+
+        my $status = _batch_execute( $sth, \@rows ) or return undef;
+        for my $k ( 0 .. $#rows ) {
+            my $rc = $status->[$k];
+            # a row the batch could not take: on its own
+            $rc = $sth->execute( @{ $rows[$k] } ) || [ $sth->err, $sth->errstr, $sth->state ]
+              unless defined $rc;
+            $rc = '0E0' if !ref $rc and $rc eq '0';    # as execute
+            push @$tuple_status, $rc;
+            if ( ref $rc ) { $err_count++ }
+            else { $rc_total = ( $rc >= 0 && $rc_total >= 0 ) ? $rc_total + $rc : -1 }
+        }
+    }
+
+    my $tuples = @$tuple_status;
+    return $sth->set_err( $DBI::stderr, "executing $tuples generated $err_count errors" )
+      if $err_count;
+    $tuples ||= "0E0";
+    return $tuples unless wantarray;
+    return ( $tuples, $rc_total );
+}
+
 # taken from DBI.pm, with this only change:
 #  - remove the call to bind_param without value when $attr is set
 #    * it fails when the column can't contain NULLs
@@ -1060,6 +1104,11 @@ fetched.
 The SQL type given to C<bind_param> and the attributes given to
 C<bind_param_array> are ignored: the server knows the type of each
 parameter. C<bind_param_inout> is not supported.
+
+=item B<execute_array>, B<execute_for_fetch>
+
+The rows of an INSERT, UPDATE or DELETE go to the server in batches, see
+L</BATCH EXECUTION>.
 
 =item B<cancel>
 
@@ -1455,6 +1504,34 @@ in the embedded engine (L<DBD::FirebirdEmbedded>): over the network
 C<execute> fails with "feature is not supported". The server reads the
 rows of a scrollable cursor in advance, so a plain cursor is better for
 reading a result once from start to end. (since 1.68)
+
+=head1 BATCH EXECUTION
+
+C<execute_array> (and C<execute_for_fetch>, which it calls) sends the rows
+of an INSERT, UPDATE or DELETE to the server in batches, many rows in one
+round trip, instead of executing the statement once per row:
+
+  my $sth = $dbh->prepare('INSERT INTO orders (id, item) VALUES (?, ?)');
+  my $tuples = $sth->execute_array( { ArrayTupleStatus => \my @status },
+      \@ids, \@items );
+
+The results are as DBI describes: C<ArrayTupleStatus> has, for each row,
+the number of rows it changed, or C<[$err, $errstr, $state]> if it failed;
+a failed row does not stop the others. Under C<AutoCommit> the rows are
+committed at the end, not one by one. Rows are bound as by C<execute>, so
+values are given and converted the same way.
+
+Statements with a BLOB or ARRAY parameter, with C<RETURNING> or with
+L</fb_timeout>, and rows that cannot go in a batch, are executed one by
+one, as DBI does by default; they run after the rows of the batch they
+came with. Each batch runs in a savepoint: a server before Firebird 6.0
+fails the whole batch when it cannot convert a value (a date string, for
+example), and then the driver undoes the batch and executes its rows one
+by one, so the results are the same.
+
+Needs a Firebird 4.0 or later server and the driver built with
+F<firebird/fb_c_api.h>, as for L</SCROLLABLE CURSORS>; otherwise the rows
+are executed one by one. (since 1.69)
 
 =head1 TRANSACTION SUPPORT
 

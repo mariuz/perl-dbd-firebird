@@ -1296,7 +1296,435 @@ static int ib_scroll_fetch(SV *sth, imp_sth_t *imp_sth)
     return result;
 }
 
+
+/*
+ * Batches (execute_array): the rows of a DML statement go to the server
+ * through an IBatch, many in one round trip (Firebird 4.0+). Each row is
+ * bound with ib_fill_isqlda as for execute and copied into the batch
+ * message. A batch runs in a savepoint: a server before 6.0 fails the whole
+ * batch on a conversion error (after applying the rows before it), so then
+ * the savepoint is rolled back and those rows are left to the caller, which
+ * executes them one by one.
+ */
+#define IB_BATCH_TEXT_LEN   255                 /* a value coerced to text */
+#define IB_BATCH_BUFFER     (16 * 1024 * 1024)  /* the batch buffer */
+#define IB_BATCH_FLUSH      (8 * 1024 * 1024)   /* execute when this full */
+#define IB_BATCH_SAVEPOINT  "DBD_FB_BATCH"
+
+typedef struct {
+    unsigned type, len, sub;
+    int      scale;
+    bool     coerced;
+} ib_batch_field;
+
+typedef struct {
+    struct IStatus           *st;
+    struct IStatement        *stmt;
+    struct ITransaction      *tr;
+    struct IBatch            *batch;
+    struct IMessageMetadata  *meta;
+    unsigned char            *msg;
+    unsigned                 msg_len;
+    ib_batch_field           *layout;       /* of the open batch */
+    ib_batch_field           *row;          /* of the row being added */
+    int                      *rows;         /* tuple index of each message */
+    int                      count;
+    int                      nfields;
+    AV                       *status;
+} ib_batch_run;
+
+static int ib_fill_isqlda(SV *sth, imp_sth_t *imp_sth, SV *param, SV *value,
+                          IV sql_type);
+
+/* a parameter in a batch message: as bound, but a value coerced to text
+   (a date given as a string) as VARCHAR(255), the same for every row */
+static int ib_batch_field_of(imp_sth_t *imp_sth, int i, ib_batch_field *f)
+{
+    XSQLVAR *var = &imp_sth->in_sqlda->sqlvar[i];
+    unsigned type = var->sqltype & ~1;
+    unsigned desc = imp_sth->in_desc ? (imp_sth->in_desc[i].sqltype & ~1) : type;
+
+    f->coerced = (type == SQL_TEXT && desc != SQL_TEXT);
+    if (f->coerced)
+    {
+        if (var->sqllen > IB_BATCH_TEXT_LEN)
+            return FALSE;
+        f->type = SQL_VARYING; f->len = IB_BATCH_TEXT_LEN; f->sub = 0; f->scale = 0;
+    }
+    else
+    {
+        f->type = type; f->len = var->sqllen; f->sub = var->sqlsubtype;
+        f->scale = var->sqlscale;
+    }
+    return TRUE;
+}
+
+/* the status vector of an IStatus; FALSE if it has no error */
+static int ib_oo_status(struct IStatus *st, ISC_STATUS *status)
+{
+    const intptr_t *e;
+    int i = 0;
+
+    if (!(IStatus_getState(st) & IStatus_STATE_ERRORS))
+        return FALSE;
+    e = IStatus_getErrors(st);
+    while (e[i] != isc_arg_end && i < ISC_STATUS_LENGTH - 4)
+    {
+        int n = (e[i] == isc_arg_cstring) ? 3 : 2, k;
+        for (k = 0; k < n; k++, i++)
+            status[i] = (ISC_STATUS) e[i];
+    }
+    status[i] = isc_arg_end;
+    if (status[0] != isc_arg_gds)
+    {
+        status[0] = isc_arg_gds; status[1] = isc_random; status[2] = isc_arg_end;
+    }
+    return TRUE;
+}
+
+/* the tuple_status entry of an error: [err, errstr, state] */
+static SV *ib_batch_error_sv(ISC_STATUS *status)
+{
+    AV *e = newAV();
+    char *msg = ib_error_decode(status);
+
+    av_push(e, newSViv(isc_sqlcode(status)));
+    av_push(e, newSVpv(msg ? msg : "batch error", 0));
+    av_push(e, newSVpvs("S1000"));
+    return newRV_noinc((SV *) e);
+}
+
+/* move an error of the handle (from binding a value) to the tuple_status */
+static SV *ib_batch_take_error(SV *sth, imp_sth_t *imp_sth)
+{
+    AV *e = newAV();
+
+    av_push(e, newSVsv(DBIc_ERR(imp_sth)));
+    av_push(e, newSVsv(DBIc_ERRSTR(imp_sth)));
+    av_push(e, newSVpvs("S1000"));
+    sv_setsv(DBIc_ERR(imp_sth), &PL_sv_undef);
+    sv_setpvs(DBIc_ERRSTR(imp_sth), "");
+    sv_setpvs(DBIc_STATE(imp_sth), "");
+    return newRV_noinc((SV *) e);
+}
+
+static void ib_batch_close(ib_batch_run *r)
+{
+    if (r->batch)
+    {
+        IBatch_close(r->batch, r->st);
+        if (IStatus_getState(r->st) & IStatus_STATE_ERRORS)
+            IBatch_release(r->batch);
+        IStatus_init(r->st);
+        r->batch = NULL;
+    }
+    if (r->meta)
+    {
+        IMessageMetadata_release(r->meta);
+        r->meta = NULL;
+    }
+    FREE_SETNULL(r->msg);
+    r->count = 0;
+}
+
+/* open a batch for the layout of r->row; FALSE (and imp_dbh->no_batch on a
+   server without batches) if it cannot be done */
+static int ib_batch_open(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
+                         ib_batch_run *r)
+{
+    struct IMessageMetadata *base;
+    struct IMetadataBuilder *b;
+    struct IXpbBuilder *pb;
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    int i;
+
+    base = IStatement_getInputMetadata(r->stmt, r->st);
+    if (IStatus_getState(r->st) & IStatus_STATE_ERRORS)
+        return FALSE;
+    b = IMessageMetadata_getBuilder(base, r->st);
+    IMessageMetadata_release(base);
+    if (IStatus_getState(r->st) & IStatus_STATE_ERRORS)
+        return FALSE;
+    for (i = 0; i < r->nfields; i++)
+    {
+        ib_batch_field *f = &r->row[i];
+        IMetadataBuilder_setType(b, r->st, i, f->type);
+        if (f->coerced)
+            IMetadataBuilder_setCharSet(b, r->st, i, 0);
+        else if (f->type != SQL_TEXT && f->type != SQL_VARYING)
+            IMetadataBuilder_setSubType(b, r->st, i, f->sub);
+        IMetadataBuilder_setLength(b, r->st, i, f->len);
+        IMetadataBuilder_setScale(b, r->st, i, f->scale);
+    }
+    if (!(IStatus_getState(r->st) & IStatus_STATE_ERRORS))
+        r->meta = IMetadataBuilder_getMetadata(b, r->st);
+    IMetadataBuilder_release(b);
+    if (IStatus_getState(r->st) & IStatus_STATE_ERRORS)
+        return FALSE;
+
+    pb = IUtil_getXpbBuilder(IMaster_getUtilInterface(ib_master()), r->st,
+                             IXpbBuilder_BATCH, NULL, 0);
+    IXpbBuilder_insertInt(pb, r->st, IBatch_TAG_MULTIERROR, 1);
+    IXpbBuilder_insertInt(pb, r->st, IBatch_TAG_RECORD_COUNTS, 1);
+    IXpbBuilder_insertInt(pb, r->st, IBatch_TAG_BUFFER_BYTES_SIZE, IB_BATCH_BUFFER);
+    r->batch = IStatement_createBatch(r->stmt, r->st, r->meta,
+                                      IXpbBuilder_getBufferLength(pb, r->st),
+                                      IXpbBuilder_getBuffer(pb, r->st));
+    IXpbBuilder_dispose(pb);
+    if (ib_oo_status(r->st, status))
+    {
+        /* Firebird 3: "feature is not supported" */
+        if (status[1] == isc_wish_list)
+            imp_dbh->no_batch = TRUE;
+        r->batch = NULL;
+        IStatus_init(r->st);
+        return FALSE;
+    }
+
+    r->msg_len = IMessageMetadata_getMessageLength(r->meta, r->st);
+    Newxz(r->msg, r->msg_len, unsigned char);
+    Copy(r->row, r->layout, r->nfields, ib_batch_field);
+    r->count = 0;
+    return TRUE;
+}
+
+static int ib_batch_savepoint(SV *sth, imp_dbh_t *imp_dbh, const char *sql)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+
+    isc_dsql_execute_immediate(status, &(imp_dbh->db), &(imp_dbh->tr), 0,
+                               (char *) sql, imp_dbh->sqldialect, NULL);
+    return !ib_error_check(sth, status);
+}
+
+/* execute the open batch and record a status for each of its rows; FALSE
+   on an error that ends the whole call (set on the handle) */
+static int ib_batch_flush(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
+                          ib_batch_run *r)
+{
+    struct IBatchCompletionState *cs;
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    int j;
+
+    if (!r->batch)
+        return TRUE;
+    if (r->count == 0)
+    {
+        ib_batch_close(r);
+        return TRUE;
+    }
+
+    if (!ib_batch_savepoint(sth, imp_dbh, "SAVEPOINT " IB_BATCH_SAVEPOINT))
+        return FALSE;
+
+    cs = IBatch_execute(r->batch, r->st, r->tr);
+    if (ib_oo_status(r->st, status))
+    {
+        /* the whole batch failed: undo the rows it applied, the caller
+           executes them one by one */
+        IStatus_init(r->st);
+        ib_batch_close(r);
+        return ib_batch_savepoint(sth, imp_dbh,
+                                  "ROLLBACK TO SAVEPOINT " IB_BATCH_SAVEPOINT);
+    }
+
+    for (j = 0; j < r->count; j++)
+    {
+        int state = IBatchCompletionState_getState(cs, r->st, j);
+        SV *sv;
+
+        if (state == IBatchCompletionState_EXECUTE_FAILED)
+        {
+            struct IStatus *es = IMaster_getStatus(ib_master());
+            IBatchCompletionState_getStatus(cs, r->st, es, j);
+            if (ib_oo_status(es, status))
+                sv = ib_batch_error_sv(status);
+            else
+                sv = newSViv(-1);
+            IStatus_dispose(es);
+        }
+        else
+            sv = newSViv(state >= 0 ? state : -1);  /* SUCCESS_NO_INFO: -1 */
+        av_store(r->status, r->rows[j], sv);
+    }
+    IBatchCompletionState_dispose(cs);
+    ib_batch_close(r);
+
+    return ib_batch_savepoint(sth, imp_dbh,
+                              "RELEASE SAVEPOINT " IB_BATCH_SAVEPOINT " ONLY");
+}
+
 #endif /* HAVE_FB_C_API */
+
+/* can execute_array send this statement's rows in batches? */
+int ib_batch_usable(SV *sth, imp_sth_t *imp_sth)
+{
+#ifdef HAVE_FB_C_API
+    D_imp_dbh_from_sth;
+    int i;
+
+    if (imp_dbh->no_batch || !imp_sth->stmt || !imp_sth->in_sqlda
+        || imp_sth->in_sqlda->sqld <= 0 || !imp_sth->in_desc
+        || imp_sth->dml_returning || imp_sth->dml_cursor
+        || imp_sth->auto_returning || imp_sth->timeout > 0)
+        return FALSE;
+    switch (imp_sth->type)
+    {
+        case isc_info_sql_stmt_insert:
+        case isc_info_sql_stmt_update:
+        case isc_info_sql_stmt_delete:
+            break;
+        default:
+            return FALSE;
+    }
+    /* BLOBs and arrays are written before the statement runs */
+    for (i = 0; i < imp_sth->in_sqlda->sqld; i++)
+    {
+        int t = imp_sth->in_desc[i].sqltype & ~1;
+        if (t == SQL_BLOB || t == SQL_ARRAY)
+            return FALSE;
+    }
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+/*
+ * Execute the rows of tuples (an array of array refs) in batches. Returns
+ * an array of the same length: the rows each changed, an error
+ * [err, errstr, state], or undef for a row the caller must execute itself.
+ * NULL on an error that stops it all (set on the handle).
+ */
+AV *ib_batch_execute(SV *sth, imp_sth_t *imp_sth, AV *tuples)
+{
+#ifdef HAVE_FB_C_API
+    D_imp_dbh_from_sth;
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    ib_batch_run r;
+    SSize_t k, n = av_len(tuples) + 1;
+    int ok = TRUE, i;
+    SV *param = sv_2mortal(newSViv(0));
+
+    Zero(&r, 1, ib_batch_run);
+    r.status  = newAV();
+    av_extend(r.status, n > 0 ? n - 1 : 0);
+    sv_2mortal((SV *) r.status);
+    r.nfields = imp_sth->in_sqlda->sqld;
+
+    if (!imp_dbh->tr && !ib_start_transaction(sth, imp_dbh))
+        return NULL;
+
+    r.st = IMaster_getStatus(ib_master());
+    fb_get_statement_interface(status, &r.stmt, &(imp_sth->stmt));
+    if (!ib_error_check(sth, status))
+        fb_get_transaction_interface(status, &r.tr, &(imp_dbh->tr));
+    if (ib_error_check(sth, status))
+    {
+        ok = FALSE;
+        goto done;
+    }
+    Newx(r.layout, r.nfields, ib_batch_field);
+    Newx(r.row, r.nfields, ib_batch_field);
+    Newx(r.rows, n > 0 ? n : 1, int);
+
+    for (k = 0; k < n && !imp_dbh->no_batch; k++)
+    {
+        SV **tp = av_fetch(tuples, k, 0);
+        AV *t;
+        int bound = TRUE, fits = TRUE;
+
+        /* not an array of the right size: execute gives the error */
+        if (!tp || !SvROK(*tp) || SvTYPE(SvRV(*tp)) != SVt_PVAV
+            || av_len((AV *) SvRV(*tp)) + 1 != r.nfields)
+            continue;
+        t = (AV *) SvRV(*tp);
+
+        for (i = 0; i < r.nfields && bound; i++)
+        {
+            SV **vp = av_fetch(t, i, 0);
+            sv_setiv(param, i + 1);
+            bound = ib_fill_isqlda(sth, imp_sth, param, vp ? *vp : &PL_sv_undef, 0);
+        }
+        if (!bound)
+        {
+            av_store(r.status, k, ib_batch_take_error(sth, imp_sth));
+            continue;
+        }
+        Zero(r.row, r.nfields, ib_batch_field);     /* memcmp: no padding */
+        for (i = 0; i < r.nfields && fits; i++)
+            fits = ib_batch_field_of(imp_sth, i, &r.row[i]);
+        if (!fits)
+            continue;
+
+        /* another layout, or the buffer is full: run what is there */
+        if (r.batch
+            && (memcmp(r.row, r.layout, r.nfields * sizeof(ib_batch_field))
+                || (unsigned long) (r.count + 1) * r.msg_len > IB_BATCH_FLUSH))
+        {
+            if (!(ok = ib_batch_flush(sth, imp_sth, imp_dbh, &r)))
+                break;
+        }
+        if (!r.batch && !ib_batch_open(sth, imp_sth, imp_dbh, &r))
+        {
+            if (imp_dbh->no_batch)
+                break;
+            continue;
+        }
+
+        Zero(r.msg, r.msg_len, unsigned char);
+        for (i = 0; i < r.nfields; i++)
+        {
+            XSQLVAR *var = &imp_sth->in_sqlda->sqlvar[i];
+            unsigned char *to = r.msg + IMessageMetadata_getOffset(r.meta, r.st, i);
+            short *null = (short *) (r.msg + IMessageMetadata_getNullOffset(r.meta, r.st, i));
+
+            if (!var->sqldata || (var->sqlind && *(var->sqlind) == -1))
+                *null = -1;
+            else if (r.row[i].coerced)
+            {
+                *(ISC_USHORT *) to = (ISC_USHORT) var->sqllen;
+                Copy(var->sqldata, to + 2, var->sqllen, char);
+            }
+            else
+                Copy(var->sqldata, to, ib_var_bytes(var), char);
+        }
+        IBatch_add(r.batch, r.st, 1, r.msg);
+        if (IStatus_getState(r.st) & IStatus_STATE_ERRORS)
+        {
+            IStatus_init(r.st);
+            continue;
+        }
+        r.rows[r.count++] = (int) k;
+    }
+
+    if (ok)
+        ok = ib_batch_flush(sth, imp_sth, imp_dbh, &r);
+
+done:
+    ib_batch_close(&r);
+    if (r.tr)
+        ITransaction_release(r.tr);
+    if (r.stmt)
+        IStatement_release(r.stmt);
+    IStatus_dispose(r.st);
+    Safefree(r.layout);
+    Safefree(r.row);
+    Safefree(r.rows);
+
+    /* as after execute of a DML statement */
+    if (ok && DBIc_has(imp_dbh, DBIcf_AutoCommit) && imp_dbh->tr)
+        ok = ib_commit_transaction(sth, imp_dbh);
+
+    if (!ok)
+        return NULL;
+    av_fill(r.status, n - 1);
+    return r.status;
+#else
+    do_error(sth, 2, "batches: " IB_NO_SCROLL_MSG);
+    return NULL;
+#endif
+}
 
 /* $sth->func($where, $n, 'fb_scroll'): where the next fetch goes */
 int ib_scroll_set(SV *sth, imp_sth_t *imp_sth, int op, int arg)
