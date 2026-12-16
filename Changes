@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.70 [unreleased]
+1.70 [2026-12-16]
  * Scrollable cursors and batch execution on Windows, and with the Firebird
    4.0 kits: the driver ships a copy of fb_c_api.h (from Firebird 5), used
    when the Firebird headers lack it, so the driver needs only the headers
