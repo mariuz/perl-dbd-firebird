@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.69 [unreleased]
+1.69 [2026-12-16]
  * execute_array and execute_for_fetch send the rows of an INSERT, UPDATE
    or DELETE to the server in batches (IBatch), many rows in one round
    trip, with a status for each row as before. Needs a Firebird 4.0 or
