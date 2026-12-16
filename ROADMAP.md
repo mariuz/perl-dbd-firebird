@@ -115,9 +115,12 @@ The driver uses the legacy ISC API (`isc_dsql_*`, XSQLDA). The OO API
 (`IMaster`, `IStatement`, `IMessageMetadata`, `IBatch`) is needed for:
 
 - [x] scrollable cursors (`fb_scrollable`, `fb_scroll`; Firebird 5.0
-      server, 5.0.2 client kit), 1.68
+      server), 1.68
 - [x] batch execution (`IBatch`) for `execute_array` / `bind_param_array`
       *(FB4)*: one round trip for many rows, 1.69
+- [x] a copy of `fb_c_api.h` in the distribution, for the kits without it
+      (Windows, Firebird 4.0): both features with any Firebird 4.0+
+      headers, 1.70
 
 This is the largest item; it can be done step by step behind the current
 interface.

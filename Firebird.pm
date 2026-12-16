@@ -1496,10 +1496,12 @@ C<finish> or the next C<execute> closes it, and under C<AutoCommit> that
 ends the transaction. Only a C<SELECT> without C<FOR UPDATE> can be
 scrollable.
 
-Needs the driver built with the header F<firebird/fb_c_api.h>, which the
-Linux and macOS kits of Firebird 5.0.2 and later have (the Windows kits,
-up to 5.0.4 at least, do not); otherwise C<fb_scrollable> makes
-C<prepare> fail. A Firebird server before 5.0 has scrollable cursors only
+Needs the driver built with the headers of Firebird 4.0 or later and a
+Firebird 4.0 or later client library; otherwise C<fb_scrollable> makes
+C<prepare> fail. The object-oriented API that it uses comes from
+F<firebird/fb_c_api.h>, which the Linux and macOS kits of Firebird 5.0.2
+and later have; with other kits (Windows, Firebird 4.0) the driver uses its
+own copy of it, F<vendor_fb_c_api.h> (since 1.70). A Firebird server before 5.0 has scrollable cursors only
 in the embedded engine (L<DBD::FirebirdEmbedded>): over the network
 C<execute> fails with "feature is not supported". The server reads the
 rows of a scrollable cursor in advance, so a plain cursor is better for
@@ -1529,8 +1531,9 @@ fails the whole batch when it cannot convert a value (a date string, for
 example), and then the driver undoes the batch and executes its rows one
 by one, so the results are the same.
 
-Needs a Firebird 4.0 or later server and the driver built with
-F<firebird/fb_c_api.h>, as for L</SCROLLABLE CURSORS>; otherwise the rows
+Needs a Firebird 4.0 or later server and client library, and the driver
+built with the headers of Firebird 4.0 or later, as for
+L</SCROLLABLE CURSORS>; otherwise the rows
 are executed one by one. (since 1.69)
 
 =head1 TRANSACTION SUPPORT

@@ -1,8 +1,8 @@
 #!perl
 #
 #   Scrollable cursors: prepare with fb_scrollable, move with fb_scroll.
-#   They need a driver built with fb_c_api.h (Firebird 5.0.2+ kit) and, over
-#   the network, a Firebird 5.0 or later server.
+#   They need a driver built with the headers of Firebird 4.0 or later and,
+#   over the network, a Firebird 5.0 or later server.
 #
 
 use strict;
@@ -44,11 +44,11 @@ for my $i ( 1 .. 10 ) {
 
 my $sql = "SELECT id, name, d, memo FROM $table WHERE id > ? ORDER BY id";
 
-# not a driver built with fb_c_api.h
+# not a driver built with Firebird 4.0+ headers, or an older client
 $dbh->{LongReadLen} = 4096;
 my $sth = eval { $dbh->prepare( $sql, { fb_scrollable => 1, fb_dateformat => '%Y-%m-%d' } ) };
 if ( !$sth ) {
-    like $@, qr/fb_c_api\.h/, 'no scrollable cursors in this build: says why';
+    like $@, qr/Firebird 4\.0 or later/, 'no scrollable cursors in this build: says why';
     undef $ins;
     $dbh->do("DROP TABLE $table");
     done_testing;
@@ -57,12 +57,25 @@ if ( !$sth ) {
 is $sth->{fb_scrollable}, 1, 'fb_scrollable';
 is $sth->{ib_scrollable}, 1, 'ib_scrollable';
 
-# remote scrolling needs Firebird 5.0
-if ( !eval { $sth->execute(3); 1 } ) {
-    my $error = $@;
+sub id_of { my ($row) = @_; $row ? $row->[0] : undef }
+sub scroll { id_of( $sth->func( @_, 'fb_scroll' ) ) }
+
+# remote scrolling needs a Firebird 5.0 server: with a 5.0 client library
+# execute fails, with a 4.0 one the first move
+my ( $error, $last );
+if ( eval { $sth->execute(3); 1 } ) {
+    ok $sth->{Active}, 'executed';
+    is id_of( $sth->fetchrow_arrayref ), 4, 'fetch: the first row';
+    $error = $@ unless eval { $last = scroll('last'); 1 };
+}
+else {
+    $error = $@;
+    ok !$sth->{Active}, 'no cursor';
+}
+if ($error) {
     like $error, qr/not supported/, "Firebird $major: not supported";
     ok $major < 5, 'only before Firebird 5.0';
-    ok !$sth->{Active}, 'no cursor';
+    $sth->finish;
     my $plain = $dbh->prepare($sql);
     $plain->execute(3);
     is scalar @{ $plain->fetchall_arrayref }, 7, 'the connection still works';
@@ -72,12 +85,7 @@ if ( !eval { $sth->execute(3); 1 } ) {
     exit;
 }
 
-sub id_of { my ($row) = @_; $row ? $row->[0] : undef }
-sub scroll { id_of( $sth->func( @_, 'fb_scroll' ) ) }
-
-ok $sth->{Active}, 'executed';
-is id_of( $sth->fetchrow_arrayref ), 4, 'fetch: the first row';
-is scroll('last'),          10, 'last';
+is $last,                   10, 'last';
 is scroll('prior'),         9,  'prior';
 is scroll( 'absolute', 2 ), 5,  'absolute 2';
 is scroll( 'relative', 3 ), 8,  'relative 3';
@@ -172,6 +180,18 @@ ok !eval { $dbh->prepare( "UPDATE $table SET id = id", { fb_scrollable => 1 } );
 like $@, qr/needs a SELECT/, '... is an error';
 ok !eval { $dbh->prepare( "SELECT id FROM $table FOR UPDATE", { fb_scrollable => 1 } ); 1 },
   'fb_scrollable with FOR UPDATE';
+
+# disconnect with a scrollable cursor open, then destroy the statement
+{
+    my ($dbh2) = $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+    my $open = $dbh2->prepare( 'SELECT 1 FROM RDB$DATABASE', { fb_scrollable => 1 } );
+    $open->execute;
+    $open->fetchrow_arrayref;
+    local $SIG{__WARN__} = sub { };    # "disconnect invalidates 1 active statement"
+    $dbh2->disconnect;
+    undef $open;
+    pass 'disconnect with an open scrollable cursor';
+}
 
 undef $_ for $sth, $plain, $ins;    # prepared statements keep the table
 $dbh->do("DROP TABLE $table");
