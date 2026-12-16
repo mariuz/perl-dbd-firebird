@@ -935,7 +935,9 @@ sub _read_row {
             $v = _strftime( $sth->{fb_timeformat}, 0, unpack( 'L', substr( $raw, $c->{off}, 4 ) ) );
         }
         elsif ( $t == DBD::FirebirdFFI::API::SQL_BOOLEAN() ) {
-            $v = ord( substr( $raw, $c->{off}, 1 ) ) ? 1 : '';    # as XS
+            # as the XS driver: a boolean from Perl 5.36, else 1 or 0
+            my $b = ord( substr( $raw, $c->{off}, 1 ) ) ? 1 : 0;
+            $v = $] >= 5.036 ? !!$b : $b;
         }
         elsif ( $t == DBD::FirebirdFFI::API::SQL_BLOB() ) {
             $v = _read_blob( $sth, $dbh, substr( $raw, $c->{off}, 8 ),

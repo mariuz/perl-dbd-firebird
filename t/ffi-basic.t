@@ -103,7 +103,8 @@ is_deeply [ @$row[ 0 .. 12 ] ],
 is $row->[13], $text,   'a text BLOB, UTF-8';
 is $row->[14], $binary, 'a binary BLOB';
 $row = $sth->fetchrow_arrayref;
-is_deeply $row, [ 2, (undef) x 11, '', undef, undef ], 'NULLs, and a false BOOLEAN';
+is_deeply $row, [ 2, (undef) x 11, ( $] >= 5.036 ? !!0 : 0 ), undef, undef ],
+  'NULLs, and a false BOOLEAN';
 $row = $sth->fetchrow_arrayref;
 is length $row->[13], 100_000, 'a long BLOB';
 ok !$sth->fetchrow_arrayref, 'the end';
