@@ -749,6 +749,9 @@ sub create_embedded_files {
         },
     );
 
+    # the copy of fb_c_api.h that dbdimp.c includes
+    copy_mangled( 'vendor_fb_c_api.h' => {} );
+
     # dbdimp.c
     copy_mangled(
         'dbdimp.c' => {

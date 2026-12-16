@@ -1044,26 +1044,45 @@ static const struct {
 #define HAVE_FB_TIMEOUT 1
 #endif
 
-#define IB_NO_SCROLL_MSG "scrollable cursors need DBD::Firebird built with firebird/fb_c_api.h (in the Linux and macOS kits of Firebird 5.0.2 and later)"
+#define IB_NO_SCROLL_MSG "scrollable cursors need DBD::Firebird built with the headers of Firebird 4.0 or later"
 
 /*
  * Scrollable cursors (fb_scrollable) need the object-oriented API, which a C
- * program reaches through fb_c_api.h (in the Firebird 5.0.2 and later kits).
+ * program reaches through fb_c_api.h. The Linux and macOS kits of Firebird
+ * 5.0.2 and later have it; with older kits, and on Windows, whose kits lack
+ * it, the copy in vendor_fb_c_api.h (from Firebird 5) is used. The bridge to
+ * it, fb_get_statement_interface(), is in the Firebird 4.0 and later client.
  * The statement stays a legacy handle: fb_get_statement_interface() gives its
  * IStatement, openCursor() opens the cursor, and each row is copied from the
  * message buffer to the out_sqlda, so the usual conversion code reads it.
  */
-#if defined(__has_include) && !defined(IB_NO_FB_C_API)
-#  if __has_include(<firebird/fb_c_api.h>)
-#    include <firebird/fb_c_api.h>
-#    define HAVE_FB_C_API 1
-#  elif __has_include(<fb_c_api.h>)
-#    include <fb_c_api.h>
+#if !defined(IB_NO_FB_C_API) && defined(FB_API_VER) && FB_API_VER >= 40
+#  if defined(__has_include)
+#    if __has_include(<firebird/fb_c_api.h>)
+#      include <firebird/fb_c_api.h>
+#      define HAVE_FB_C_API 1
+#    elif __has_include(<fb_c_api.h>)
+#      include <fb_c_api.h>
+#      define HAVE_FB_C_API 1
+#    endif
+#  endif
+#  ifndef HAVE_FB_C_API
+#    include "vendor_fb_c_api.h"
 #    define HAVE_FB_C_API 1
 #  endif
 #endif
 
 #ifdef HAVE_FB_C_API
+
+/* the client library at run time is Firebird 4.0 or later (it may be older
+   than the headers the driver was built with) */
+static int ib_oo_client(void)
+{
+    static int ok = -1;
+    if (ok < 0)
+        ok = isc_get_client_major_version() >= 4;
+    return ok;
+}
 
 static struct IMaster *ib_master(void)
 {
@@ -1563,7 +1582,8 @@ int ib_batch_usable(SV *sth, imp_sth_t *imp_sth)
     D_imp_dbh_from_sth;
     int i;
 
-    if (imp_dbh->no_batch || !imp_sth->stmt || !imp_sth->in_sqlda
+    if (imp_dbh->no_batch || !ib_oo_client()
+        || !imp_sth->stmt || !imp_sth->in_sqlda
         || imp_sth->in_sqlda->sqld <= 0 || !imp_sth->in_desc
         || imp_sth->dml_returning || imp_sth->dml_cursor
         || imp_sth->auto_returning || imp_sth->timeout > 0)
@@ -2120,6 +2140,16 @@ int dbd_db_disconnect(SV *dbh, imp_dbh_t *imp_dbh)
     /* set the database handle to inactive */
     DBIc_ACTIVE_off(imp_dbh);
 
+#ifdef HAVE_FB_C_API
+    /* scrollable cursors still open: close them while the attachment is
+       there (destroying the statement after the detach would crash) */
+    {
+        imp_sth_t *s;
+        for (s = imp_dbh->first_sth; s != NULL; s = s->next_sth)
+            ib_scroll_close(Nullsv, s);
+    }
+#endif
+
     /* always do a rollback if there's an open transaction.
      * Firebird requires to close open transactions before
      * detaching a database.
@@ -2669,9 +2699,11 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     if (imp_sth->scrollable)
     {
 #ifdef HAVE_FB_C_API
-        if (imp_sth->type != isc_info_sql_stmt_select)
+        if (!ib_oo_client() || imp_sth->type != isc_info_sql_stmt_select)
         {
-            do_error(sth, 2, "fb_scrollable needs a SELECT statement (without FOR UPDATE)");
+            do_error(sth, 2, ib_oo_client()
+                ? "fb_scrollable needs a SELECT statement (without FOR UPDATE)"
+                : "fb_scrollable needs a Firebird 4.0 or later client library");
             /* a prepared statement keeps its tables in use: drop it */
             isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
             imp_sth->stmt = 0;

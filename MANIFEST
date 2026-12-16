@@ -97,4 +97,5 @@ t/TestFirebird.pm
 t/TestFirebirdEmbedded.pm
 t/zz-cleanup.t
 typemap
+vendor_fb_c_api.h
 var/.keep_dir

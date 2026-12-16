@@ -1,8 +1,8 @@
 #!perl
 #
 #   execute_array: the rows go to the server in batches (Firebird 4.0+,
-#   a driver built with fb_c_api.h); otherwise one by one. The results
-#   are the same either way.
+#   a driver built with the headers of Firebird 4.0+); otherwise one by one.
+#   The results are the same either way.
 #
 
 use strict;

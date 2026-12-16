@@ -1,4 +1,13 @@
 Revision history for Perl extension DBD::Firebird.
+1.70 [unreleased]
+ * Scrollable cursors and batch execution on Windows, and with the Firebird
+   4.0 kits: the driver ships a copy of fb_c_api.h (from Firebird 5), used
+   when the Firebird headers lack it, so the driver needs only the headers
+   of Firebird 4.0 or later. A Firebird 3.0 client library at run time
+   (older than the headers) still executes the rows one by one
+ * Fix a crash when a statement with an open scrollable cursor was
+   destroyed after its database handle disconnected
+
 1.69 [2026-12-16]
  * execute_array and execute_for_fetch send the rows of an INSERT, UPDATE
    or DELETE to the server in batches (IBatch), many rows in one round
