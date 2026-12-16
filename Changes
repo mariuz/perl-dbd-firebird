@@ -5,6 +5,7 @@ Revision history for Perl extension DBD::Firebird.
    compiler and no Firebird headers. Connect, transactions, prepare,
    execute and fetch, BLOBs, UTF-8. eg/ffi-bench.pl compares it with the XS
    driver. FFI::Platypus is a recommended, not a required, dependency
+
 1.71 [2026-12-17]
  * The check for a client library older than Firebird 4.0 at run time
    (1.70) never failed: isc_get_client_major_version() is 6 for every
