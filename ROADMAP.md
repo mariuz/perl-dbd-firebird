@@ -147,8 +147,13 @@ client library (`libfbclient` / `fbclient.dll`) at run time through
 [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus), so installing needs
 the client library but no C compiler and no Firebird headers:
 
-- [ ] Prototype the core calls (attach, transactions, `isc_dsql_*`, BLOBs)
-      with FFI::Platypus and measure the overhead against XS
+- [x] Prototype the core calls (attach, transactions, `isc_dsql_*`, BLOBs)
+      with FFI::Platypus and measure the overhead against XS: 1.72,
+      `DBD::FirebirdFFI` (`dbi:FirebirdFFI:`). `eg/ffi-bench.pl`, Firebird
+      5 over TCP in Docker, 20,000 rows of 5 columns: INSERT and single-row
+      SELECTs about as fast as XS (the network round trips dominate);
+      fetching many rows about 2x the XS time (the values are decoded in
+      Perl)
 - [ ] Ship it as an optional backend, e.g. `DBD::FirebirdFFI` /
       `dbi:FirebirdFFI:`, sharing the Perl side (attributes, catalog
       methods, `fb_*` methods) with the XS driver
