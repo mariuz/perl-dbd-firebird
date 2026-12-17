@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.72 [unreleased]
+1.72 [2026-12-17]
  * DBD::FirebirdFFI (dbi:FirebirdFFI:), a prototype of a second backend:
    the same client library calls through FFI::Platypus, so it needs no C
    compiler and no Firebird headers. Connect, transactions, prepare,
