@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.74 [unreleased]
+1.74 [2026-12-18]
  * DBD::FirebirdFFI has the services API: DBD::FirebirdFFI->service gives
    the same DBD::Firebird::Service object as the XS driver (backup, restore,
    statistics, validation, sweep, shutdown, repair, trace, users)
