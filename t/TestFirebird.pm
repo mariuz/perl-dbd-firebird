@@ -113,10 +113,16 @@ sub connect_to_database {
         # Merge attributes
         @{$default_attr}{ keys %{$attr} } = values %{$attr};
 
+        my $dsn = $self->{tdsn};
+        if ( $self->is_ffi ) {
+            $dsn =~ s/^dbi:Firebird:/dbi:FirebirdFFI:/i;
+            require DBD::Firebird;    # tests ask it for the client's version
+        }
+
         # Connect to the database
         eval {
         $dbh =
-          DBI->connect( $self->{tdsn}, $self->{user}, $self->{pass},
+          DBI->connect( $dsn, $self->{user}, $self->{pass},
             $default_attr );
         };
         if ($@) {
@@ -125,6 +131,31 @@ sub connect_to_database {
     }
 
     return ($dbh, $error_str);
+}
+
+=head2 is_ffi
+
+True when the environment variable DBD_FIREBIRD_TEST_FFI asks for the same
+tests through DBD::FirebirdFFI.
+
+=head2 needs_xs
+
+  $T->needs_xs('events');
+
+Skips the test file when it runs through DBD::FirebirdFFI, which does not have
+that feature.
+
+=cut
+
+sub is_ffi {
+    my $self = shift;
+    return $ENV{DBD_FIREBIRD_TEST_FFI} && $self->{tdsn} =~ /^dbi:Firebird:/i ? 1 : 0;
+}
+
+sub needs_xs {
+    my ( $self, $feature ) = @_;
+    plan skip_all => "DBD::FirebirdFFI does not support $feature"
+        if $self->is_ffi;
 }
 
 =head2 tests_init

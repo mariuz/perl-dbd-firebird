@@ -7,13 +7,15 @@ sub factory {
     my (undef, $dbh) = @_;
     my ($vers, $klass);
 
-    $vers = $dbh->func('version', 'fb_database_info')->{version};
+    # "5.0.4" (RDB$GET_CONTEXT, Firebird 2.1 and later; else undef)
+    require DBD::Firebird::Common;
+    $vers = DBD::Firebird::Common::db::_engine_version($dbh);
 
-    $dbh->trace_msg("TableInfo factory($dbh [$vers])");
+    $dbh->trace_msg( "TableInfo factory($dbh [" . ( defined $vers ? $vers : 'before 2.1' ) . "])" );
 
-    if ($vers =~ /firebird (\d+\.\d+)/i and $1 >= 6) {
+    if (defined $vers and $vers =~ /^(\d+\.\d+)/ and $1 >= 6) {
         $klass = 'DBD::Firebird::TableInfo::Firebird60';
-    } elsif ($vers =~ /firebird (\d+\.\d+)/i and $1 >= 2.1) {
+    } elsif (defined $vers and $vers =~ /^(\d+\.\d+)/ and $1 >= 2.1) {
         $klass = 'DBD::Firebird::TableInfo::Firebird21';
     } else {
         $klass = 'DBD::Firebird::TableInfo::Basic';

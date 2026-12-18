@@ -42,7 +42,7 @@ examples and common questions are in `perldoc DBD::Firebird::Cookbook`
 ([MetaCPAN](https://metacpan.org/pod/DBD::Firebird::Cookbook)).
 
 `DBD::FirebirdFFI` (`dbi:FirebirdFFI:`) is a prototype of a second backend
-that calls the client library through
+with most of the features of the first: it calls the client library through
 [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus), so it needs no C
 compiler and no Firebird headers; see `perldoc DBD::FirebirdFFI`.
 

@@ -84,7 +84,7 @@ $dbh->do("CREATE table $table2(id integer not null)");
 my $sth = $dbh->prepare("INSERT INTO $table2 VALUES(?)");
 
 throws_ok { $sth->execute(undef) }
-qr/^DBD::Firebird::st execute failed: You have not provided a value for non-nullable parameter #0\./;
+qr/^DBD::Firebird(?:FFI)?::st execute failed: You have not provided a value for non-nullable parameter #0\./;
 
 #
 #  Drop the test table

@@ -11,7 +11,7 @@ package DBD::Firebird::GetInfo;
 
 use strict;
 use warnings;
-use DBD::Firebird;
+use DBD::Firebird::Common ();
 
 # Beware: not officially documented interfaces...
 # use DBI::Const::GetInfoType qw(%GetInfoType);
@@ -19,30 +19,30 @@ use DBD::Firebird;
 
 my $sql_driver = 'Firebird';
 my $sql_ver_fmt = '%02d.%02d.%04d';   # ODBC version string: ##.##.#####
-my $sql_driver_ver;
-{
+# the version of the handle's driver (DBD::Firebird or DBD::FirebirdFFI)
+my $sql_driver_ver = sub {
     no warnings 'uninitialized';
     no if $] >= 5.022, warnings => 'missing';
-    $sql_driver_ver = sprintf $sql_ver_fmt, split (/\./, $DBD::Firebird::VERSION);
-}
+    return sprintf $sql_ver_fmt, split( /\./, $_[0]->FETCH('Driver')->{Version} );
+};
 
 
 # Firebird 6 and later have SQL schemas
 my $schema_term = sub {
-    DBD::Firebird::db::_has_schemas($_[0]) ? 'SCHEMA' : '';
+    DBD::Firebird::Common::db::_has_schemas($_[0]) ? 'SCHEMA' : '';
 };
 my $schema_usage = sub {    # DML, procedures, tables, indexes, privileges
-    DBD::Firebird::db::_has_schemas($_[0]) ? 31 : 0;
+    DBD::Firebird::Common::db::_has_schemas($_[0]) ? 31 : 0;
 };
 my $name_len = sub {         # characters; 31 bytes before Firebird 4
-    my $version = DBD::Firebird::db::_engine_version($_[0]) || '';
+    my $version = DBD::Firebird::Common::db::_engine_version($_[0]) || '';
     $version =~ /^(\d+)/ && $1 >= 4 ? 63 : 31;
 };
 my $schema_name_len = sub {  # shorter than other names (63)
-    DBD::Firebird::db::_has_schemas($_[0]) ? 56 : 0;
+    DBD::Firebird::Common::db::_has_schemas($_[0]) ? 56 : 0;
 };
 my $schema_ddl = sub {      # SQL_CS_CREATE_SCHEMA, SQL_DS_DROP_SCHEMA
-    DBD::Firebird::db::_has_schemas($_[0]) ? 1 : 0;
+    DBD::Firebird::Common::db::_has_schemas($_[0]) ? 1 : 0;
 };
 
 # no longer keywords in firebird 2.5 (still listed below):
@@ -182,7 +182,7 @@ sub sql_keywords {
 
 sub sql_data_source_name {
     my $dbh = shift;
-    return "dbi:$sql_driver:" . $dbh->{Name};
+    return 'dbi:' . $dbh->FETCH('Driver')->{Name} . ':' . $dbh->{Name};
 }
 
 sub sql_user_name {

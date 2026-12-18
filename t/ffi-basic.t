@@ -88,9 +88,13 @@ my $sth = $dbh->prepare($sql);
 is $sth->{NUM_OF_FIELDS}, 15, 'NUM_OF_FIELDS';
 is_deeply $sth->{NAME},
   [qw(ID S BIG N DM F DBL C VC D T TS B TXT BIN)], 'NAME';
-is_deeply $sth->{NULLABLE}, [ 0, (1) x 14 ], 'NULLABLE';
+is_deeply [ map { $_ ? 1 : 0 } @{ $sth->{NULLABLE} } ], [ 0, (1) x 14 ], 'NULLABLE';
 is $sth->{TYPE}[0], DBI::SQL_INTEGER(), 'TYPE: INTEGER';
-is $sth->{TYPE}[3], DBI::SQL_NUMERIC(), 'TYPE: NUMERIC';
+is $sth->{TYPE}[3], DBI::SQL_BIGINT(), 'TYPE: NUMERIC, as stored';
+{
+    local $dbh->{fb_dbi_metadata} = 1;
+    is $sth->{TYPE}[3], DBI::SQL_NUMERIC(), 'TYPE: NUMERIC, with fb_dbi_metadata';
+}
 is $sth->{TYPE}[8], DBI::SQL_VARCHAR(), 'TYPE: VARCHAR';
 
 $sth->execute;
