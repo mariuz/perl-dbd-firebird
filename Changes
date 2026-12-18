@@ -5,6 +5,8 @@ Revision history for Perl extension DBD::Firebird.
    statistics, validation, sweep, shutdown, repair, trace, users)
  * The error messages of DBD::FirebirdFFI start with the text of the
    SQLCODE, as those of the XS driver
+ * DBD::FirebirdFFI has streaming BLOBs: fb_blob_stream and fb_blob_create,
+   with objects of the class DBD::FirebirdFFI::Blob
 
 1.73 [2026-12-18]
  * DBD::FirebirdFFI shares the Perl side of the XS driver (the new

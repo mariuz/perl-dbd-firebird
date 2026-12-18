@@ -294,6 +294,8 @@ use constant {
 
     isc_segment     => 335544366,    # isc_get_segment: part of a segment
     isc_segstr_eof  => 335544367,    # isc_get_segment: the end of the BLOB
+
+    isc_info_blob_total_length => 6,
 };
 
 # the functions: [ arguments, return type ]
@@ -318,6 +320,8 @@ my %FUNCS = (
     isc_get_segment             => [ [qw(opaque opaque opaque uint16 opaque)] ],
     isc_put_segment             => [ [qw(opaque opaque uint16 opaque)] ],
     isc_close_blob              => [ [qw(opaque opaque)] ],
+    isc_cancel_blob             => [ [qw(opaque opaque)] ],
+    isc_blob_info               => [ [qw(opaque opaque sint16 opaque sint16 opaque)] ],
     isc_commit_retaining        => [ [qw(opaque opaque)] ],
     isc_rollback_retaining      => [ [qw(opaque opaque)] ],
     isc_prepare_transaction     => [ [qw(opaque opaque)] ],
@@ -600,6 +604,10 @@ sub connect {
     $dbh->{fbffi_ddl}     = 0;
     $dbh->{fbffi_tpb}     = '';
 
+    # for the streaming BLOBs: the number of the transaction, the BLOBs open
+    # in it, and the transaction that a BLOB started under AutoCommit
+    $dbh->{fbffi_tr_serial} = $dbh->{fbffi_open_blobs} = $dbh->{fbffi_blob_tr} = 0;
+
     $dbh->{ib_enable_utf8}     = 0;
     $dbh->{ib_bignum}          = 0;
     $dbh->{ib_softcommit}      = 0;
@@ -657,6 +665,8 @@ sub _start_tx {
             $len ? DBD::FirebirdFFI::API::addr( $dbh->{fbffi_tpb} ) : 0 );
     DBD::FirebirdFFI::API::isc_start_multiple( $dbh->{fbffi_status}, $dbh->{fbffi_tr}, 1, DBD::FirebirdFFI::API::addr($teb) )
         and return _error( $h || $dbh, $dbh->{fbffi_status} );
+    $dbh->{fbffi_tr_serial}++;
+    $dbh->{fbffi_open_blobs} = 0;
     return 1;
 }
 
@@ -742,10 +752,8 @@ sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
     return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbffi_db};
     $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
-    for (qw(scrollable blob_stream)) {
-        return $dbh->set_err( 2, "fb_$_ is not supported by DBD::FirebirdFFI", 'HY000' )
-            if $attr->{"ib_$_"};
-    }
+    return $dbh->set_err( 2, 'fb_scrollable is not supported by DBD::FirebirdFFI', 'HY000' )
+        if $attr->{ib_scrollable};
 
     my $sql = $statement;
     my $auto;
@@ -765,7 +773,8 @@ sub prepare {
     }
     $sth->{ib_timeout} =
         exists $attr->{ib_timeout} ? _timeout( $attr->{ib_timeout} ) : $dbh->{ib_timeout};
-    $sth->{ib_scrollable} = $sth->{ib_blob_stream} = 0;
+    $sth->{ib_scrollable}  = 0;
+    $sth->{ib_blob_stream} = $attr->{ib_blob_stream} ? 1 : 0;
     $sth->{fbffi_auto} = $auto;
     for my $k ( grep { !/^ib_/ } keys %$attr ) {    # ChopBlanks ...
         $sth->STORE( $k, $attr->{$k} );
@@ -1171,7 +1180,11 @@ sub fb_drop_database {
     return 1;
 }
 
+# a new BLOB, to write piece by piece and bind as a value
+sub fb_blob_create { return DBD::FirebirdFFI::Blob->_create( $_[0] ) }
+
 # the old names
+*ib_blob_create   = \&fb_blob_create;
 *ib_database_info = \&fb_database_info;
 *ib_tx_info       = \&fb_tx_info;
 *ib_set_tx_param  = \&fb_set_tx_param;
@@ -1278,6 +1291,314 @@ sub DESTROY {
     my ($dbh) = @_;
     return if $dbh->FETCH('InactiveDestroy');    # a forked child's copy
     $dbh->disconnect if $dbh->{fbffi_db};
+}
+
+# ----------------------------------------------------------------------
+
+# A streaming BLOB, as DBD::Firebird::Blob of the XS driver. A reader comes
+# from a fetch with fb_blob_stream and holds the BLOB id; it opens the BLOB on
+# its first read, in the database handle's transaction (under AutoCommit it
+# starts one if the fetch already committed, which ends with its last BLOB).
+# A writer comes from $dbh->func('fb_blob_create') and is bound as the value
+# of a BLOB parameter. A BLOB handle, and the id of a new BLOB, are only valid
+# in the transaction they were made in: fbffi_tr_serial tells which one.
+
+package DBD::FirebirdFFI::Blob;
+
+use strict;
+use warnings;
+
+# (this package has methods named as the functions length, read, write and
+# close: the functions are called with CORE::)
+
+# a connection is not shared with a new thread
+sub CLONE_SKIP { 1 }
+
+sub _new {
+    my ( $class, $dbh, %self ) = @_;
+    my ($outer) = DBI::_handles($dbh);    # which keeps the connection
+    return bless {
+        dbh    => $outer,
+        pid    => $$,
+        state  => 'new',
+        serial => $dbh->{fbffi_tr_serial},
+        carry  => '',                     # the start of a character split by a read
+        %self,
+    }, $class;
+}
+
+sub _dbh { return tied %{ $_[0]{dbh} } }
+
+# run $code with the error reporting of the handle off: outside a DBI method,
+# set_err itself would raise or print the error
+sub _quiet {
+    my ( $dbh, $code ) = @_;
+    my %was = map { $_ => $dbh->FETCH($_) } qw(RaiseError PrintError);
+    $dbh->STORE( $_ => 0 ) for keys %was;
+    my @r;
+    my $done = eval { @r = $code->($dbh); 1 };
+    my $died = $@;
+    $dbh->STORE( $_ => $was{$_} ) for keys %was;
+    die $died unless $done;
+    return @r;
+}
+
+# a method: clear the error first and report one after, as DBI does for the
+# methods of a handle
+sub _method {
+    my ( $self, $name, $code ) = @_;
+    my $dbh = $self->_dbh;
+    $dbh->set_err( undef, undef );
+    my ( $ok, $value ) = _quiet( $dbh, $code );
+    return $value if $ok;
+    my $msg = ref($self) . "::${name} failed: " . $dbh->errstr;
+    Carp::croak($msg) if $dbh->FETCH('RaiseError');
+    Carp::carp($msg)  if $dbh->FETCH('PrintError');
+    return undef;
+}
+
+sub _fail {
+    my ( $h, $msg ) = @_;
+    $h->set_err( 1, $msg, 'HY000' );
+    return;
+}
+
+# the BLOB's transaction is still the current one
+sub _live {
+    my ( $self, $dbh ) = @_;
+    return $dbh->{fbffi_db} && DBD::FirebirdFFI::db::_tr_active($dbh)
+        && $self->{serial} == $dbh->{fbffi_tr_serial};
+}
+
+sub _create {
+    my ( $class, $dbh ) = @_;
+    return _fail( $dbh, 'The database handle is not connected' ) unless $dbh->{fbffi_db};
+    DBD::FirebirdFFI::db::_start_tx( $dbh, $dbh ) or return;
+
+    my $self = $class->_new( $dbh, writer => 1, subtype => 0, length => 0 );
+    my $bh   = DBD::FirebirdFFI::API::alloc(4);
+    my $id   = DBD::FirebirdFFI::API::alloc(8);
+    my $rc   = DBD::FirebirdFFI::API::isc_create_blob2( $dbh->{fbffi_status}, $dbh->{fbffi_db},
+        $dbh->{fbffi_tr}, $bh, $id, 0, 0 );
+    $self->{id} = DBD::FirebirdFFI::API::peek( $id, 8 );
+    DBD::FirebirdFFI::API::mfree($id);
+    if ($rc) {
+        DBD::FirebirdFFI::API::mfree($bh);
+        return DBD::FirebirdFFI::db::_error( $dbh, $dbh->{fbffi_status} );
+    }
+    $self->{handle} = $bh;
+    $self->{state}  = 'open';
+    $dbh->{fbffi_open_blobs}++;
+    return $self;
+}
+
+# open a reader
+sub _open {
+    my ( $self, $dbh ) = @_;
+    return _fail( $dbh, 'The database handle is not connected' ) unless $dbh->{fbffi_db};
+    if ( !DBD::FirebirdFFI::db::_tr_active($dbh) ) {
+        DBD::FirebirdFFI::db::_start_tx( $dbh, $dbh ) or return;
+        $dbh->{fbffi_blob_tr} = $dbh->{fbffi_tr_serial} if $dbh->FETCH('AutoCommit');
+    }
+
+    my $st = $dbh->{fbffi_status};
+    my $bh = DBD::FirebirdFFI::API::alloc(4);
+    if ( DBD::FirebirdFFI::API::isc_open_blob2( $st, $dbh->{fbffi_db}, $dbh->{fbffi_tr}, $bh,
+            DBD::FirebirdFFI::API::addr( $self->{id} ), 0, 0 ) )
+    {
+        DBD::FirebirdFFI::API::mfree($bh);
+        return DBD::FirebirdFFI::db::_error( $dbh, $st );
+    }
+    $self->{handle} = $bh;
+    $self->{state}  = 'open';
+    $self->{serial} = $dbh->{fbffi_tr_serial};
+    $dbh->{fbffi_open_blobs}++;
+
+    # the length, for $blob->length
+    my $item  = chr( DBD::FirebirdFFI::API::isc_info_blob_total_length() );
+    my $reply = DBD::FirebirdFFI::API::alloc(32);
+    if ( !DBD::FirebirdFFI::API::isc_blob_info( $st, $bh, 1, DBD::FirebirdFFI::API::addr($item),
+            32, $reply ) )
+    {
+        my $items = DBD::FirebirdFFI::API::info_items( DBD::FirebirdFFI::API::peek( $reply, 32 ) );
+        for ( @{ $items || [] } ) {
+            $self->{length} = DBD::FirebirdFFI::API::vax_int( $_->[1] )
+                if $_->[0] == DBD::FirebirdFFI::API::isc_info_blob_total_length();
+        }
+    }
+    DBD::FirebirdFFI::API::mfree($reply);
+    return 1;
+}
+
+# close, or with $cancel drop, the BLOB handle; errors go to $h
+sub _close {
+    my ( $self, $dbh, $h, $cancel ) = @_;
+    my $was_open = $self->{state} eq 'open';
+    $self->{state} = 'closed';
+    return 1 unless $was_open;
+
+    my $bh = delete $self->{handle};
+    if ( !$self->_live($dbh) ) {    # the client library has dropped the handle
+        DBD::FirebirdFFI::API::mfree($bh);
+        return $cancel ? 1 : _fail( $h, "The BLOB's transaction has ended" );
+    }
+
+    my $st = $dbh->{fbffi_status};
+    my $rc = $cancel
+        ? DBD::FirebirdFFI::API::isc_cancel_blob( $st, $bh )
+        : DBD::FirebirdFFI::API::isc_close_blob( $st, $bh );
+    DBD::FirebirdFFI::API::mfree($bh);
+    $dbh->{fbffi_open_blobs}-- if $dbh->{fbffi_open_blobs};
+    return DBD::FirebirdFFI::db::_error( $h, $st ) if $rc && !$cancel;
+
+    # a reader started this transaction under AutoCommit: end it with the last
+    # of its BLOBs, unless a statement is running in it now
+    if (   !$self->{writer}
+        && !$dbh->{fbffi_open_blobs}
+        && $dbh->{fbffi_blob_tr} == $dbh->{fbffi_tr_serial}
+        && $dbh->FETCH('AutoCommit')
+        && !$dbh->FETCH('ActiveKids') )
+    {
+        $dbh->{fbffi_blob_tr} = 0;
+        DBD::FirebirdFFI::db::_end_tx( $dbh, $h, 1 ) or return $cancel;
+    }
+    return 1;
+}
+
+# bound to a BLOB parameter of $sth: its id
+sub _bind_id {
+    my ( $self, $sth, $sth_dbh ) = @_;
+    my $dbh = $self->_dbh;
+    return $sth->set_err( 2, 'The BLOB belongs to another database handle', 'HY000' )
+        if !$dbh || Scalar::Util::refaddr($dbh) != Scalar::Util::refaddr($sth_dbh);
+    if ( $self->{writer} ) {
+        if ( !$self->_live($dbh) ) {
+            DBD::FirebirdFFI::API::mfree( delete $self->{handle} );
+            $self->{state} = 'closed';
+            return $sth->set_err( 2, 'The BLOB was created in a transaction that has ended',
+                'HY000' );
+        }
+        $self->_close( $dbh, $sth ) or return;
+    }
+    return $self->{id};
+}
+
+# bytes of an incomplete UTF-8 character at the end
+sub _utf8_tail {
+    for my $i ( 1 .. 3 ) {
+        last if $i > CORE::length $_[0];
+        my $c = ord substr( $_[0], -$i, 1 );
+        next if ( $c & 0xC0 ) == 0x80;    # a continuation byte
+        my $need = ( $c & 0xE0 ) == 0xC0 ? 2 : ( $c & 0xF0 ) == 0xE0 ? 3
+            : ( $c & 0xF8 ) == 0xF0 ? 4 : 0;
+        return $need > $i ? $i : 0;
+    }
+    return 0;
+}
+
+sub _get {
+    my ( $self, $dbh, $want ) = @_;
+    return _fail( $dbh, 'This BLOB is being written: it cannot be read' ) if $self->{writer};
+    return ( 1, undef ) if $self->{eof};
+    return _fail( $dbh, 'The BLOB is closed' ) if $self->{state} eq 'closed';
+    if ( $self->{state} eq 'new' ) { $self->_open($dbh) or return }
+    return _fail( $dbh, "The BLOB's transaction has ended" ) unless $self->_live($dbh);
+    return ( 1, '' ) unless $want;
+
+    my $utf8 = $self->{subtype} == 1 && $dbh->{ib_enable_utf8};
+    $want = 4 if $utf8 && $want < 4;    # a whole character fits
+
+    my $st   = $dbh->{fbffi_status};
+    my $size = $want > 65535 ? 65535 : $want;
+    my $seg  = DBD::FirebirdFFI::API::alloc($size);
+    my $got  = DBD::FirebirdFFI::API::alloc(2);
+    my $data = $self->{carry};
+    $self->{carry} = '';
+    my $failed;
+    while ( CORE::length $data < $want ) {
+        my $chunk = $want - CORE::length $data;
+        $chunk = $size if $chunk > $size;
+        my $rc = DBD::FirebirdFFI::API::isc_get_segment( $st, $self->{handle}, $got, $chunk, $seg );
+        if ( $rc == DBD::FirebirdFFI::API::isc_segstr_eof() ) {
+            $self->{eof} = 1;
+            last;
+        }
+        if ( $rc && $rc != DBD::FirebirdFFI::API::isc_segment() ) {
+            $failed = 1;
+            last;
+        }
+        $data .= DBD::FirebirdFFI::API::peek( $seg,
+            unpack( 'S', DBD::FirebirdFFI::API::peek( $got, 2 ) ) );
+    }
+    DBD::FirebirdFFI::API::mfree($_) for $seg, $got;
+    return DBD::FirebirdFFI::db::_error( $dbh, $st ) if $failed;
+
+    # keep the start of a character split by this read for the next one
+    if ( $utf8 && !$self->{eof} and my $tail = _utf8_tail($data) ) {
+        $self->{carry} = substr( $data, -$tail, $tail, '' );
+    }
+    if ( $self->{eof} ) { $self->_close( $dbh, $dbh ) or return }
+    return ( 1, undef ) if $self->{eof} && !CORE::length $data;
+    utf8::decode($data) if $utf8;
+    return ( 1, $data );
+}
+
+sub _put {
+    my ( $self, $dbh, $data ) = @_;
+    return _fail( $dbh, 'This BLOB was fetched: it can only be read' ) unless $self->{writer};
+    return _fail( $dbh, 'The BLOB is closed' ) unless $self->{state} eq 'open';
+    return _fail( $dbh, "The BLOB's transaction has ended" ) unless $self->_live($dbh);
+
+    utf8::encode($data) if utf8::is_utf8($data);
+    for ( my $pos = 0; $pos < CORE::length $data; $pos += 32768 ) {
+        my $part = substr( $data, $pos, 32768 );
+        DBD::FirebirdFFI::API::isc_put_segment( $dbh->{fbffi_status}, $self->{handle},
+            CORE::length $part, DBD::FirebirdFFI::API::addr($part) )
+            and return DBD::FirebirdFFI::db::_error( $dbh, $dbh->{fbffi_status} );
+        $self->{length} += CORE::length $part;
+    }
+    return ( 1, 1 );
+}
+
+sub read {
+    my ( $self, $len ) = @_;
+    $len = 65536 unless defined $len;
+    Carp::croak('read: the length must not be negative') if $len < 0;
+    return $self->_method( read => sub { $self->_get( $_[0], int $len ) } );
+}
+
+sub write {
+    my ( $self, $data ) = @_;
+    $data = defined $data ? "$data" : '';
+    return $self->_method( write => sub { $self->_put( $_[0], $data ) } );
+}
+
+sub close {
+    my ($self) = @_;
+    return $self->_method( close => sub { $self->_close( $_[0], $_[0] ) ? ( 1, 1 ) : () } );
+}
+
+# of a reader the total length (opens it), of a writer the bytes written
+sub length {
+    my ($self) = @_;
+    return $self->_method( length => sub {
+        if ( $self->{state} eq 'new' ) { $self->_open( $_[0] ) or return }
+        return ( 1, $self->{length} );
+    } );
+}
+
+sub subtype   { return $_[0]{subtype} }
+sub is_writer { return $_[0]{writer} ? 1 : 0 }
+
+# the BLOB of a writer that was never bound is dropped
+sub DESTROY {
+    my ($self) = @_;
+    return if $self->{state} ne 'open' || $self->{pid} != $$;    # (a forked child's copy)
+    return if defined ${^GLOBAL_PHASE} && ${^GLOBAL_PHASE} eq 'DESTRUCT';
+    my $dbh = $self->_dbh or return;
+    local $@;
+    _quiet( $dbh, sub { $self->_close( $dbh, $dbh, 1 ) } );
+    return;
 }
 
 # ----------------------------------------------------------------------
@@ -1655,6 +1976,17 @@ sub _bind {
     }
 
     my $type = $v->{type};
+    if (   $type == DBD::FirebirdFFI::API::SQL_BLOB()
+        && Scalar::Util::blessed($value)
+        && $value->isa('DBD::FirebirdFFI::Blob') )
+    {
+        # a streamed BLOB: bind its id (and do not keep the object, which
+        # would keep the connection)
+        my $id = $value->_bind_id( $sth, _dbh($sth) ) // return;
+        $sth->{fbffi_values}{ $i + 1 } = "$value";
+        $sth->{fbffi_bind}[$i] = \$id;
+        return 1;
+    }
     $sth->{fbffi_values}{ $i + 1 } = $value;
     if ( $DATE_PART{$type} && ref $value eq 'ARRAY' ) {    # as localtime() gives it
         return $sth->set_err( 2, 'Cannot bind date/time value. Not enough'
@@ -1699,7 +2031,8 @@ sub _bind_params {
             ( $type, $sub, $len, $bytes ) = ( $v->{type}, $v->{subtype}, $v->{len}, undef );
         }
         elsif ( $v->{type} == DBD::FirebirdFFI::API::SQL_BLOB() ) {
-            my $quad = _write_blob( $sth, $dbh, $val, $v->{subtype} == 1 && $utf8 ) // return;
+            my $quad = ref $val eq 'SCALAR' ? $$val    # the id of a streamed BLOB
+                : _write_blob( $sth, $dbh, $val, $v->{subtype} == 1 && $utf8 ) // return;
             ( $type, $sub, $len, $bytes ) = ( DBD::FirebirdFFI::API::SQL_BLOB(), $v->{subtype}, 8, $quad );
         }
         elsif ( $v->{type} == DBD::FirebirdFFI::API::SQL_BOOLEAN() ) {
@@ -1989,9 +2322,14 @@ sub _read_row {
             $v = $] >= 5.036 ? !!$b : $b;
         }
         elsif ( $t == DBD::FirebirdFFI::API::SQL_BLOB() ) {
-            $v = _read_blob( $sth, $dbh, substr( $raw, $c->{off}, 8 ),
-                $c->{subtype} == 1 && $utf8 );
-            return unless defined $v || !$sth->err;
+            my $id = substr( $raw, $c->{off}, 8 );
+            if ( $sth->{ib_blob_stream} ) {
+                $v = DBD::FirebirdFFI::Blob->_new( $dbh, id => $id, subtype => $c->{subtype} );
+            }
+            else {
+                $v = _read_blob( $sth, $dbh, $id, $c->{subtype} == 1 && $utf8 );
+                return unless defined $v || !$sth->err;
+            }
         }
         push @row, $v;
     }
@@ -2238,7 +2576,8 @@ sub STORE {
     if ( $attr =~ /^(?:fb|ib)_(\w+)/ ) {
         my $name = $1;
         return $sth->set_err( 2, "fb_$name is not supported by DBD::FirebirdFFI", 'HY000' )
-            if $value && ( $name eq 'blob_stream' || $name eq 'scrollable' );
+            if $value && $name eq 'scrollable';
+        $value = $value ? 1 : 0 if $name eq 'blob_stream';
         $value = DBD::FirebirdFFI::db::_timeout($value) if $name eq 'timeout';
         delete $sth->{fbffi_dates} if $name eq 'dateformat';
         $sth->{"ib_$name"} = $value;
@@ -2387,8 +2726,7 @@ or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 
 =item * events (C<fb_init_event>, C<fb_wait_event>, ...)
 
-=item * scrollable cursors (C<fb_scrollable>) and BLOB streaming
-(C<fb_blob_stream>, C<fb_blob_open>): asking for them is an error
+=item * scrollable cursors (C<fb_scrollable>): asking for one is an error
 
 =item * ARRAY columns
 
@@ -2397,6 +2735,9 @@ or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 =back
 
 =head2 Differences
+
+The objects of L<DBD::Firebird/STREAMING BLOBS> are of the class
+C<DBD::FirebirdFFI::Blob>, with the same methods.
 
 Most parameter values go to the server as text, which converts them to the
 column's type, so an invalid number or date is the server's error, with its
