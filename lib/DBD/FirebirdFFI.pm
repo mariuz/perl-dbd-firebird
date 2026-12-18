@@ -120,6 +120,64 @@ sub _with_attachment {
     return;
 }
 
+# a connection to the services manager: backup, restore, maintenance, trace
+sub service {
+    my ( $class, $params ) = @_;
+    require DBD::Firebird::Service;
+    DBD::FirebirdFFI::API::load();
+    return DBD::Firebird::Service->new( $class, $params );
+}
+
+# What DBD::Firebird::Service needs of its driver: it makes the parameter
+# buffers and reads the replies. The handle is a string of its bytes. Errors
+# are thrown.
+
+sub _service_attach {
+    my ( $name, $spb ) = @_;
+    Carp::croak('service parameters too long') if length $name > 32767 || length $spb > 32767;
+    my $handle = "\0" x 8;
+    _service_call( \&DBD::FirebirdFFI::API::isc_service_attach, length $name,
+        DBD::FirebirdFFI::API::addr($name), DBD::FirebirdFFI::API::addr($handle),
+        length $spb, DBD::FirebirdFFI::API::addr($spb) );
+    return $handle;
+}
+
+sub _service_detach {
+    my ($handle) = @_;
+    return _service_call( \&DBD::FirebirdFFI::API::isc_service_detach,
+        DBD::FirebirdFFI::API::addr($handle) );
+}
+
+sub _service_start {
+    my ( $handle, $spb ) = @_;
+    Carp::croak('service parameters too long') if length $spb > 65535;
+    return _service_call( \&DBD::FirebirdFFI::API::isc_service_start,
+        DBD::FirebirdFFI::API::addr($handle), 0, length $spb, DBD::FirebirdFFI::API::addr($spb) );
+}
+
+sub _service_query {
+    my ( $handle, $send, $items, $size ) = @_;
+    Carp::croak('service query: bad size')
+        if length $send > 65535 || length $items > 255 || $size < 16 || $size > 65535;
+    my $reply = "\0" x $size;
+    _service_call( \&DBD::FirebirdFFI::API::isc_service_query,
+        DBD::FirebirdFFI::API::addr($handle), 0,
+        length $send, length $send ? DBD::FirebirdFFI::API::addr($send) : 0,
+        length $items, DBD::FirebirdFFI::API::addr($items),
+        $size, DBD::FirebirdFFI::API::addr($reply) );
+    return $reply;
+}
+
+sub _service_call {
+    my ( $function, @args ) = @_;
+    my $status = DBD::FirebirdFFI::API::alloc($DBD::FirebirdFFI::API::STATUS_LEN);
+    my $error;
+    ($error) = DBD::FirebirdFFI::API::status_error($status) if $function->( $status, @args );
+    DBD::FirebirdFFI::API::mfree($status);
+    Carp::croak($error) if defined $error;
+    return;
+}
+
 # "LI-V6.3.4.1812 Firebird 5.0"
 sub client_version {
     DBD::FirebirdFFI::API::load();
@@ -269,10 +327,16 @@ my %FUNCS = (
     fb_cancel_operation         => [ [qw(opaque opaque uint16)] ],
     fb_interpret                => [ [qw(opaque uint32 opaque)], 'sint32' ],
     isc_sqlcode                 => [ [qw(opaque)], 'sint32' ],
+    isc_sql_interprete          => [ [qw(sint16 opaque sint16)], 'void' ],
     fb_sqlstate                 => [ [qw(opaque opaque)], 'void' ],
     isc_get_client_version       => [ [qw(opaque)], 'void' ],
     isc_get_client_major_version => [ [], 'sint32' ],
     isc_get_client_minor_version => [ [], 'sint32' ],
+    isc_service_attach           => [ [qw(opaque uint16 opaque opaque uint16 opaque)] ],
+    isc_service_detach           => [ [qw(opaque opaque)] ],
+    isc_service_start            => [ [qw(opaque opaque opaque uint16 opaque)] ],
+    isc_service_query            =>
+        [ [qw(opaque opaque opaque uint16 opaque uint16 opaque uint16 opaque)] ],
     isc_dsql_execute_immediate   => [ [qw(opaque opaque opaque uint16 opaque uint16 opaque)] ],
 );
 
@@ -369,13 +433,20 @@ sub status_error {
     my $buf = alloc(1024);
     poke( $pv, pack( $PTR, $status ) );
     my @lines;
+
+    # as the XS driver: the message of the SQLCODE first
+    my $code = isc_sqlcode($status);
+    if ($code) {
+        isc_sql_interprete( $code, $buf, 1024 );
+        ( my $line = peek( $buf, 1024 ) ) =~ s/\0.*//s;
+        push @lines, $line;
+    }
     while ( fb_interpret( $buf, 1024, $pv ) > 0 ) {
         my $line = peek( $buf, 1024 );
         $line =~ s/\0.*//s;
         push @lines, $line;
     }
     mfree($pv);
-    my $code = isc_sqlcode($status);
     poke( $buf, "\0" x 8 );
     fb_sqlstate( $buf, $status );
     ( my $state = peek( $buf, 6 ) ) =~ s/\0.*//s;
@@ -2295,7 +2366,8 @@ C<get_info>, C<last_insert_id>, C<RETURNING>, and the methods
 C<fb_database_info>, C<fb_tx_info>, C<fb_set_tx_param>,
 C<fb_prepare_transaction>, C<fb_cancel>, C<fb_drop_database>, C<fb_plan>,
 C<fb_statement_info> and C<cancel>. Only the name of the driver in the DSN
-changes. The class methods C<create_database>, C<gfix>, C<fb_api_ver>,
+changes. The class methods C<create_database>, C<gfix>, C<service> (the
+services API, L<DBD::Firebird::Service>), C<fb_api_ver>,
 C<client_version>, C<client_major_version> and C<client_minor_version> are
 there too, as in C<< DBD::FirebirdFFI->create_database( { ... } ) >>.
 
@@ -2314,8 +2386,6 @@ or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 =over 4
 
 =item * events (C<fb_init_event>, C<fb_wait_event>, ...)
-
-=item * the services API (L<DBD::Firebird::Service>)
 
 =item * scrollable cursors (C<fb_scrollable>) and BLOB streaming
 (C<fb_blob_stream>, C<fb_blob_open>): asking for them is an error
