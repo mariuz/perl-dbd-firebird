@@ -1,0 +1,188 @@
+#!perl
+#
+#   DBD::FirebirdFFI: events. fb_wait_event, and callbacks, which run in
+#   Perl's own thread (by a signal), where the platform has them.
+#
+
+use strict;
+use warnings;
+
+use Test::More;
+use DBI;
+
+use lib 't', '.';
+
+use TestFirebird;
+my $T = TestFirebird->new;
+
+plan skip_all => 'FFI::Platypus is not installed'
+  unless eval { require FFI::Platypus; FFI::Platypus->VERSION('1.00'); 1 };
+
+my ( $other, $error_str ) =
+  $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+plan skip_all => "no connection: $error_str" if $error_str;
+
+eval { DBI->install_driver('FirebirdFFI'); 1 }
+  or plan skip_all => "DBD::FirebirdFFI cannot load: $@";
+
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI)?:/dbi:FirebirdFFI:/i
+  or BAIL_OUT("unexpected DSN $T->{tdsn}");
+
+sub connect_ffi {
+    return DBI->connect( $dsn, $T->{user}, $T->{pass},
+        { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+}
+my $dbh = connect_ffi();
+
+# (the test database is shared with other test files: names of our own)
+my ( $one, $two ) = map { "ffi_${$}_$_" } 'one', 'two';
+sub post { $other->do("EXECUTE BLOCK AS BEGIN POST_EVENT '$_'; END") for @_ }
+
+# Perl works on, without a system call that a signal could interrupt
+sub busy_until {
+    my ( $done, $seconds ) = @_;
+    my $end = time + ( $seconds || 20 );
+    my %h;
+    while ( !$done->() && time < $end ) { $h{ $_ % 50 } = [ $_, "$_" ] for 1 .. 100 }
+    return $done->();
+}
+
+# --- waiting -----------------------------------------------------------------
+ok !eval { $dbh->func('fb_init_event'); 1 }, 'fb_init_event needs names';
+like $@, qr/Names of the events/, '... message';
+ok !eval { $dbh->func( ( map { "e$_" } 1 .. 16 ), 'fb_init_event' ); 1 }, 'at most 15';
+
+my $evh = $dbh->func( $one, $two, 'fb_init_event' );
+isa_ok $evh, 'DBD::FirebirdFFI::Event';
+post( $one, $two, $one );
+my %got;
+while ( ( $got{$one} || 0 ) < 2 || ( $got{$two} || 0 ) < 1 ) {
+    my $posted = $dbh->func( $evh, 'fb_wait_event' ) or last;
+    $got{$_} += $posted->{$_} for keys %$posted;
+}
+is_deeply \%got, { $one => 2, $two => 1 }, 'fb_wait_event counts';
+ok !eval { $dbh->func( $evh, 'fb_cancel_callback' ); 1 }, 'no callback to cancel';
+like $@, qr/No callback found/, '... message';
+
+if ( !DBD::FirebirdFFI->event_callbacks ) {
+    ok !eval { $dbh->func( $evh, sub { 1 }, 'fb_register_callback' ); 1 },
+      'callbacks are refused here';
+    like $@, qr/no event callbacks.*use fb_wait_event/, '... message';
+    undef $evh;
+    ok $dbh->disconnect, 'disconnect';
+    $other->disconnect;
+    done_testing;
+    exit;
+}
+
+# --- callbacks ---------------------------------------------------------------
+my @warnings;
+$SIG{__WARN__} = sub { push @warnings, @_ };
+
+%got = ();
+my $calls = 0;
+my $count = sub {
+    my ($posted) = @_;
+    $calls++;
+    $got{$_} += $posted->{$_} for keys %$posted;
+    return 1;
+};
+ok $dbh->func( $evh, $count, 'fb_register_callback' ), 'fb_register_callback';
+post( ($one) x 30, ($two) x 20 );
+ok busy_until( sub { ( $got{$one} || 0 ) >= 30 && ( $got{$two} || 0 ) >= 20 } ), 'called in a busy program';
+is_deeply \%got, { $one => 30, $two => 20 }, 'every event counted once';
+cmp_ok $calls, '>=', 1, "in $calls calls";
+
+# a statement of the same connection, while events come
+%got = ();
+for my $i ( 1 .. 50 ) {
+    post($one);
+    my ($n) = $dbh->selectrow_array("SELECT $i FROM RDB\$DATABASE");
+    $n == $i or fail("statement $i"), last;
+}
+ok busy_until( sub { ( $got{$one} || 0 ) >= 50 } ), 'events between statements';
+is $got{$one}, 50, 'none lost, none twice';
+
+# a forked child writes its copy of the stream when it exits
+SKIP: {
+    $other->{AutoInactiveDestroy} = $dbh->{AutoInactiveDestroy} = 1;
+    my $pid = fork;
+    skip 'no fork', 3 unless defined $pid;
+    if ( !$pid ) {
+        Test::More->builder->no_ending(1);
+        exit 0;
+    }
+    waitpid $pid, 0;
+    is $?, 0, 'a child ends';
+    %got = ();
+    $calls = 0;
+    busy_until( sub { $calls }, 1 );
+    is $calls, 0, '... which is not an event';
+    post($two);
+    ok busy_until( sub { $got{$two} } ), '... and events still come';
+}
+
+# one callback replaces the other; cancel
+my $second = 0;
+ok $dbh->func( $evh, sub { $second++; 1 }, 'fb_register_callback' ), 'another callback';
+$calls = 0;
+post($one);
+ok busy_until( sub { $second } ), 'is called';
+is $calls, 0, 'the first one is not';
+ok $dbh->func( $evh, 'fb_cancel_callback' ), 'fb_cancel_callback';
+$second = 0;
+post($one);
+busy_until( sub { $second }, 1 );
+is $second, 0, 'not called after that';
+
+# returning false ends it; a late registration gets what was posted meanwhile
+%got = ();
+my $once = 0;
+ok $dbh->func( $evh, sub { $once++; 0 }, 'fb_register_callback' ), 'a callback that returns false';
+ok busy_until( sub { $once } ), 'called for the event posted before';
+post($one);
+busy_until( sub { $once > 1 }, 1 );
+is $once, 1, 'called once';
+ok $dbh->func( $evh, 'fb_cancel_callback' ), 'cancel it';
+
+# errors in a callback
+my $in_callback;
+ok $dbh->func( $evh,
+    sub { eval { $dbh->func( $evh, 'fb_cancel_callback' ) }; $in_callback = $@; die "oops\n" },
+    'fb_register_callback' ), 'a callback that dies';
+post($one);
+ok busy_until( sub { @warnings } ), 'warns';
+like $in_callback, qr/inside a callback/, 'fb_cancel_callback inside a callback';
+is scalar @warnings, 1, 'one warning';
+like $warnings[0], qr/callback died: oops/, '... message';
+@warnings = ();
+
+# --- the end of the handle, and of the connection ------------------------------
+# (an event posted before may still call it until then)
+$dbh->func( $evh, $count, 'fb_register_callback' );
+undef $evh;
+$calls = 0;
+post($one);
+busy_until( sub { $calls }, 1 );
+is $calls, 0, 'no callback once the event handle is gone';
+
+my $dbh2 = connect_ffi();
+my $ev2 = $dbh2->func( $one, 'fb_init_event' );
+$dbh2->func( $ev2, $count, 'fb_register_callback' );
+ok !eval { $dbh->func( $ev2, 'fb_wait_event' ); 1 }, 'the handle of another connection';
+ok $dbh2->disconnect, 'disconnect with a callback registered';
+$calls = 0;
+post($one);
+busy_until( sub { $calls }, 1 );
+is $calls, 0, 'no callback after that';
+undef $ev2;
+
+is_deeply \@warnings, [], 'no warnings';
+ok $dbh->disconnect, 'disconnect';
+
+# left registered when the program ends
+my $dbh3 = connect_ffi();
+our $ev3 = $dbh3->func( $one, 'fb_init_event' );
+ok $dbh3->func( $ev3, $count, 'fb_register_callback' ), 'one is left when the program ends';
+$other->disconnect;
+done_testing;

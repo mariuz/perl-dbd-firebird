@@ -120,6 +120,9 @@ sub _with_attachment {
     return;
 }
 
+# whether fb_register_callback works with this Perl
+sub event_callbacks { return DBD::FirebirdFFI::Event::_has_callbacks() }
+
 # a connection to the services manager: backup, restore, maintenance, trace
 sub service {
     my ( $class, $params ) = @_;
@@ -342,6 +345,9 @@ my %FUNCS = (
                 sint32 opaque opaque)] ],
     isc_put_slice               => [ [qw(opaque opaque opaque opaque sint16 opaque sint16 opaque
                 sint32 opaque)] ],
+    isc_wait_for_event          => [ [qw(opaque opaque uint16 opaque opaque)] ],
+    isc_que_events              => [ [qw(opaque opaque opaque uint16 opaque opaque opaque)] ],
+    isc_cancel_events           => [ [qw(opaque opaque opaque)] ],
     isc_commit_retaining        => [ [qw(opaque opaque)] ],
     isc_rollback_retaining      => [ [qw(opaque opaque)] ],
     isc_prepare_transaction     => [ [qw(opaque opaque)] ],
@@ -1188,6 +1194,7 @@ sub fb_cancel { return _cancel( $_[0], $_[0] ) }
 sub fb_drop_database {
     my ($dbh) = @_;
     return 0 unless $dbh->{fbffi_db};
+    $_->_disconnected for grep { defined } values %{ $dbh->{fbffi_events} || {} };
     $dbh->STORE( Active => 0 );
     _end_tx( $dbh, $dbh, 0, 1 ) or return 0;
     for my $sth ( grep { defined } values %{ $dbh->{fbffi_sths} } ) {
@@ -1204,7 +1211,47 @@ sub fb_drop_database {
 # a new BLOB, to write piece by piece and bind as a value
 sub fb_blob_create { return DBD::FirebirdFFI::Blob->_create( $_[0] ) }
 
+# events: wait for them, or have a callback called
+sub fb_init_event {
+    my ( $dbh, @names ) = @_;
+    return $dbh->set_err( 2, 'The database handle is not connected', 'HY000' )
+        unless $dbh->{fbffi_db};
+    return DBD::FirebirdFFI::Event->_new( $dbh, @names );
+}
+
+# an event handle of this connection
+sub _event {
+    my ( $dbh, $event ) = @_;
+    Carp::croak('Not a DBD::FirebirdFFI::Event object')
+        unless Scalar::Util::blessed($event) && $event->isa('DBD::FirebirdFFI::Event');
+    return $event if $dbh->{fbffi_db} && $event->{dbh} && $event->_mine
+        && Scalar::Util::refaddr( $event->{dbh} ) == Scalar::Util::refaddr($dbh);
+    return $dbh->set_err( 2, 'The event handle belongs to another or a closed connection', 'HY000' );
+}
+
+sub fb_wait_event {
+    my ( $dbh, $event ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_wait || _error( $dbh, $event->{status} );
+}
+
+sub fb_register_callback {
+    my ( $dbh, $event, $code ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_register( $dbh, $code );
+}
+
+sub fb_cancel_callback {
+    my ( $dbh, $event ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_cancel($dbh);
+}
+
 # the old names
+*ib_init_event        = \&fb_init_event;
+*ib_wait_event        = \&fb_wait_event;
+*ib_register_callback = \&fb_register_callback;
+*ib_cancel_callback   = \&fb_cancel_callback;
 *ib_blob_create   = \&fb_blob_create;
 *ib_database_info = \&fb_database_info;
 *ib_tx_info       = \&fb_tx_info;
@@ -1237,6 +1284,7 @@ sub disconnect {
     my ($dbh) = @_;
     return 1 unless $dbh->{fbffi_db};
     local $SIG{PIPE} = 'IGNORE';    # as in ping
+    $_->_disconnected for grep { defined } values %{ $dbh->{fbffi_events} || {} };
     $dbh->STORE( Active => 0 );
     _end_tx( $dbh, $dbh, 0, 1 );    # as the XS driver: roll back
     for my $sth ( values %{ $dbh->{fbffi_sths} } ) {
@@ -1620,6 +1668,317 @@ sub DESTROY {
     local $@;
     _quiet( $dbh, sub { $self->_close( $dbh, $dbh, 1 ) } );
     return;
+}
+
+# ----------------------------------------------------------------------
+
+# An event handle, as DBD::Firebird::Event of the XS driver, from
+# $dbh->func( @names, 'fb_init_event' ).
+#
+# Firebird calls the function given to isc_que_events from a thread of its
+# own, where no Perl code can run. So that function is the C library's
+# fflush(), for a stream with one byte waiting in it: this writes the byte to
+# a pipe, which sends SIGIO, and Perl runs the handler of a signal in its own
+# thread, between two operations. The handler gets the counts and calls the
+# callback.
+
+package DBD::FirebirdFFI::Event;
+
+use strict;
+use warnings;
+use Config ();
+use Fcntl ();
+
+use constant MAX_EVENTS => 15;
+
+my %ACTIVE;       # the handles with a callback queued, by address (weak)
+my @RETIRED;      # channels not in use: [ time, channel ]
+my $FFLUSH;       # its address
+my $PREVIOUS;     # the program's own handler of SIGIO
+my $INSTALLED;    # ours
+
+# A new thread and a forked child have a copy of an event handle, which is
+# not theirs to use or to free. (No CLONE_SKIP: Perl panics on the weak
+# references to an object that was not cloned.)
+sub CLONE { %ACTIVE = (); @RETIRED = (); $INSTALLED = undef }
+sub _tid { return $INC{'threads.pm'} ? threads->tid : 0 }
+sub _mine { return $_[0]{pid} == $$ && $_[0]{tid} == _tid() }
+
+# Whether callbacks are possible. The signal must not be handled in the
+# thread of Firebird, where a Perl with threads crashes: Linux can send it to
+# one thread. Windows has no such signal.
+sub _has_callbacks {
+    return $^O eq 'linux' || ( $^O ne 'MSWin32' && $^O ne 'cygwin' && !$Config::Config{useithreads} )
+        ? 1 : 0;
+}
+
+sub _new {
+    my ( $class, $dbh, @names ) = @_;
+    Carp::croak('Names of the events in interest are not specified') unless @names;
+    Carp::croak('Max number of events exceeded.') if @names > MAX_EVENTS;
+
+    # the event block: version 1, then each name with its count
+    my $epb = chr 1;
+    for (@names) {
+        my $name = defined $_ ? "$_" : '';
+        utf8::encode($name) if utf8::is_utf8($name);
+        $name =~ s/ +\z//;
+        Carp::croak('The name of an event is too long') if length $name > 255;
+        $epb .= pack( 'C/a* V', $name, 0 );
+    }
+    my $self = bless {
+        dbh    => $dbh,
+        pid    => $$,
+        tid    => _tid(),
+        names  => [ map { defined $_ ? "$_" : '' } @names ],
+        size   => length $epb,
+        status => DBD::FirebirdFFI::API::alloc($DBD::FirebirdFFI::API::STATUS_LEN),
+        events => DBD::FirebirdFFI::API::alloc( length $epb ),
+        result => DBD::FirebirdFFI::API::alloc( length $epb ),
+        id     => DBD::FirebirdFFI::API::alloc(4),
+    }, $class;
+    Scalar::Util::weaken( $self->{dbh} );
+    DBD::FirebirdFFI::API::poke( $self->{events}, $epb );
+
+    # the server answers the first wait at once, with the counts so far
+    $self->_wait or return DBD::FirebirdFFI::db::_error( $dbh, $self->{status} );
+    $dbh->{fbffi_events}{ Scalar::Util::refaddr($self) } = $self;
+    Scalar::Util::weaken( $dbh->{fbffi_events}{ Scalar::Util::refaddr($self) } );
+    return $self;
+}
+
+# wait for the events; returns { name => times posted since the last time }
+sub _wait {
+    my ($self) = @_;
+    my $dbh = $self->{dbh};
+    local $SIG{PIPE} = 'IGNORE';    # as in ping
+    return if DBD::FirebirdFFI::API::isc_wait_for_event( $self->{status}, $dbh->{fbffi_db},
+        $self->{size}, $self->{events}, $self->{result} );
+    my $new = DBD::FirebirdFFI::API::peek( $self->{result}, $self->{size} );
+    my @old = $self->_counts( DBD::FirebirdFFI::API::peek( $self->{events}, $self->{size} ) );
+    my @now = $self->_counts($new);
+    DBD::FirebirdFFI::API::poke( $self->{events}, $new );
+    my %posted;
+    for my $i ( 0 .. $#now ) {
+        my $n = ( $now[$i] - $old[$i] ) & 0xffffffff;
+        $posted{ $self->{names}[$i] } = $n if $n;
+    }
+    return \%posted;
+}
+
+sub _counts {
+    my ( $self, $epb ) = @_;
+    my @fields = unpack 'x (C/a* V)*', $epb;
+    return @fields[ grep { $_ % 2 } 0 .. $#fields ];
+}
+
+# ---- callbacks
+
+sub _libc {
+    return if $FFLUSH;
+    my $libc = FFI::Platypus->new( api => 2, lib => [undef] );
+    no strict 'refs';
+    *{'_fdopen'} = $libc->function( fdopen => [ 'int', 'string' ] => 'opaque' )->sub_ref;
+    *{'_fputc'}  = $libc->function( fputc  => [ 'int', 'opaque' ] => 'int' )->sub_ref;
+    *{'_fflush'} = $libc->function( fflush => ['opaque'] => 'int' )->sub_ref;
+    *{'_gettid'} = $libc->function( gettid => [] => 'int' )->sub_ref
+        if $^O eq 'linux' && $libc->find_symbol('gettid');
+    $FFLUSH = $libc->find_symbol('fflush');
+    return;
+}
+
+# a pipe that sends SIGIO, with a C stream to write to it
+sub _channel {
+    _libc();
+
+    # Firebird may still call fflush() for a short time after its event was
+    # cancelled: never close a stream, and use it again only later
+    return ( shift @RETIRED )->[1] if @RETIRED && $RETIRED[0][0] + 10 < time;
+
+    pipe( my $r, my $w ) or return;
+    $r->blocking(0);
+    my $stream = _fdopen( fileno $w, 'w' ) or return;
+    return { pid => $$, read => $r, write => $w, stream => $stream };
+}
+
+sub _async {
+    my ( $channel, $on ) = @_;
+    my $r = $channel->{read};
+    my $flags = fcntl( $r, Fcntl::F_GETFL(), 0 ) or return 0;
+    $flags = $on ? $flags | Fcntl::O_ASYNC() : $flags & ~Fcntl::O_ASYNC();
+    if ($on) {
+        if ( $^O eq 'linux' ) {    # F_SETOWN_EX, { F_OWNER_TID, thread id }
+            my $tid = defined &_gettid ? _gettid()
+                : $INC{'threads.pm'} && _tid() ? return 0 : $$;
+            my $owner = pack 'i i', 0, $tid;
+            fcntl( $r, 15, $owner ) or return 0;
+        }
+        else {                     # (+ 0: fcntl takes $$ for a string)
+            fcntl( $r, Fcntl::F_SETOWN(), $$ + 0 ) or return 0;
+        }
+    }
+    return fcntl( $r, Fcntl::F_SETFL(), $flags ) ? 1 : 0;
+}
+
+# the bytes in the pipe
+sub _drain {
+    my ($channel) = @_;
+    my $n = sysread( $channel->{read}, my $bytes, 64 );
+    return $n || 0;
+}
+
+sub _on_signal {
+    my $ours;
+    for my $self ( grep { defined } values %ACTIVE ) {
+        $ours = 1 if $self->_wake;
+    }
+    $PREVIOUS->(@_) if !$ours && ref $PREVIOUS eq 'CODE';
+    return;
+}
+
+sub _install {
+    my $now = $SIG{IO};
+    return if $INSTALLED && ref $now && $now == $INSTALLED;
+    $PREVIOUS  = $now;
+    $INSTALLED = \&_on_signal;
+    $SIG{IO}   = $INSTALLED;    # (and stays: without one SIGIO ends the program)
+    return;
+}
+
+sub _register {
+    my ( $self, $dbh, $code ) = @_;
+    return $dbh->set_err( 2, 'fb_register_callback: DBD::FirebirdFFI has no event callbacks '
+            . "with this Perl on $^O; use fb_wait_event", 'HY000' )
+        unless _has_callbacks();
+    if ( $self->{callback} ) { $self->_cancel($dbh) or return }
+
+    _install();
+    $self->_open_channel
+        or return $dbh->set_err( 2, "fb_register_callback: no signal from a pipe: $!", 'HY000' );
+    $self->{callback} = $code;
+    return 1 if $self->_queue;
+    $self->_stop;
+    delete $self->{callback};
+    return DBD::FirebirdFFI::db::_error( $dbh, $self->{status} );
+}
+
+sub _open_channel {
+    my ($self) = @_;
+    my $channel = _channel() or return 0;
+    _async( $channel, 1 ) or return 0;
+    $self->{channel} = $channel;
+    return 1;
+}
+
+# have Firebird call fflush() at the next event
+sub _queue {
+    my ($self) = @_;
+    my $addr = Scalar::Util::refaddr($self);
+    $ACTIVE{$addr} = $self;
+    Scalar::Util::weaken( $ACTIVE{$addr} );
+    my $stream = $self->{channel}{stream};
+    _fputc( 1, $stream );
+    local $SIG{PIPE} = 'IGNORE';
+    return !DBD::FirebirdFFI::API::isc_que_events( $self->{status}, $self->{dbh}{fbffi_db},
+        $self->{id}, $self->{size}, $self->{events}, $FFLUSH, $stream );
+}
+
+# Cancel it. Firebird calls fflush() for that too: the signal ends first.
+sub _dequeue {
+    my ($self) = @_;
+    return 1 unless $self->{channel};
+    $self->_stop;
+    my $dbh = $self->{dbh};
+    return 1 unless $dbh && $dbh->{fbffi_db};
+    local $SIG{PIPE} = 'IGNORE';
+    return !DBD::FirebirdFFI::API::isc_cancel_events( $self->{status}, $dbh->{fbffi_db},
+        $self->{id} );
+}
+
+# no more callbacks: leave nothing that sends a signal
+sub _stop {
+    my ($self) = @_;
+    delete $ACTIVE{ Scalar::Util::refaddr($self) };
+    my $channel = delete $self->{channel} or return;
+    _async( $channel, 0 );
+    _fflush( $channel->{stream} );
+    _drain($channel);
+    push @RETIRED, [ time, $channel ];
+    return;
+}
+
+# the signal came: if it is for this handle call the callback
+sub _wake {
+    my ($self) = @_;
+    my $channel = $self->{channel};
+    return 0 if !$channel || !$self->{callback} || !$self->_mine || $self->{running};
+    _drain($channel) or return 0;
+
+    # The byte is still in the stream? Then it was not Firebird: a forked
+    # child writes its copy of the stream when it exits. Start again, with
+    # another stream.
+    _fflush( $channel->{stream} );
+    if ( _drain($channel) ) {
+        $self->_dequeue;
+        $self->_open_channel && $self->_queue or $self->_lost;
+        return 1;
+    }
+
+    my $posted = $self->_wait;    # (at once: they were posted)
+    if ( !$posted ) { $self->_lost; return 1 }
+    if (%$posted) {
+        my $callback = $self->{callback};
+        my $go_on;
+        {
+            local $self->{running} = 1;
+            local $@;
+            eval { $go_on = $callback->($posted); 1 }
+                or warn "DBD::FirebirdFFI: the event callback died: $@";
+        }
+        if ( !$go_on ) { $self->_stop; return 1 }
+    }
+    $self->_queue or $self->_lost;
+    return 1;
+}
+
+sub _lost {
+    my ($self) = @_;
+    my ($msg) = DBD::FirebirdFFI::API::status_error( $self->{status} );
+    $self->_stop;
+    warn "DBD::FirebirdFFI: no more event callbacks: $msg\n";
+    return;
+}
+
+sub _cancel {
+    my ( $self, $dbh ) = @_;
+    Carp::croak(q{Can't be called from inside a callback}) if $self->{running};
+    Carp::croak('No callback found for this event handle. Have you called fb_register_callback?')
+        unless $self->{callback};
+    delete $self->{callback};
+    return $self->_dequeue ? 1 : DBD::FirebirdFFI::db::_error( $dbh, $self->{status} );
+}
+
+# the connection ends
+sub _disconnected {
+    my ($self) = @_;
+    $self->_dequeue if $self->_mine;
+    delete $self->{callback};
+    return;
+}
+
+sub DESTROY {
+    my ($self) = @_;
+    local $@;
+    return unless $self->_mine;
+    $self->_dequeue;
+    delete $self->{dbh}{fbffi_events}{ Scalar::Util::refaddr($self) } if $self->{dbh};
+    DBD::FirebirdFFI::API::mfree( delete $self->{$_} ) for qw(status events result id);
+    return;
+}
+
+# no signal while Perl ends
+END {
+    $_->_dequeue for grep { defined && $_->_mine } values %ACTIVE;
 }
 
 # ----------------------------------------------------------------------
@@ -3018,13 +3377,29 @@ or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 
 =over 4
 
-=item * events (C<fb_init_event>, C<fb_wait_event>, ...)
-
 =item * scrollable cursors (C<fb_scrollable>): asking for one is an error
 
 =item * C<execute_array> in batches: it works, one row at a time
 
 =back
+
+=head2 Events
+
+L<DBD::Firebird/EVENT ALERT SUPPORT> works, with event handles of the class
+C<DBD::FirebirdFFI::Event>. C<fb_wait_event> works everywhere.
+
+C<fb_register_callback> works on Linux, and on other Unix systems with a Perl
+built without threads; not on Windows, where it is an error.
+C<< DBD::FirebirdFFI->event_callbacks >> is true where it works.
+
+A callback runs in the thread of the program, between two Perl operations,
+and not in a thread of Firebird as with the XS driver. It comes with the
+signal C<SIGIO>: the driver sets C<$SIG{IO}> (a handler set before is still
+called for other signals) and the program must not change it after that. A
+long call, such as a query, ends before the callback runs, and C<sleep> ends
+early. A callback may run in the middle of a method of a database handle: do
+not use the same connection in it. If it dies, that is a warning and it is
+not called again.
 
 =head2 Differences
 
