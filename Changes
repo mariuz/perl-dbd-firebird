@@ -1,4 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
+1.75 [unreleased]
+ * DBD::FirebirdFFI reads and writes ARRAY columns as nested array
+   references, as the XS driver does
+
 1.74 [2026-12-18]
  * DBD::FirebirdFFI has the services API: DBD::FirebirdFFI->service gives
    the same DBD::Firebird::Service object as the XS driver (backup, restore,
