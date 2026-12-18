@@ -148,6 +148,21 @@ sub connect_to_database {
 
 True when the tests run through DBD::FirebirdFFI.
 
+=head2 event_callbacks
+
+  plan skip_all => '...' unless $T->event_callbacks;
+
+False when the driver under test has no event callbacks on this platform.
+
+=cut
+
+sub event_callbacks {
+    my $self = shift;
+    return 1 unless $self->is_ffi;
+    require DBD::FirebirdFFI;
+    return DBD::FirebirdFFI->event_callbacks;
+}
+
 =head2 needs_xs
 
   $T->needs_xs('events');

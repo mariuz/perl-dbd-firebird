@@ -85,6 +85,7 @@ t/dbi-schemas.t
 t/dbi-table_info.t
 t/dbi-tables.t
 t/ffi-basic.t
+t/ffi-events.t
 t/rt101393.t
 t/services-backup.t
 t/services-maintenance.t

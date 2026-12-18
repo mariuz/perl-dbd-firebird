@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+1.76 [unreleased]
+ * DBD::FirebirdFFI has events: fb_init_event and fb_wait_event, and where
+   it is possible fb_register_callback and fb_cancel_callback (Linux; other
+   Unix systems with a Perl without threads). Its callbacks run in the
+   program's own thread, by the signal SIGIO
+
 1.75 [2026-12-18]
  * DBD::FirebirdFFI reads and writes ARRAY columns as nested array
    references, as the XS driver does
