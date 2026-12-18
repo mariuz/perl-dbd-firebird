@@ -15,7 +15,7 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs_xs('BLOB streaming');
+my $class = $T->dbd . '::Blob';
 
 my ( $dbh, $error_str ) = $T->connect_to_database(
     {   RaiseError     => 1,
@@ -68,7 +68,7 @@ sub in_transaction {
 # --- writing --------------------------------------------------------------
 {
     my $w = $dbh->func('fb_blob_create');
-    isa_ok $w, 'DBD::Firebird::Blob', 'fb_blob_create';
+    isa_ok $w, $class, 'fb_blob_create';
     ok $w->is_writer, 'a writer';
     for ( my $i = 0; $i < length $binary; $i += 70_000 ) {
         $w->write( substr( $binary, $i, 70_000 ) );
@@ -83,7 +83,7 @@ sub in_transaction {
     ok !in_transaction(), 'AutoCommit ends the transaction';
 
     eval { $w->write('more') };
-    like $@, qr/DBD::Firebird::Blob::write failed: The BLOB is closed/,
+    like $@, qr/${class}::write failed: The BLOB is closed/,
       'binding closed the writer';
 
     local $dbh->{LongReadLen} = 10_000_000;
@@ -104,7 +104,7 @@ sub in_transaction {
 
     my $row = $sth->fetchrow_arrayref;
     my ( $b, $t ) = @$row[ 1, 2 ];
-    isa_ok $b, 'DBD::Firebird::Blob', 'BLOB column';
+    isa_ok $b, $class, 'BLOB column';
     ok !$b->is_writer, 'a reader';
     is $b->subtype, 0, 'binary subtype';
     is $t->subtype, 1, 'text subtype';
@@ -186,7 +186,7 @@ sub in_transaction {
     is length $b->read(10), 10, 'read in a transaction';
     $dbh->commit;
     eval { $b->read(10) };
-    like $@, qr/^DBD::Firebird::Blob::read failed: The BLOB's transaction has ended/,
+    like $@, qr/^${class}::read failed: The BLOB's transaction has ended/,
       'read after commit dies under RaiseError';
 
     {
@@ -197,7 +197,7 @@ sub in_transaction {
         is $b->read(10), undef, 'undef without RaiseError';
         ok $dbh->err, 'err set';
         like $dbh->errstr, qr/transaction has ended/, 'errstr';
-        like $warn[0], qr/DBD::Firebird::Blob::read failed/, 'PrintError warns';
+        like $warn[0], qr/${class}::read failed/, 'PrintError warns';
     }
 
     my $w = $dbh->func('fb_blob_create');
