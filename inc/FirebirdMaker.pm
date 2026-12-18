@@ -241,7 +241,7 @@ sub write_ffi_makefile {
     print "Installing only DBD::FirebirdFFI, the driver through FFI::Platypus\n";
 
     my @modules = map { "lib/DBD/$_" } 'FirebirdFFI.pm',
-      map { "Firebird/$_.pm" } qw(Common GetInfo TypeInfo TableInfo
+      map { "Firebird/$_.pm" } qw(Common GetInfo Service TypeInfo TableInfo
       TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60);
 
     # not the tests of the embedded driver and of loading DBD::Firebird

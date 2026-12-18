@@ -184,7 +184,7 @@ sub new
     return $self;
 }
 
-# an XS function of the driver (DBD::Firebird or DBD::FirebirdEmbedded)
+# a function of the driver (DBD::Firebird, DBD::FirebirdEmbedded, DBD::FirebirdFFI)
 sub _call
 {
     my ( $self, $function, @args ) = @_;

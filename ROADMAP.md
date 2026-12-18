@@ -158,8 +158,8 @@ the client library but no C compiler and no Firebird headers:
       `dbi:FirebirdFFI:`, sharing the Perl side (attributes, catalog
       methods, `fb_*` methods) with the XS driver: 1.73,
       `DBD::Firebird::Common`
-- [ ] The rest of the XS driver: events, the services API, ARRAY columns,
-      BLOB streaming
+- [x] The services API: 1.74, `DBD::FirebirdFFI->service`
+- [ ] The rest of the XS driver: events, ARRAY columns, BLOB streaming
 - [ ] Reach the OO API (section 7) through its C interface (`IMaster`
       and friends as function tables), which FFI can call without C++
 - [x] `Makefile.PL`: when no compiler is found but the client library is,
