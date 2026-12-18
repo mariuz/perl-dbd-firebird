@@ -16,6 +16,7 @@ plan skip_all => 'DBD_FIREBIRD_TEST_SKIP_EVENTS_FORK found in the environment'
 
 use TestFirebird;
 my $T = TestFirebird->new;
+$T->needs_xs('events');
 
 if ( eval{$T->is_embedded} ) {
     require DBD::FirebirdEmbedded;

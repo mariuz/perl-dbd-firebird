@@ -102,6 +102,13 @@ jobs:
     - name: Test
       run: make test TEST_VERBOSE=1
 
+    # the same tests through DBD::FirebirdFFI (not those of the embedded
+    # driver, which it does not change)
+    - name: Test the FFI backend
+      env:
+        DBD_FIREBIRD_TEST_FFI: 1
+      run: make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
     - name: Check distribution
       if: matrix.perl == '5.40' && matrix.firebird == '5'
       run: |
