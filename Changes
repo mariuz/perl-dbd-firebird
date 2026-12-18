@@ -7,6 +7,10 @@ Revision history for Perl extension DBD::Firebird.
    fb_tx_info, fb_set_tx_param, fb_prepare_transaction, fb_cancel,
    fb_drop_database, fb_plan and fb_statement_info. Not there: events, the
    services API, scrollable cursors, batches, ARRAY columns, BLOB streaming
+ * perl Makefile.PL --ffi installs only DBD::FirebirdFFI, without a C
+   compiler and the Firebird headers. Makefile.PL offers it when one of them
+   is missing. DBD::FirebirdFFI has the class methods create_database, gfix,
+   client_version and fb_api_ver
  * The test suite runs through DBD::FirebirdFFI with the environment
    variable DBD_FIREBIRD_TEST_FFI=1, also in CI
 

@@ -35,7 +35,7 @@ else {
 
     if ($ver =~ /^(\d+)\.(\d+)$/) {
         $boolean_support =
-            ($1 >= 3 and DBD::Firebird->client_major_version >= 3);
+            ($1 >= 3 and $T->dbd->client_major_version >= 3);
     }
     else {
         diag "Unable to determine Firebird version from '$orig_ver'";

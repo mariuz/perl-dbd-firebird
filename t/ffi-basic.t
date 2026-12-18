@@ -28,7 +28,7 @@ eval { DBI->install_driver('FirebirdFFI'); 1 }
 
 # the test database, as for the XS driver, with UTF8 (in t/embed-ffi-basic.t
 # a database file opened by the engine in the process: no host)
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded)?:/dbi:FirebirdFFI:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI)?:/dbi:FirebirdFFI:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 $dsn =~ s/;?ib_charset=[^;]*//i;
 $dsn .= ';ib_charset=UTF8';
@@ -37,6 +37,14 @@ my $dbh = DBI->connect( $dsn, $T->{user}, $T->{pass},
     { RaiseError => 1, PrintError => 0, AutoCommit => 1, ib_enable_utf8 => 1 } );
 ok $dbh, 'connect';
 like( DBD::FirebirdFFI::API::client_version(), qr/^\d+\.\d+$/, 'client version' );
+like( DBD::FirebirdFFI->client_version, qr/Firebird \d+\.\d+/, 'client_version' );
+cmp_ok( DBD::FirebirdFFI->fb_api_ver, '>=', 25, 'fb_api_ver' );
+cmp_ok( DBD::FirebirdFFI->client_major_version, '>=', 6, 'client_major_version' );
+ok !eval { DBD::FirebirdFFI->create_database( {} ); 1 }, 'create_database needs a db_path';
+like $@, qr/'db_path' not supplied/, '... and says so';
+ok !eval { DBD::FirebirdFFI->gfix( { db_path => '/no/such/file.fdb', buffers => 100 } ); 1 },
+  'gfix croaks on an error';
+like $@, qr/^gfix: \S/, '... with the message of the server';
 ok $dbh->ping, 'ping';
 
 my ($engine) = $dbh->selectrow_array(

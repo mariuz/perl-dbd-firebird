@@ -60,6 +60,16 @@ DBD::Firebird is an XS module. Building it needs:
 - A C compiler
 - The Firebird client library (`libfbclient`) and its headers (`ibase.h`)
 
+Without a compiler or the headers, install only
+`DBD::FirebirdFFI` (DSN `dbi:FirebirdFFI:`). It needs the client
+library, Perl 5.10 or newer and FFI::Platypus:
+
+```sh
+cpanm --configure-args=--ffi DBD::Firebird
+# or in a source checkout
+perl Makefile.PL --ffi
+```
+
 ### Linux
 
 | Distribution | Packages |

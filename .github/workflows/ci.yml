@@ -115,6 +115,18 @@ jobs:
         make distcheck
         make dist
 
+    # from the distribution, with a compiler that does not exist
+    - name: Install only DBD::FirebirdFFI
+      if: matrix.perl == '5.40' && matrix.firebird == '5'
+      run: |
+        mkdir "$RUNNER_TEMP/ffi"
+        tar -xzf DBD-Firebird-*.tar.gz -C "$RUNNER_TEMP/ffi" --strip-components=1
+        cd "$RUNNER_TEMP/ffi"
+        perl Makefile.PL --ffi CC=no-cc LD=no-ld
+        make
+        test ! -e blib/lib/DBD/Firebird.pm
+        make test
+
     - name: Show Firebird log on failure
       if: failure()
       run: |
@@ -199,6 +211,14 @@ jobs:
 
     - name: Test
       run: gmake test TEST_VERBOSE=1
+
+    - name: Install only DBD::FirebirdFFI
+      shell: bash
+      run: |
+        gmake realclean > /dev/null
+        perl Makefile.PL --ffi
+        gmake
+        gmake test
 
     - name: Show Firebird log on failure
       if: failure()
@@ -288,6 +308,13 @@ jobs:
       # Not the embedded tests: the engine of the Firebird macOS package
       # does not find an ICU library (see README.md)
       run: make test TEST_VERBOSE=1 TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
+    - name: Install only DBD::FirebirdFFI
+      run: |
+        make realclean > /dev/null
+        perl Makefile.PL --ffi
+        make
+        make test
 
     - name: Show Firebird log on failure
       if: failure()

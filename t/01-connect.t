@@ -32,5 +32,6 @@ ok($dbh, 'Connected to the database');
 
 ok( $dbh->disconnect );
 
-dies_ok { DBI->connect('dbi:Firebird:db=dummy;timeout=-2') }
+( my $driver = $T->dbd ) =~ s/^DBD:://;
+dies_ok { DBI->connect("dbi:$driver:db=dummy;timeout=-2") }
 "die on invalid timeout";
