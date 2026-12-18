@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.77 [unreleased]
+1.77 [2026-12-19]
  * DBD::FirebirdFFI has scrollable cursors (fb_scrollable, fb_scroll), through
    the object-oriented API of a Firebird 4.0 or later client library
  * Fix "? IS NULL" with a value: it was true with fb_scrollable (since 1.68)
