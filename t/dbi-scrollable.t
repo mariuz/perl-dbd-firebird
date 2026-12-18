@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs_xs('scrollable cursors');
 
 my ( $dbh, $error_str ) =
   $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
@@ -159,7 +158,69 @@ $sth->execute;
 is scroll('last'), 11, 'AutoCommit off: the uncommitted row';
 $sth->finish;
 $dbh->rollback;
-$dbh->{AutoCommit} = 1;
+
+# two at a time; they can be executed again after commit, which closes them
+{
+    my @two = map { $dbh->prepare( "SELECT id FROM $table ORDER BY id $_", { fb_scrollable => 1 } ) }
+      'ASC', 'DESC';
+    $_->execute for @two;
+    is_deeply [ map { id_of( $_->func( 'last', 'fb_scroll' ) ) } @two, @two ], [ 10, 1, 10, 1 ],
+      'two cursors';
+    $dbh->commit;
+    $two[0]->execute;
+    is id_of( $two[0]->func( 'last', 'fb_scroll' ) ), 10, 'execute after commit';
+    $two[0]->finish;
+    $dbh->commit;
+    $dbh->{AutoCommit} = 1;
+}
+
+# every type of column, and of parameter, as a plain cursor has them
+{
+    my $all = q{SELECT id, CAST(id AS SMALLINT), CAST(id AS BIGINT) * 10000000000,
+        CAST(id AS NUMERIC(9,2)) / 4, CAST(-id AS NUMERIC(18,4)), CAST(id AS NUMERIC(38,3)),
+        CAST(id AS DECFLOAT(16)) / 8, CAST(id AS DECFLOAT(34)) / 8,
+        CAST(id AS FLOAT) / 4, CAST(id AS DOUBLE PRECISION) / 8, id > 5,
+        CAST(name AS CHAR(12)), name, '', d, CAST('12:34:56.7890' AS TIME),
+        CAST('2026-02-03 04:05:06.7000' AS TIMESTAMP),
+        CAST('12:34:56 +02:00' AS TIME WITH TIME ZONE),
+        CAST('2026-02-03 04:05:06 +02:00' AS TIMESTAMP WITH TIME ZONE),
+        memo, CAST(NULL AS INTEGER) FROM } . $table . q{
+        WHERE id < CAST(? AS NUMERIC(9,2)) AND name >= ? AND name <> CAST(? AS VARCHAR(10))
+        AND d < ? AND (id > ? OR ? IS NULL) AND CAST(? AS BOOLEAN) ORDER BY id};
+    my @values = ( '9.50', 'row', '', '2026-01-09', 2, 1, 1 );
+    my @rows;
+    for my $scrollable ( 0, 1 ) {
+        my $s = $dbh->prepare( $all, { fb_scrollable => $scrollable } );
+        $s->execute(@values);
+        push @rows, $s->fetchall_arrayref;
+        $s->finish;
+    }
+    is_deeply [ map { $_->[0] } @{ $rows[0] } ], [ 3, 4, 5, 7, 8 ], 'the rows';
+    is_deeply $rows[1], $rows[0], 'the values of all types are those of a plain cursor';
+
+    my $s = $dbh->prepare( "SELECT COUNT(*) FROM $table WHERE CAST(? AS INTEGER) IS NULL",
+        { fb_scrollable => 1 } );
+    $s->execute(undef);
+    is $s->fetchrow_arrayref->[0], 10, 'a NULL parameter';
+    $s->finish;
+
+    $s = $dbh->prepare( "SELECT COUNT(*) FROM $table WHERE ? IS NULL", { fb_scrollable => 1 } );
+    for ( [ 1, 0 ], [ undef, 10 ] ) {
+        $s->execute( $_->[0] );
+        is $s->fetchrow_arrayref->[0], $_->[1],
+          '? IS NULL with ' . ( defined $_->[0] ? 'a value' : 'NULL' );
+        $s->finish;
+    }
+}
+
+# an error of the server when the cursor opens or moves
+{
+    my $s = $dbh->prepare( "SELECT 1 / (id - 5) FROM $table ORDER BY id", { fb_scrollable => 1 } );
+    ok !eval { $s->execute; $s->fetchall_arrayref; 1 }, 'a division by zero';
+    like $@, qr/divide by zero/i, '... message';
+    $s->finish;
+    is $dbh->selectrow_array("SELECT COUNT(*) FROM $table"), 10, 'the connection still works';
+}
 
 # errors
 $sth = $dbh->prepare( "SELECT id FROM $table", { fb_scrollable => 1 } );

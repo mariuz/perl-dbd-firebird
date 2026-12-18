@@ -374,7 +374,56 @@ my %FUNCS = (
 my %OPTIONAL = (
     fb_dsql_set_timeout => [ [qw(opaque opaque uint32)] ],    # Firebird 4.0
     fb_ping             => [ [qw(opaque opaque)] ],           # Firebird 2.5
+
+    # the way to the object-oriented API, Firebird 3.0 and (the others) 4.0
+    fb_get_master_interface      => [ [], 'opaque' ],
+    fb_get_statement_interface   => [ [qw(opaque opaque opaque)] ],
+    fb_get_transaction_interface => [ [qw(opaque opaque opaque)] ],
 );
+
+# The methods of the object-oriented API: [ place in the table of functions of
+# the interface (firebird/fb_c_api.h), arguments after the object, return
+# type ]. A status argument is an IStatus.
+our %METHODS = (
+    'IMaster.getStatus' => [ 0, [], 'opaque' ],
+
+    'IStatus.dispose'   => [ 0, [], 'void' ],
+    'IStatus.init'      => [ 1, [], 'void' ],
+    'IStatus.getState'  => [ 2, [], 'uint32' ],
+    'IStatus.getErrors' => [ 7, [], 'opaque' ],
+
+    'ITransaction.release' => [ 1, [], 'sint32' ],
+
+    'IStatement.release'           => [ 1, [], 'sint32' ],
+    'IStatement.getInputMetadata'  => [ 6, ['opaque'], 'opaque' ],
+    'IStatement.getOutputMetadata' => [ 7, ['opaque'], 'opaque' ],
+    'IStatement.openCursor'        =>
+        [ 9, [qw(opaque opaque opaque opaque opaque uint32)], 'opaque' ],
+
+    'IMessageMetadata.release'          => [ 1,  [], 'sint32' ],
+    'IMessageMetadata.getOffset'        => [ 13, [qw(opaque uint32)], 'uint32' ],
+    'IMessageMetadata.getNullOffset'    => [ 14, [qw(opaque uint32)], 'uint32' ],
+    'IMessageMetadata.getBuilder'       => [ 15, ['opaque'], 'opaque' ],
+    'IMessageMetadata.getMessageLength' => [ 16, ['opaque'], 'uint32' ],
+
+    'IMetadataBuilder.release'     => [ 1,  [], 'sint32' ],
+    'IMetadataBuilder.setType'     => [ 2,  [qw(opaque uint32 uint32)], 'void' ],
+    'IMetadataBuilder.setSubType'  => [ 3,  [qw(opaque uint32 sint32)], 'void' ],
+    'IMetadataBuilder.setLength'   => [ 4,  [qw(opaque uint32 uint32)], 'void' ],
+    'IMetadataBuilder.setScale'    => [ 6,  [qw(opaque uint32 sint32)], 'void' ],
+    'IMetadataBuilder.getMetadata' => [ 11, ['opaque'], 'opaque' ],
+
+    'IResultSet.release'         => [ 1,  [], 'sint32' ],
+    'IResultSet.fetchNext'       => [ 2,  [qw(opaque opaque)], 'sint32' ],
+    'IResultSet.fetchPrior'      => [ 3,  [qw(opaque opaque)], 'sint32' ],
+    'IResultSet.fetchFirst'      => [ 4,  [qw(opaque opaque)], 'sint32' ],
+    'IResultSet.fetchLast'       => [ 5,  [qw(opaque opaque)], 'sint32' ],
+    'IResultSet.fetchAbsolute'   => [ 6,  [qw(opaque sint32 opaque)], 'sint32' ],
+    'IResultSet.fetchRelative'   => [ 7,  [qw(opaque sint32 opaque)], 'sint32' ],
+    'IResultSet.deprecatedClose' => [ 11, ['opaque'], 'void' ],
+    'IResultSet.close'           => [ 13, ['opaque'], 'void' ],
+);
+my %METHOD;    # those called so far, by the address of their table
 
 # where the client library is: DBD_FIREBIRDFFI_LIB, else FIREBIRD_HOME or
 # FIREBIRD, else the system's places (FFI::CheckLib)
@@ -437,6 +486,29 @@ sub client_version_string {
     ( my $v = peek( $buf, 256 ) ) =~ s/\0.*//s;
     mfree($buf);
     return $v;
+}
+
+# whether the client library can bridge to the object-oriented API
+sub has_oo {
+    return defined &fb_get_statement_interface && defined &fb_get_transaction_interface
+        && ( client_version() || 0 ) >= 4;
+}
+
+# an object is { a pointer not used here, a pointer to its table }; the table
+# { a pointer not used here, the version of the interface, the functions }
+sub _table { return unpack( $PTR, peek( $_[0] + $P, $P ) ) }
+sub oo_version { return unpack( $PTR, peek( _table( $_[0] ) + $P, $P ) ) }
+
+# call a method: oo( 'IStatus.init', $object, arguments )
+sub oo {
+    my ( $name, $object, @args ) = @_;
+    my $table = _table($object);
+    my $code = $METHOD{$table}{$name} ||= do {
+        my ( $place, $types, $ret ) = @{ $METHODS{$name} };
+        my $address = unpack( $PTR, peek( $table + ( 2 + $place ) * $P, $P ) );
+        $ffi->function( $address => [ 'opaque', @$types ] => $ret )->sub_ref;
+    };
+    return $code->( $object, @args );
 }
 
 # memory outside Perl, for what the client library keeps a pointer to
@@ -720,10 +792,8 @@ sub _end_tx {
             $sth->STORE( Active => 0 );
         }
         elsif ( $sth->{fbffi_open} ) {
-            $sth->{fbffi_open} = 0;
             $sth->STORE( Active => 0 );
-            DBD::FirebirdFFI::API::isc_dsql_free_statement( $st, $sth->{fbffi_stmt},
-                DBD::FirebirdFFI::API::DSQL_close() );
+            DBD::FirebirdFFI::st::_close_cursor( $sth, $dbh );
         }
     }
     my $rc = $commit
@@ -779,8 +849,8 @@ sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
     return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbffi_db};
     $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
-    return $dbh->set_err( 2, 'fb_scrollable is not supported by DBD::FirebirdFFI', 'HY000' )
-        if $attr->{ib_scrollable};
+    return $dbh->set_err( 2, 'fb_scrollable needs a Firebird 4.0 or later client library', 'HY000' )
+        if $attr->{ib_scrollable} && !DBD::FirebirdFFI::API::has_oo();
 
     my $sql = $statement;
     my $auto;
@@ -800,7 +870,7 @@ sub prepare {
     }
     $sth->{ib_timeout} =
         exists $attr->{ib_timeout} ? _timeout( $attr->{ib_timeout} ) : $dbh->{ib_timeout};
-    $sth->{ib_scrollable}  = 0;
+    $sth->{ib_scrollable}  = $attr->{ib_scrollable}  ? 1 : 0;
     $sth->{ib_blob_stream} = $attr->{ib_blob_stream} ? 1 : 0;
     $sth->{fbffi_auto} = $auto;
     for my $k ( grep { !/^ib_/ } keys %$attr ) {    # ChopBlanks ...
@@ -1290,6 +1360,8 @@ sub disconnect {
     for my $sth ( values %{ $dbh->{fbffi_sths} } ) {
         DBD::FirebirdFFI::st::_drop($sth) if $sth;
     }
+    DBD::FirebirdFFI::API::oo( 'IStatus.dispose', delete $dbh->{fbffi_oo_status} )
+        if $dbh->{fbffi_oo_status};
     my $rc = DBD::FirebirdFFI::API::isc_detach_database( $dbh->{fbffi_status}, $dbh->{fbffi_db} );
     my $ok = $rc ? _error( $dbh, $dbh->{fbffi_status} ) : 1;
     DBD::FirebirdFFI::API::mfree( delete $dbh->{$_} ) for qw(fbffi_db fbffi_tr fbffi_status);
@@ -2081,8 +2153,9 @@ sub _error { my ( $sth, $status ) = @_; return DBD::FirebirdFFI::db::_error( $st
 
 # execute failed: end the transaction under AutoCommit, keep the error
 sub _failed {
-    my ( $sth, $dbh ) = @_;
-    my ( $msg, $code, $state ) = DBD::FirebirdFFI::API::status_error( $dbh->{fbffi_status} );
+    my ( $sth, $dbh, $status ) = @_;
+    my ( $msg, $code, $state ) =
+        DBD::FirebirdFFI::API::status_error( $status || $dbh->{fbffi_status} );
     DBD::FirebirdFFI::db::_auto_commit( $dbh, $sth );
     $sth->set_err( $code, $msg, $state );
     return;
@@ -2187,6 +2260,10 @@ sub _prepare {
 
     my $info = _info( $sth, $dbh, chr( DBD::FirebirdFFI::API::isc_info_sql_stmt_type() ), 16 ) // return;
     $sth->{fbffi_type} = _parse_info($info)->{ DBD::FirebirdFFI::API::isc_info_sql_stmt_type() } || 0;
+
+    return $sth->set_err( 2, 'fb_scrollable needs a SELECT statement (without FOR UPDATE)', 'HY000' )
+        if $sth->{ib_scrollable}
+        && $sth->{fbffi_type} != DBD::FirebirdFFI::API::isc_info_sql_stmt_select();
 
     # INSERT/UPDATE/DELETE/MERGE ... RETURNING: of one row (run like a
     # procedure) or of several rows (a cursor, Firebird 5.0+)
@@ -2485,9 +2562,15 @@ sub execute {
     }
 
     if ( $STMT_IS_SELECT{$type} ) {
-        DBD::FirebirdFFI::API::isc_dsql_execute( $st, $dbh->{fbffi_tr}, $sth->{fbffi_stmt},
-            $dbh->{fbffi_dialect}, $in )
-            and return _failed( $sth, $dbh );
+        if ( $sth->{ib_scrollable} ) {
+            my $error = _scroll_open( $sth, $dbh );
+            return _failed( $sth, $dbh, $error ) if $error;
+        }
+        else {
+            DBD::FirebirdFFI::API::isc_dsql_execute( $st, $dbh->{fbffi_tr}, $sth->{fbffi_stmt},
+                $dbh->{fbffi_dialect}, $in )
+                and return _failed( $sth, $dbh );
+        }
         $sth->{fbffi_open} = 1;
         $sth->STORE( Active => 1 );
         _name_cursor( $sth, $st ) or return
@@ -2531,6 +2614,182 @@ sub execute {
     DBD::FirebirdFFI::db::_auto_commit( $dbh, $sth ) or return;
     $sth->FETCH('Active');    # (again the last handle used, for $DBI::rows)
     return $rows || '0E0';
+}
+
+# ---- scrollable cursors, through the object-oriented API, as the XS driver
+
+# the IStatus of the connection, without an error
+sub _oo_status {
+    my ($dbh) = @_;
+    my $status = $dbh->{fbffi_oo_status} ||= DBD::FirebirdFFI::API::oo( 'IMaster.getStatus',
+        DBD::FirebirdFFI::API::fb_get_master_interface() );
+    DBD::FirebirdFFI::API::oo( 'IStatus.init', $status );
+    return $status;
+}
+
+# the status vector of the error in an IStatus, or nothing
+sub _oo_failed {
+    my ($status) = @_;
+    return unless DBD::FirebirdFFI::API::oo( 'IStatus.getState', $status ) & 2;
+    return DBD::FirebirdFFI::API::oo( 'IStatus.getErrors', $status );
+}
+
+# the layout of a message with the types that the driver gave the XSQLVARs:
+# [ its metadata, its length, the offsets of each value and its indicator ]
+sub _message {
+    my ( $call, $base, $vars ) = @_;
+    my $builder = $call->( 'IMessageMetadata.getBuilder', $base );
+    my $meta = eval {
+        for my $i ( 0 .. $#$vars ) {
+            my ( $type, $scale, $sub, $len ) =
+                unpack( 's4', DBD::FirebirdFFI::API::peek( $vars->[$i]{var}, 8 ) );
+            $type &= ~1;
+            $call->( 'IMetadataBuilder.setType', $builder, $i, $type );
+            $call->( 'IMetadataBuilder.setSubType', $builder, $i, $sub )    # (else the charset)
+                unless $type == DBD::FirebirdFFI::API::SQL_TEXT()
+                || $type == DBD::FirebirdFFI::API::SQL_VARYING();
+            $call->( 'IMetadataBuilder.setLength', $builder, $i, $len );
+            $call->( 'IMetadataBuilder.setScale', $builder, $i, $scale );
+        }
+        $call->( 'IMetadataBuilder.getMetadata', $builder );
+    };
+    my $error = $@;
+    DBD::FirebirdFFI::API::oo( 'IMetadataBuilder.release', $builder );
+    die $error unless $meta;
+    return $meta;
+}
+
+# open the cursor; returns the status vector of an error
+sub _scroll_open {
+    my ( $sth, $dbh ) = @_;
+    my $st = $dbh->{fbffi_status};
+    my ( $P, $PTR ) = ( $DBD::FirebirdFFI::API::P, $DBD::FirebirdFFI::API::PTR );
+
+    my ( $stmt, $tr );
+    my $pointer = "\0" x $P;
+    DBD::FirebirdFFI::API::fb_get_statement_interface( $st, DBD::FirebirdFFI::API::addr($pointer),
+        $sth->{fbffi_stmt} ) and return $st;
+    $stmt = unpack( $PTR, $pointer );
+    my $pointer2 = "\0" x $P;
+    if ( DBD::FirebirdFFI::API::fb_get_transaction_interface( $st,
+            DBD::FirebirdFFI::API::addr($pointer2), $dbh->{fbffi_tr} ) )
+    {
+        DBD::FirebirdFFI::API::oo( 'IStatement.release', $stmt );
+        return $st;
+    }
+    $tr = unpack( $PTR, $pointer2 );
+
+    # call a method with the status as its first argument; an error dies
+    my $status = _oo_status($dbh);
+    my $failed;
+    my $call = sub {
+        my ( $name, $object, @args ) = @_;
+        my $result = DBD::FirebirdFFI::API::oo( $name, $object, $status, @args );
+        $failed = _oo_failed($status) and die "$name\n";
+        return $result;
+    };
+    my @meta;    # to release
+    local ( $@, $SIG{__DIE__} );
+    my $ok = eval {
+        # the parameters: from the XSQLVARs, as _bind_params left them
+        my $params = $sth->{fbffi_params};
+        my $in = $call->( 'IStatement.getInputMetadata', $stmt );
+        push @meta, $in;
+        my $message = '';
+        if (@$params) {
+            $in = _message( $call, $in, $params );
+            push @meta, $in;
+            $message = "\0" x $call->( 'IMessageMetadata.getMessageLength', $in );
+            for my $i ( 0 .. $#$params ) {
+                my $var = $params->[$i]{var};
+                my $len = unpack( 'x6 s', DBD::FirebirdFFI::API::peek( $var, 8 ) );
+                my ( $data, $ind ) =
+                    unpack( $PTR x 2, DBD::FirebirdFFI::API::peek( $var + 8, 2 * $P ) );
+                my $null = DBD::FirebirdFFI::API::peek( $ind, 2 );
+                substr( $message, $call->( 'IMessageMetadata.getNullOffset', $in, $i ), 2 ) = $null;
+                substr( $message, $call->( 'IMessageMetadata.getOffset', $in, $i ), $len ) =
+                    DBD::FirebirdFFI::API::peek( $data, $len )
+                    if $len && !unpack( 's', $null );
+            }
+        }
+
+        # the columns: the row buffer gets the layout of the message
+        my $cols = $sth->{fbffi_cols};
+        my $out  = $call->( 'IStatement.getOutputMetadata', $stmt );
+        push @meta, $out;
+        $out = _message( $call, $out, $cols );
+        push @meta, $out;
+        my $size = $call->( 'IMessageMetadata.getMessageLength', $out );
+        if ( !$sth->{fbffi_scroll_layout} ) {
+            my @layout = map {
+                [   $call->( 'IMessageMetadata.getOffset', $out, $_ ),
+                    $call->( 'IMessageMetadata.getNullOffset', $out, $_ )
+                ]
+            } 0 .. $#$cols;
+            @{ $cols->[$_] }{qw(off ind_off)} = @{ $layout[$_] } for 0 .. $#$cols;
+            DBD::FirebirdFFI::API::mfree( $sth->{fbffi_row} );
+            $sth->{fbffi_row}           = DBD::FirebirdFFI::API::alloc($size);
+            $sth->{fbffi_row_size}      = $size;
+            $sth->{fbffi_scroll_layout} = 1;
+        }
+
+        $sth->{fbffi_scroll} = $call->( 'IStatement.openCursor', $stmt, $tr, $in,
+            length $message ? DBD::FirebirdFFI::API::addr($message) : undef, $out, 1 );
+        $sth->{fbffi_scroll_to} = undef;
+        1;
+    };
+    my $error = $@;
+    DBD::FirebirdFFI::API::oo( 'IMessageMetadata.release', $_ ) for @meta;
+    DBD::FirebirdFFI::API::oo( 'ITransaction.release', $tr );
+    DBD::FirebirdFFI::API::oo( 'IStatement.release', $stmt );
+    return if $ok;
+    return $failed || Carp::croak("fb_scrollable: $error");
+}
+
+# fb_scroll: where the next fetch goes (the places in @SCROLL)
+my @SCROLL = qw(fetchNext fetchPrior fetchFirst fetchLast fetchAbsolute fetchRelative);
+
+sub _scroll_set {
+    my ( $sth, $op, $n ) = @_;
+    return $sth->set_err( 2, $sth->{ib_scrollable}
+        ? 'fb_scroll: the statement has no open cursor (execute it first)'
+        : 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' )
+        unless $sth->{fbffi_scroll};
+    $sth->{fbffi_scroll_to} = [ $SCROLL[$op], $op >= 4 ? $n + 0 : () ];
+    return 1;
+}
+
+# move the cursor and get the row there: 0 a row, 1 none, -1 an error
+sub _scroll_fetch {
+    my ( $sth, $dbh ) = @_;
+    my ( $method, @n ) = @{ delete $sth->{fbffi_scroll_to} || [ $SCROLL[0] ] };
+    my $status = _oo_status($dbh);
+    my $rc = DBD::FirebirdFFI::API::oo( "IResultSet.$method", $sth->{fbffi_scroll}, $status, @n,
+        $sth->{fbffi_row} );
+    if ( my $error = _oo_failed($status) ) {
+        _error( $sth, $error );
+        return -1;
+    }
+    return $rc ? 1 : 0;
+}
+
+# close the cursor of a SELECT, scrollable or not
+sub _close_cursor {
+    my ( $sth, $dbh ) = @_;
+    $sth->{fbffi_open} = 0;
+    if ( my $cursor = delete $sth->{fbffi_scroll} ) {
+        # (an error leaves the object to release; a client before 4.0.1 has
+        # only the older method)
+        my $status = _oo_status($dbh);
+        DBD::FirebirdFFI::API::oo(
+            DBD::FirebirdFFI::API::oo_version($cursor) >= 4
+            ? 'IResultSet.close' : 'IResultSet.deprecatedClose', $cursor, $status );
+        DBD::FirebirdFFI::API::oo( 'IResultSet.release', $cursor ) if _oo_failed($status);
+        return;
+    }
+    DBD::FirebirdFFI::API::isc_dsql_free_statement( $dbh->{fbffi_status}, $sth->{fbffi_stmt},
+        DBD::FirebirdFFI::API::DSQL_close() );
+    return;
 }
 
 # SELECT ... FOR UPDATE: a name for UPDATE ... WHERE CURRENT OF
@@ -2581,7 +2840,14 @@ sub fetch {
     my $dbh = _dbh($sth) or return;
 
     my $row;
-    if ( $sth->{fbffi_open} ) {
+    if ( $sth->{fbffi_scroll} ) {
+
+        # it stays open after its last row, and can move back
+        return if _scroll_fetch( $sth, $dbh );
+        $row = _read_row( $sth, $dbh ) or return;
+        $sth->{fbffi_rows}++;
+    }
+    elsif ( $sth->{fbffi_open} ) {
         my $rc = DBD::FirebirdFFI::API::isc_dsql_fetch( $dbh->{fbffi_status}, $sth->{fbffi_stmt},
             $dbh->{fbffi_dialect}, $sth->{fbffi_out} );
         if ( $rc == 100 ) {
@@ -3129,10 +3395,7 @@ sub finish {
     my $dbh = _dbh($sth);
     $sth->{fbffi_pending} = undef;
     $sth->{fbffi_values}  = {};
-    if ( $sth->{fbffi_open} && $dbh && $dbh->{fbffi_db} ) {
-        DBD::FirebirdFFI::API::isc_dsql_free_statement( $dbh->{fbffi_status}, $sth->{fbffi_stmt},
-            DBD::FirebirdFFI::API::DSQL_close() );
-    }
+    _close_cursor( $sth, $dbh ) if $sth->{fbffi_open} && $dbh && $dbh->{fbffi_db};
     $sth->{fbffi_open} = 0;
     $sth->STORE( Active => 0 );
     DBD::FirebirdFFI::db::_auto_commit( $dbh, $sth ) if $dbh && $dbh->{fbffi_db};
@@ -3228,8 +3491,8 @@ sub STORE {
     my ( $sth, $attr, $value ) = @_;
     if ( $attr =~ /^(?:fb|ib)_(\w+)/ ) {
         my $name = $1;
-        return $sth->set_err( 2, "fb_$name is not supported by DBD::FirebirdFFI", 'HY000' )
-            if $value && $name eq 'scrollable';
+        return $sth->set_err( 2, 'fb_scrollable is an attribute for prepare', 'HY000' )
+            if $name eq 'scrollable';
         $value = $value ? 1 : 0 if $name eq 'blob_stream';
         $value = DBD::FirebirdFFI::db::_timeout($value) if $name eq 'timeout';
         delete $sth->{fbffi_dates} if $name eq 'dateformat';
@@ -3301,6 +3564,7 @@ sub _drop {
     my ($sth) = @_;
     my $dbh = $sth->{fbffi_dbh};
     if ( $sth->{fbffi_stmt} && $dbh && $dbh->{fbffi_db} ) {
+        _close_cursor( $sth, $dbh ) if $sth->{fbffi_scroll};
         DBD::FirebirdFFI::API::isc_dsql_free_statement( $dbh->{fbffi_status}, $sth->{fbffi_stmt},
             DBD::FirebirdFFI::API::DSQL_drop() );
     }
@@ -3377,11 +3641,15 @@ or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 
 =over 4
 
-=item * scrollable cursors (C<fb_scrollable>): asking for one is an error
-
 =item * C<execute_array> in batches: it works, one row at a time
 
 =back
+
+=head2 Scrollable cursors
+
+L<DBD::Firebird/SCROLLABLE CURSORS> work, with a Firebird 4.0 or later client
+library (no headers are needed) and, over the network, a Firebird 5.0 or later
+server. They use the object-oriented API of the client library.
 
 =head2 Events
 

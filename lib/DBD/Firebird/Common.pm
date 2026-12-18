@@ -35,6 +35,7 @@ sub install_st {
     my ( $class, $pkg ) = @_;
     no strict 'refs';
     *{"${pkg}::bind_param_array"} = \&DBD::Firebird::Common::st::bind_param_array;
+    *{"${pkg}::fb_scroll"} = *{"${pkg}::ib_scroll"} = \&DBD::Firebird::Common::st::fb_scroll;
     return;
 }
 
@@ -677,6 +678,25 @@ package DBD::Firebird::Common::st;
 
 use strict;
 use warnings;
+
+# $sth->func($where, $n, 'fb_scroll'): move a scrollable cursor and fetch
+my %SCROLL = ( next => 0, prior => 1, first => 2, last => 3,
+               absolute => 4, relative => 5 );
+
+sub fb_scroll
+{
+    my ( $sth, $where, $n ) = @_;
+    my $op = defined $where ? $SCROLL{ lc $where } : undef;
+    return $sth->set_err( $DBI::stderr, "fb_scroll: unknown direction '"
+          . ( $where // '' ) . "' (next, prior, first, last, absolute or relative)" )
+      unless defined $op;
+    return $sth->set_err( $DBI::stderr, "fb_scroll: $where needs a number of rows" )
+      if $op >= 4 and !( defined $n and $n =~ /^[-+]?\d+\z/ );
+    # (a handle is a DBI::st: the driver's own functions are in its class)
+    my $set = $sth->{ImplementorClass}->can('_scroll_set');
+    $set->( $sth, $op, $op >= 4 ? $n : 0 ) or return undef;
+    return $sth->fetch;
+}
 
 # taken from DBI.pm, with this only change:
 #  - remove the call to bind_param without value when $attr is set

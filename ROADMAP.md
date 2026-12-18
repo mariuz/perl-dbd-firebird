@@ -163,8 +163,10 @@ the client library but no C compiler and no Firebird headers:
 - [x] ARRAY columns: 1.75
 - [x] Events: 1.76. A callback comes by a signal and runs in Perl's own
       thread; there are none on Windows, nor outside Linux with a threaded Perl
-- [ ] Reach the OO API (section 7) through its C interface (`IMaster`
-      and friends as function tables), which FFI can call without C++
+- [x] Reach the OO API (section 7) through its C interface (`IMaster`
+      and friends as function tables), which FFI can call without C++:
+      1.77, scrollable cursors
+- [ ] `execute_array` in batches (IBatch) through it
 - [x] `Makefile.PL`: when no compiler is found but the client library is,
       offer the FFI backend: 1.73, `perl Makefile.PL --ffi`
 - [x] Run the existing test suite against the FFI backend in CI: 1.73,

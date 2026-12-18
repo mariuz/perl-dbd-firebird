@@ -215,4 +215,22 @@ ok $dbh->disconnect, 'disconnect';
 ok !$dbh->ping, 'no ping after disconnect';
 $xs->disconnect;
 
+# the places of the methods of the object-oriented API, and the number of
+# their arguments, against the header
+{
+    open my $in, '<', 'vendor_fb_c_api.h' or die "vendor_fb_c_api.h: $!";
+    my ( $interface, $place, %place );
+    while (<$in>) {
+        if (/^struct (I\w+)VTable\b/) { ( $interface, $place ) = ( $1, 0 ) }
+        elsif (/^\};/)               { undef $interface }
+        elsif ( $interface && /^\s.*?\(\*(\w+)\)\((.*)\);/ ) {
+            $place{"$interface.$1"} = [ $place++, scalar( split /,/, $2 ) - 1 ];
+        }
+    }
+    no warnings 'once';
+    my $methods = \%DBD::FirebirdFFI::API::METHODS;
+    is_deeply { map { $_ => [ $methods->{$_}[0], scalar @{ $methods->{$_}[1] } ] } keys %$methods },
+      { map { $_ => $place{$_} } keys %$methods }, 'the methods of the object-oriented API';
+}
+
 done_testing;
