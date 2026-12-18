@@ -112,7 +112,8 @@ $FB::libfbembed_available = 0;
 # 1. Environment variable
 # 2. Helper subs (search Firebird in the known locations)
 
-sub find_firebird {
+# (no named sub: embed/Makefile.PL, run in the same process, has it too)
+my $find_firebird = sub {
     # 1. Environment variables
     $FB::HOME = $ENV{FIREBIRD_HOME};
     $FB::INC  = $ENV{FIREBIRD_INCLUDE};
@@ -160,9 +161,9 @@ sub find_firebird {
     }
 
     detect_firebird_api_version();
-}
+};
 
-my $found = $EMBEDDED || $ffi || eval { find_firebird(); 1 };
+my $found = $EMBEDDED || $ffi || eval { $find_firebird->(); 1 };
 my $not_found = $@;
 
 unless ($EMBEDDED) {

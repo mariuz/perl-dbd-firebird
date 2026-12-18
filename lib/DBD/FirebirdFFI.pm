@@ -219,6 +219,8 @@ use constant {
 
     fb_cancel_raise       => 3,
     isc_nothing_to_cancel => 335544933,
+    isc_unavailable       => 335544375,
+    isc_wish_list         => 335544378,
 
     isc_dpb_version1        => 1,
     isc_dpb_num_buffers     => 5,
@@ -277,6 +279,7 @@ my %FUNCS = (
 # not in every client library
 my %OPTIONAL = (
     fb_dsql_set_timeout => [ [qw(opaque opaque uint32)] ],    # Firebird 4.0
+    fb_ping             => [ [qw(opaque opaque)] ],           # Firebird 2.5
 );
 
 # where the client library is: DBD_FIREBIRDFFI_LIB, else FIREBIRD_HOME or
@@ -1107,6 +1110,18 @@ sub fb_drop_database {
 sub ping {
     my ($dbh) = @_;
     return 0 unless $dbh->FETCH('Active');
+
+    # writing to a connection that the server closed is an error, not a
+    # signal that ends the program (macOS)
+    local $SIG{PIPE} = 'IGNORE';
+    if ( defined &DBD::FirebirdFFI::API::fb_ping ) {
+        my $rc = DBD::FirebirdFFI::API::fb_ping( $dbh->{fbffi_status}, $dbh->{fbffi_db} );
+        return 1 unless $rc;
+
+        # a server without it: ask for database info instead
+        return 0 unless $rc == DBD::FirebirdFFI::API::isc_unavailable()
+            || $rc == DBD::FirebirdFFI::API::isc_wish_list();
+    }
     my $item = chr( DBD::FirebirdFFI::API::isc_info_ods_version() );
     my $buf  = "\0" x 32;
     return DBD::FirebirdFFI::API::isc_database_info( $dbh->{fbffi_status}, $dbh->{fbffi_db},
@@ -1116,6 +1131,7 @@ sub ping {
 sub disconnect {
     my ($dbh) = @_;
     return 1 unless $dbh->{fbffi_db};
+    local $SIG{PIPE} = 'IGNORE';    # as in ping
     $dbh->STORE( Active => 0 );
     _end_tx( $dbh, $dbh, 0, 1 );    # as the XS driver: roll back
     for my $sth ( values %{ $dbh->{fbffi_sths} } ) {

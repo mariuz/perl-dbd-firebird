@@ -213,9 +213,8 @@ jobs:
       run: gmake test TEST_VERBOSE=1
 
     - name: Install only DBD::FirebirdFFI
-      shell: bash
       run: |
-        gmake realclean > /dev/null
+        gmake realclean | Out-Null
         perl Makefile.PL --ffi
         gmake
         gmake test
