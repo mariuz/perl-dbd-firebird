@@ -13,7 +13,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs_xs('ARRAY columns');
 
 my ( $dbh, $error_str ) = $T->connect_to_database( { RaiseError => 1, PrintError => 0 } );
 
@@ -97,6 +96,8 @@ for my $c (@cols) {
         is_deeply [ map { $_ ? 1 : 0 } @{ $row->{BO} } ], $want{BO}, 'BOOLEAN[2]';
         next;
     }
+    # (a NUMERIC is a number in the XS driver, '-3.50' in DBD::FirebirdFFI)
+    $row->{N} = [ map { $_ + 0 } @{ $row->{N} } ] if $c eq 'N';
     is_deeply $row->{$c}, $want{$c}, "column $c";
 }
 
@@ -115,7 +116,7 @@ $sth->finish;
 is_deeply $row->{A},  [ 5, 0, 0 ],    'missing INTEGER elements are 0';
 is_deeply $row->{V},  [ '', 'x' ],    'undef and missing VARCHAR elements are empty';
 is_deeply $row->{C},  [ [ 'ab ', '   ' ], [ '   ', '   ' ] ], 'missing rows of a 2-dimensional array';
-is_deeply $row->{N},  [ 0, 0, 0 ],    'an empty list';
+is_deeply [ map { $_ + 0 } @{ $row->{N} } ], [ 0, 0, 0 ], 'an empty list';
 is_deeply $row->{DT}, [ '1858-11-17', '2000-01-01' ], 'missing DATE elements are 1858-11-17';
 is_deeply $row->{TM}, [ '00:00:00', '00:00:00' ], 'missing TIME elements are midnight';
 
@@ -155,6 +156,10 @@ is_deeply $dbh->selectrow_arrayref("SELECT S, A FROM $table WHERE ID = 3"),
     is_deeply $rows, [ [ 1, [ 10, -7, 42 ] ], [ 2, undef ], [ 3, [ 7, 8, 9 ] ] ], 'selectall_arrayref';
 }
 
+# -- RETURNING, under AutoCommit
+is_deeply $dbh->selectrow_arrayref( "INSERT INTO $table (ID, A) VALUES (4, ?) RETURNING ID, A", undef, [ 4, 5, 6 ] ),
+    [ 4, [ 4, 5, 6 ] ], 'an array from RETURNING';
+
 # -- through a view
 $dbh->do("CREATE VIEW $view (VID, VA) AS SELECT ID, A FROM $table");
 unshift @drop, "DROP VIEW $view";
@@ -192,6 +197,12 @@ if ( $major >= 4 ) {
     my $r = $dbh->selectrow_hashref("SELECT * FROM $long_t");
     is_deeply $r->{$long_c}, [ 1, 2 ], 'long table and column names';
     is_deeply $r->{I128}, [ '170141183460469231731687303715884105727', '-1' ], 'INT128[2]';
+    {
+        local $dbh->{fb_bignum} = 1;
+        my $big = $dbh->selectrow_arrayref("SELECT I128 FROM $long_t")->[0];
+        isa_ok $big->[0], 'Math::BigInt', 'INT128 element with fb_bignum';
+        is "$big->[0]", '170141183460469231731687303715884105727', '... value';
+    }
     is_deeply $r->{DF}, [ '1.5E+300', '0.1' ], 'DECFLOAT(16)[2]';
     is_deeply $r->{TZ}, [ '2024-01-02 03:04:05', '1858-11-17 00:00:00' ],
         'TIMESTAMP WITH TIME ZONE elements, formatted like such a column';
