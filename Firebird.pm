@@ -196,24 +196,6 @@ sub ping
 
 package DBD::Firebird::st;
 
-# $sth->func($where, $n, 'fb_scroll'): move a scrollable cursor and fetch
-my %SCROLL = ( next => 0, prior => 1, first => 2, last => 3,
-               absolute => 4, relative => 5 );
-
-sub fb_scroll
-{
-    my ( $sth, $where, $n ) = @_;
-    my $op = defined $where ? $SCROLL{ lc $where } : undef;
-    return $sth->set_err( $DBI::stderr, "fb_scroll: unknown direction '"
-          . ( $where // '' ) . "' (next, prior, first, last, absolute or relative)" )
-      unless defined $op;
-    return $sth->set_err( $DBI::stderr, "fb_scroll: $where needs a number of rows" )
-      if $op >= 4 and !( defined $n and $n =~ /^[-+]?\d+\z/ );
-    _scroll_set( $sth, $op, $op >= 4 ? $n : 0 ) or return undef;
-    return $sth->fetch;
-}
-*ib_scroll = \&fb_scroll;
-
 # execute_array (and execute_for_fetch): the rows of an INSERT, UPDATE or
 # DELETE go to the server in batches (Firebird 4.0+); see BATCH EXECUTION
 my $BATCH_ROWS = 1000;

@@ -133,5 +133,19 @@ is $ins->execute_for_fetch( sub { undef } ), '0E0', 'no tuples';
 
 undef $_ for $ins, $upd, $del, $ret;
 $dbh->do("DROP TABLE $table");
+# "? IS NULL" has only an indicator, no value
+{
+    my $name = 'TEST_BATCH_NULL';
+    eval { $dbh->do("DROP TABLE $name") };
+    $dbh->do("CREATE TABLE $name (id INTEGER, isnull INTEGER)");
+    my $sth = $dbh->prepare( "INSERT INTO $name SELECT CAST(? AS INTEGER),"
+          . ' CASE WHEN ? IS NULL THEN 1 ELSE 0 END FROM RDB$DATABASE' );
+    $sth->execute_array( {}, [ 1 .. 3 ], [ 5, undef, 'x' ] );
+    is_deeply $dbh->selectcol_arrayref("SELECT isnull FROM $name ORDER BY id"), [ 0, 1, 0 ],
+      '? IS NULL in a batch';
+    undef $sth;
+    $dbh->do("DROP TABLE $name");
+}
+
 $dbh->disconnect;
 done_testing;

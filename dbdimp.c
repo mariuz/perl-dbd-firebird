@@ -1233,9 +1233,9 @@ static int ib_scroll_open(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh)
             XSQLVAR *var = &imp_sth->in_sqlda->sqlvar[i];
             short *null = (short *) (in_msg + IMessageMetadata_getNullOffset(in_meta, st, i));
 
-            if (!var->sqldata || (var->sqlind && *(var->sqlind) == -1))
+            if (!var->sqlind || *(var->sqlind) == -1)
                 *null = -1;
-            else
+            else if (var->sqldata)      /* (none for "? IS NULL") */
                 Copy(var->sqldata, in_msg + IMessageMetadata_getOffset(in_meta, st, i),
                      ib_var_bytes(var), char);
         }
@@ -1709,8 +1709,10 @@ AV *ib_batch_execute(SV *sth, imp_sth_t *imp_sth, AV *tuples)
             unsigned char *to = r.msg + IMessageMetadata_getOffset(r.meta, r.st, i);
             short *null = (short *) (r.msg + IMessageMetadata_getNullOffset(r.meta, r.st, i));
 
-            if (!var->sqldata || (var->sqlind && *(var->sqlind) == -1))
+            if (!var->sqlind || *(var->sqlind) == -1)
                 *null = -1;
+            else if (!var->sqldata)
+                ;                       /* "? IS NULL": only the indicator */
             else if (r.row[i].coerced)
             {
                 *(ISC_USHORT *) to = (ISC_USHORT) var->sqllen;
