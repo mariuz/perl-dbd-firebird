@@ -30,17 +30,34 @@ sub import {
 
 use constant test_conf => 't/tests-setup.tmp.conf';
 use constant test_mark => 't/tests-setup.tmp.OK';
-use constant dbd => 'DBD::Firebird';
+
+# the driver to test: DBD::FirebirdFFI when DBD_FIREBIRD_TEST_FFI asks for it
+# or only that one is being installed (perl Makefile.PL --ffi)
+sub dbd {
+    my $self = shift;
+    return $ENV{DBD_FIREBIRD_TEST_FFI} || ref $self && $self->{ffi}
+        ? 'DBD::FirebirdFFI' : 'DBD::Firebird';
+}
 
 sub new {
     my $class = shift;
     my $self = bless {@_}, $class;
 
     $self->read_cached_configs;
+    $self->set_dsn_driver;
 
     $self->check_credentials;
 
     return $self;
+}
+
+# the test DSN names the driver to test: some tests connect with it directly
+sub set_dsn_driver {
+    my $self = shift;
+    return unless defined $self->{tdsn};
+    ( my $driver = $self->dbd ) =~ s/^DBD:://;
+    $self->{tdsn} =~ s/^dbi:Firebird\w*:/dbi:$driver:/i;
+    return;
 }
 
 sub check_credentials {
@@ -113,16 +130,10 @@ sub connect_to_database {
         # Merge attributes
         @{$default_attr}{ keys %{$attr} } = values %{$attr};
 
-        my $dsn = $self->{tdsn};
-        if ( $self->is_ffi ) {
-            $dsn =~ s/^dbi:Firebird:/dbi:FirebirdFFI:/i;
-            require DBD::Firebird;    # tests ask it for the client's version
-        }
-
         # Connect to the database
         eval {
         $dbh =
-          DBI->connect( $dsn, $self->{user}, $self->{pass},
+          DBI->connect( $self->{tdsn}, $self->{user}, $self->{pass},
             $default_attr );
         };
         if ($@) {
@@ -135,8 +146,7 @@ sub connect_to_database {
 
 =head2 is_ffi
 
-True when the environment variable DBD_FIREBIRD_TEST_FFI asks for the same
-tests through DBD::FirebirdFFI.
+True when the tests run through DBD::FirebirdFFI.
 
 =head2 needs_xs
 
@@ -149,7 +159,7 @@ that feature.
 
 sub is_ffi {
     my $self = shift;
-    return $ENV{DBD_FIREBIRD_TEST_FFI} && $self->{tdsn} =~ /^dbi:Firebird:/i ? 1 : 0;
+    return $self->dbd eq 'DBD::FirebirdFFI';
 }
 
 sub needs_xs {
@@ -226,6 +236,7 @@ sub check_and_set_cached_configs {
     }
 
     $self->save_configs;
+    $self->set_dsn_driver;
 
     return $error_str;
 }
@@ -272,7 +283,7 @@ sub check_dsn {
             or die "Can't parse DBI DSN '$dsn'";
 
     return if $scheme !~ m{dbi}i;        # wrong scheme name
-    return if $driver ne q(Firebird);    # wrong driver name
+    return if $driver !~ /^Firebird(?:FFI)?\z/;    # wrong driver name
     return if !$driver_dsn;              # wrong driver DSN
 
     return $dsn;

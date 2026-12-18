@@ -87,11 +87,13 @@ BEGIN {
 }
 
 my $interactive;
+my $ffi;
 my $help;
 my $os = $^O;
 
 GetOptions(
     interactive => \$interactive,
+    ffi         => \$ffi,
     help        => \$help,
 ) unless $EMBEDDED;
 
@@ -110,7 +112,8 @@ $FB::libfbembed_available = 0;
 # 1. Environment variable
 # 2. Helper subs (search Firebird in the known locations)
 
-unless ($EMBEDDED) {
+# (no named sub: embed/Makefile.PL, run in the same process, has it too)
+my $find_firebird = sub {
     # 1. Environment variables
     $FB::HOME = $ENV{FIREBIRD_HOME};
     $FB::INC  = $ENV{FIREBIRD_INCLUDE};
@@ -158,6 +161,19 @@ unless ($EMBEDDED) {
     }
 
     detect_firebird_api_version();
+};
+
+my $found = $EMBEDDED || $ffi || eval { $find_firebird->(); 1 };
+my $not_found = $@;
+
+unless ($EMBEDDED) {
+    # no compiler or no Firebird headers: DBD::FirebirdFFI needs neither
+    my $why = $found ? missing_compiler() : $not_found;
+    if ( $ffi or $why && offer_ffi($why) ) {
+        write_ffi_makefile();
+        exit 0;
+    }
+    die $not_found unless $found;
 }
 
 my $client_lib = ( $EMBEDDED and $FB::API_VER < 30 ) ? 'fbembed' : 'fbclient';

@@ -17,7 +17,7 @@ use DBI 1.41 ();
 use Config ();
 use Carp ();
 
-our $VERSION = '0.01';
+our $VERSION = '0.02';
 
 our $drh;
 our ( $err, $errstr, $sqlstate ) = ( 0, '', '' );
@@ -42,6 +42,107 @@ sub driver {
 }
 
 sub CLONE { undef $drh }
+
+# ---- class methods, as those of DBD::Firebird ----
+
+sub create_database {
+    my ( $class, $params ) = @_;
+    Carp::croak("Usage: $class->create_database( { params...} )")
+        unless @_ == 2 && ref $params eq 'HASH';
+    Carp::croak("Required parameter 'db_path' not supplied") unless defined $params->{db_path};
+    DBD::FirebirdFFI::API::load();
+
+    my %p = %$params;
+    defined and s/'/''/g for @p{qw(db_path user password)};
+    my $sql = "CREATE DATABASE '$p{db_path}'";
+    $sql .= " USER '$p{user}'"                          if defined $p{user};
+    $sql .= " PASSWORD '$p{password}'"                  if defined $p{password};
+    $sql .= ' PAGE_SIZE ' . int $p{page_size}           if defined $p{page_size};
+    $sql .= " DEFAULT CHARACTER SET $p{character_set}" if defined $p{character_set};
+    utf8::encode($sql) if utf8::is_utf8($sql);
+    $sql .= "\0";
+
+    _with_attachment( '', sub {
+        my ( $status, $db, $tr ) = @_;
+        return DBD::FirebirdFFI::API::isc_dsql_execute_immediate( $status, $db, $tr, 0,
+            DBD::FirebirdFFI::API::addr($sql), $p{dialect} || 3, 0 );
+    } );
+    return;
+}
+
+sub gfix {
+    my ( $class, $params ) = @_;
+    Carp::croak("Usage: $class->gfix( { params...} )")
+        unless @_ == 2 && ref $params eq 'HASH';
+    Carp::croak('Missing db_path') unless defined $params->{db_path};
+    DBD::FirebirdFFI::API::load();
+
+    my $dpb = chr DBD::FirebirdFFI::API::isc_dpb_version1();
+    for ( [ user => DBD::FirebirdFFI::API::isc_dpb_user_name() ],
+        [ password => DBD::FirebirdFFI::API::isc_dpb_password() ] )
+    {
+        my ( $name, $item ) = @$_;
+        $dpb .= pack 'C C/a*', $item, $params->{$name} if defined $params->{$name};
+    }
+    $dpb .= pack 'C C l<', DBD::FirebirdFFI::API::isc_dpb_num_buffers(), 4, $params->{buffers}
+        if $params->{buffers};
+    $dpb .= pack 'C C l<', DBD::FirebirdFFI::API::isc_dpb_force_write(), 4,
+        $params->{forced_writes} ? 1 : 0
+        if defined $params->{forced_writes};
+    my $path = "$params->{db_path}";
+    utf8::encode($path) if utf8::is_utf8($path);
+
+    _with_attachment( 'gfix: ', sub {
+        my ( $status, $db ) = @_;
+        return DBD::FirebirdFFI::API::isc_attach_database( $status, length $path,
+            DBD::FirebirdFFI::API::addr($path), $db, length $dpb,
+            DBD::FirebirdFFI::API::addr($dpb) );
+    } );
+    return;
+}
+
+# attach with $code (which gets the addresses of the status vector, the
+# database and the transaction handle), then detach; croaks on an error
+sub _with_attachment {
+    my ( $prefix, $code ) = @_;
+    my $status = DBD::FirebirdFFI::API::alloc($DBD::FirebirdFFI::API::STATUS_LEN);
+    my ( $db, $tr ) = map { DBD::FirebirdFFI::API::alloc(8) } 1, 2;
+    my ( $error, $warning );
+    if ( $code->( $status, $db, $tr ) ) {
+        ($error) = DBD::FirebirdFFI::API::status_error($status);
+    }
+    elsif ( DBD::FirebirdFFI::API::isc_detach_database( $status, $db ) ) {
+        ($warning) = DBD::FirebirdFFI::API::status_error($status);
+    }
+    DBD::FirebirdFFI::API::mfree($_) for $status, $db, $tr;
+    Carp::croak( $prefix . $error ) if defined $error;
+    Carp::carp( $prefix . $warning ) if defined $warning;
+    return;
+}
+
+# "LI-V6.3.4.1812 Firebird 5.0"
+sub client_version {
+    DBD::FirebirdFFI::API::load();
+    return DBD::FirebirdFFI::API::client_version_string();
+}
+
+# InterBase-compatible numbers: 6 and 3 for Firebird 3.0 and later
+sub client_major_version {
+    DBD::FirebirdFFI::API::load();
+    return DBD::FirebirdFFI::API::isc_get_client_major_version();
+}
+
+sub client_minor_version {
+    DBD::FirebirdFFI::API::load();
+    return DBD::FirebirdFFI::API::isc_get_client_minor_version();
+}
+
+# as FB_API_VER of the headers: 50 is Firebird 5.0
+sub fb_api_ver {
+    DBD::FirebirdFFI::API::load();
+    my ( $major, $minor ) = split /\./, DBD::FirebirdFFI::API::client_version() || '0.0';
+    return $major * 10 + $minor;
+}
 
 # ----------------------------------------------------------------------
 # The client library through FFI::Platypus: the legacy ISC API, as the XS
@@ -118,9 +219,12 @@ use constant {
 
     fb_cancel_raise       => 3,
     isc_nothing_to_cancel => 335544933,
+    isc_unavailable       => 335544375,
+    isc_wish_list         => 335544378,
 
     isc_dpb_version1        => 1,
     isc_dpb_num_buffers     => 5,
+    isc_dpb_force_write     => 24,
     isc_dpb_dbkey_scope     => 13,
     isc_dpb_connect_timeout => 57,
     isc_dpb_no_db_triggers  => 72,
@@ -166,12 +270,16 @@ my %FUNCS = (
     fb_interpret                => [ [qw(opaque uint32 opaque)], 'sint32' ],
     isc_sqlcode                 => [ [qw(opaque)], 'sint32' ],
     fb_sqlstate                 => [ [qw(opaque opaque)], 'void' ],
-    isc_get_client_version      => [ [qw(opaque)], 'void' ],
+    isc_get_client_version       => [ [qw(opaque)], 'void' ],
+    isc_get_client_major_version => [ [], 'sint32' ],
+    isc_get_client_minor_version => [ [], 'sint32' ],
+    isc_dsql_execute_immediate   => [ [qw(opaque opaque opaque uint16 opaque uint16 opaque)] ],
 );
 
 # not in every client library
 my %OPTIONAL = (
     fb_dsql_set_timeout => [ [qw(opaque opaque uint32)] ],    # Firebird 4.0
+    fb_ping             => [ [qw(opaque opaque)] ],           # Firebird 2.5
 );
 
 # where the client library is: DBD_FIREBIRDFFI_LIB, else FIREBIRD_HOME or
@@ -226,11 +334,15 @@ sub _align { my ( $n, $a ) = @_; return int( ( $n + $a - 1 ) / $a ) * $a }
 # "LI-V6.3.4.1812 Firebird 5.0": the version after "Firebird "
 # (isc_get_client_major_version() is the InterBase-compatible 6)
 sub client_version {
+    return client_version_string() =~ /Firebird (\d+\.\d+)/ ? $1 : undef;
+}
+
+sub client_version_string {
     my $buf = alloc(256);
     isc_get_client_version($buf);
     ( my $v = peek( $buf, 256 ) ) =~ s/\0.*//s;
     mfree($buf);
-    return $v =~ /Firebird (\d+\.\d+)/ ? $1 : undef;
+    return $v;
 }
 
 # memory outside Perl, for what the client library keeps a pointer to
@@ -998,6 +1110,18 @@ sub fb_drop_database {
 sub ping {
     my ($dbh) = @_;
     return 0 unless $dbh->FETCH('Active');
+
+    # writing to a connection that the server closed is an error, not a
+    # signal that ends the program (macOS)
+    local $SIG{PIPE} = 'IGNORE';
+    if ( defined &DBD::FirebirdFFI::API::fb_ping ) {
+        my $rc = DBD::FirebirdFFI::API::fb_ping( $dbh->{fbffi_status}, $dbh->{fbffi_db} );
+        return 1 unless $rc;
+
+        # a server without it: ask for database info instead
+        return 0 unless $rc == DBD::FirebirdFFI::API::isc_unavailable()
+            || $rc == DBD::FirebirdFFI::API::isc_wish_list();
+    }
     my $item = chr( DBD::FirebirdFFI::API::isc_info_ods_version() );
     my $buf  = "\0" x 32;
     return DBD::FirebirdFFI::API::isc_database_info( $dbh->{fbffi_status}, $dbh->{fbffi_db},
@@ -1007,6 +1131,7 @@ sub ping {
 sub disconnect {
     my ($dbh) = @_;
     return 1 unless $dbh->{fbffi_db};
+    local $SIG{PIPE} = 'IGNORE';    # as in ping
     $dbh->STORE( Active => 0 );
     _end_tx( $dbh, $dbh, 0, 1 );    # as the XS driver: roll back
     for my $sth ( values %{ $dbh->{fbffi_sths} } ) {
@@ -2170,7 +2295,19 @@ C<get_info>, C<last_insert_id>, C<RETURNING>, and the methods
 C<fb_database_info>, C<fb_tx_info>, C<fb_set_tx_param>,
 C<fb_prepare_transaction>, C<fb_cancel>, C<fb_drop_database>, C<fb_plan>,
 C<fb_statement_info> and C<cancel>. Only the name of the driver in the DSN
-changes.
+changes. The class methods C<create_database>, C<gfix>, C<fb_api_ver>,
+C<client_version>, C<client_major_version> and C<client_minor_version> are
+there too, as in C<< DBD::FirebirdFFI->create_database( { ... } ) >>.
+
+=head2 Installing it without a compiler
+
+DBD::FirebirdFFI is installed with DBD::Firebird. Where that cannot be
+built, because there is no C compiler or no Firebird headers, install only
+this driver:
+
+  cpanm --configure-args=--ffi DBD::Firebird
+
+or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 
 =head2 Not supported
 
@@ -2186,8 +2323,6 @@ changes.
 =item * ARRAY columns
 
 =item * C<execute_array> in batches: it works, one row at a time
-
-=item * creating a database (C<< DBD::Firebird->create_database >>)
 
 =back
 

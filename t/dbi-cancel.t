@@ -29,7 +29,7 @@ unless ( $dbh->isa('DBI::db') ) {
 }
 
 plan skip_all => 'cancel needs a Firebird 2.5 or later client library'
-    if DBD::Firebird->fb_api_ver < 25;
+    if $T->dbd->fb_api_ver < 25;
 
 my $quick = 'SELECT 1 FROM RDB$DATABASE';
 

@@ -19,6 +19,7 @@ our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl
     save_test_parameters read_test_parameters prompt_for_settings
     prompt_for check_str check_path check_exe check_file help_message
     welcome_msg closing_msg create_embedded_files detect_firebird_api_version
+    missing_compiler offer_ffi write_ffi_makefile
     $test_conf $test_mark $use_libfbembed );
 
 our @EXPORT = @EXPORT_OK;
@@ -182,6 +183,103 @@ sub detect_firebird_api_version {
     }
 
     warn "Detected Firebird API version $FB::API_VER\n" if $FB::API_VER;
+}
+
+=head2 missing_compiler
+
+Returns why XS code cannot be compiled, or nothing when perl's C compiler is
+there.
+
+=cut
+
+sub missing_compiler {
+    return if grep { /^CC=/ } @ARGV;
+    my ($cc) = $Config{cc} =~ /^\s*(?|"([^"]+)"|(\S+))/ or return;
+    return if File::Which::which($cc) || -x $cc;
+    return "the C compiler '$cc' was not found";
+}
+
+=head2 offer_ffi
+
+The XS driver cannot be built: ask whether to install only DBD::FirebirdFFI,
+if it works here. The default is no: programs that use C<dbi:Firebird:> would
+not find their driver.
+
+=cut
+
+sub offer_ffi {
+    my ($why) = @_;
+    $why =~ s/\s+\z//;
+    print "\nDBD::Firebird cannot be built: $why\n";
+
+    my $works = eval {
+        local @INC = ( 'lib', @INC );
+        require DBD::FirebirdFFI;
+        DBD::FirebirdFFI::API::load();
+    };
+    if ($works) {
+        return 1
+          if prompt( 'Install only DBD::FirebirdFFI (dbi:FirebirdFFI:), which needs no compiler?',
+            'n' ) =~ /^y/i;
+        print "To install only DBD::FirebirdFFI: perl Makefile.PL --ffi\n\n";
+    }
+    else {
+        print "DBD::FirebirdFFI needs no compiler and no headers, only the Firebird client\n"
+          . "library and FFI::Platypus. To install only it: perl Makefile.PL --ffi\n\n";
+    }
+    return 0;
+}
+
+=head2 write_ffi_makefile
+
+The Makefile of an installation of DBD::FirebirdFFI only: Perl modules,
+nothing to compile.
+
+=cut
+
+sub write_ffi_makefile {
+    print "Installing only DBD::FirebirdFFI, the driver through FFI::Platypus\n";
+
+    my @modules = map { "lib/DBD/$_" } 'FirebirdFFI.pm',
+      map { "Firebird/$_.pm" } qw(Common GetInfo TypeInfo TableInfo
+      TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60);
+
+    # not the tests of the embedded driver and of loading DBD::Firebird
+    my @tests = grep { !m{/(?:embed-|00-base|001-client)} } sort glob('t/*.t');
+
+    save_test_parameters( undef, undef, undef, undef, 1 );
+    $MY::postamble = '';
+
+    WriteMakefile1(
+        NAME         => 'DBD::FirebirdFFI',
+        VERSION_FROM => 'lib/DBD/FirebirdFFI.pm',
+        ABSTRACT     => 'DBI driver for Firebird through FFI::Platypus',
+        AUTHOR       => 'Edwin Pratomo (edpratomo@users.sourceforge.net)',
+        LICENSE      => 'perl',
+        PM           => { map { my $f = $_; s{^lib}{\$(INST_LIB)}; ( $f => $_ ) } @modules },
+        XS           => {},
+        C            => [],
+        H            => [],
+        OBJECT       => '',
+        DIR          => [],
+        test         => { TESTS => "@tests" },
+        realclean    => { FILES => "$test_conf $test_mark" },
+        PREREQ_PM    => {
+            'DBI'           => 1.41,
+            'FFI::CheckLib' => 0,
+            'FFI::Platypus' => '1.00',
+        },
+        TEST_REQUIRES => {
+            'Math::BigFloat'  => 1.55,
+            'Test::CheckDeps' => 0.007,
+            'Test::Deep'      => 0,
+            'Test::Exception' => 0.31,
+            'Test::More'      => 0.4,
+        },
+        MIN_PERL_VERSION => '5.010',
+    );
+    closing_msg() if !defined $ENV{DBI_PASS} and !defined $ENV{ISC_PASSWORD};
+    return;
 }
 
 =head2 locate_firebird
@@ -454,7 +552,7 @@ sub read_data {
 }
 
 sub save_test_parameters {
-    my ($db_path, $db_host, $user, $pass) = @_;
+    my ($db_path, $db_host, $user, $pass, $ffi) = @_;
 
     open my $t_fh, '>', $test_conf or die "Can't write $test_conf: $!";
 
@@ -477,6 +575,7 @@ sub save_test_parameters {
     push @record, qq(user:=$user) if $user;
     push @record, qq(pass:=$pass) if $pass;
     push @record, qq(use_libfbembed:=1) if $use_libfbembed;
+    push @record, q(ffi:=1) if $ffi;    # only DBD::FirebirdFFI
 
     my $rec = join "\n", @record;
 
@@ -632,6 +731,12 @@ If no success, execute this script with the I<-i[nteractive]> command
 line option, or set the required environment variables.
 
 % perl Makefile.PL -i[nteractive]
+
+Without a C compiler or the Firebird headers, install only the driver
+DBD::FirebirdFFI (dbi:FirebirdFFI:), which calls the client library through
+FFI::Platypus:
+
+% perl Makefile.PL --ffi
 
 The tests requires the path to the test database, the user name and
 the password.  All options have defaults: DBI_USER = 'SYSDBA',
