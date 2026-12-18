@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.73 [unreleased]
+1.73 [2026-12-18]
  * DBD::FirebirdFFI shares the Perl side of the XS driver (the new
    DBD::Firebird::Common): the same DSN and connection options, handle
    attributes, catalog methods, get_info, last_insert_id, RETURNING and
