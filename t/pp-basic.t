@@ -172,7 +172,10 @@ my $same_form = sub {
     return $v + 0 if $type =~ /^NUMERIC\([1-9],/;
     return [ @$v[ 0 .. 2 ] ] if ref $v && $type =~ /^TIME\b/;
     return [ @$v[ 0 .. 5 ], @$v[ 8 .. $#$v ] ] if ref $v && $type =~ /ZONE/;
-    return substr $v, 11 if $format =~ /%Y/ && $type =~ /^TIME\b/;
+    if ( $format =~ /%Y/ && $type =~ /^TIME\b/ ) {
+        return if $^O eq 'MSWin32';    # it has nothing there
+        return substr $v, 11;
+    }
     return $v;
 };
 

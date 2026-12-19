@@ -74,6 +74,7 @@ use constant { arg_end => 0, arg_gds => 1, arg_string => 2, arg_number => 4,
 
 use constant {
     isc_connect_reject => 335544421,
+    isc_login          => 335544472,
     isc_network_error  => 335544721,
     isc_net_connect_err => 335544722,
     isc_net_read_err   => 335544726,
@@ -212,12 +213,17 @@ sub _proof {
     my ( $self, $data, $name ) = @_;
     my $login = $self->{login};
     if ( length $name && $name ne $login->{plugin} ) {
+        my $known = grep { $_ eq $name } @{ $login->{plugins} };
+
+        # the password was wrong, and the server tries its next plugin
+        DBD::FirebirdPP::Error->throw( arg_gds, isc_login ) if !$known && $login->{refused};
         _fail( "the server asks for the authentication plugin $name, this driver offered "
                 . join ',', @{ $login->{plugins} } )
-            unless grep { $_ eq $name } @{ $login->{plugins} };
+            unless $known;
         $login->{plugin} = $name;
     }
     return $login->{auth}->public unless length $data;
+    $login->{refused} = 1;    # if the server asks again
     return $self->_auth( sub { $login->{auth}->proof( $login->{plugin}, $data ) } );
 }
 

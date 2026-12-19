@@ -982,7 +982,8 @@ host means C<localhost>: there is no embedded engine. It needs a Perl with
 
 The login uses the authentication plugin C<Srp256> or C<Srp>: the server must
 have one of them in C<AuthServer>, and a password for the user that was set
-with it. There is no C<Legacy_Auth>, whose password hash is not safe to send.
+with it. There is no C<Legacy_Auth>, whose password hash is not safe to send:
+a user who has only a password for it gets the error of a wrong password.
 
 The connection is encrypted if the server offers it, which is its default, with
 the plugin C<ChaCha64>, C<ChaCha> (Firebird 4.0 and later) or C<Arc4>. The
