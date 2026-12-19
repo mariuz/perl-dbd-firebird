@@ -33,7 +33,7 @@ else {
     my $orig_ver = $dbh->func(version => 'fb_database_info')->{version};
     (my $ver = $orig_ver) =~ s/.*\bFirebird\s*//;
 
-    if ($ver =~ /^(\d+)\.(\d+)$/) {
+    if ($ver =~ /^(\d+)\.(\d+)/) {
         $boolean_support =
             ($1 >= 3 and $T->dbd->client_major_version >= 3);
     }

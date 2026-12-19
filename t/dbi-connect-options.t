@@ -133,6 +133,7 @@ with_option( 'fb_parallel_workers', ';fb_parallel_workers=1', undef, sub {
 sub wire_compressed {
     my ( $h, $name ) = @_;
     SKIP: {
+        skip 'DBD::FirebirdPP has no compression yet', 1 if $T->is_pp;
         my $c = ctx( $h, 'WIRE_COMPRESSED' );
         skip 'embedded connection, no wire', 1 unless defined $c;
         # the client of the Firebird macOS package looks for
@@ -167,7 +168,8 @@ SKIP: {
 }
 
 # --- values longer than a DPB item can hold --------------------------------
-{
+SKIP: {
+    skip 'DBD::FirebirdPP has no such limit', 2 if $T->is_pp;
     my $h = eval { opt_connect( '', { fb_config => 'x' x 300 } ) };
     ok( !$h, 'too long value: connect fails' );
     like( $@, qr/fb_config: value too long/, 'too long value: error message' );

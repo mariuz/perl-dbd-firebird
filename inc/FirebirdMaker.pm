@@ -243,7 +243,7 @@ sub write_ffi_makefile {
     # DBD::FirebirdPP is Perl only, so it can come along
     my @modules = map { "lib/DBD/$_" } 'FirebirdFFI.pm', 'FirebirdPP.pm',
       ( map { "FirebirdPP/$_.pm" } qw(Auth Crypt Messages Wire) ),
-      map { "Firebird/$_.pm" } qw(Common GetInfo Service TypeInfo TableInfo
+      map { "Firebird/$_.pm" } qw(Common Driver GetInfo Service TypeInfo TableInfo
       TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60);
 
     # not the tests of the embedded driver and of loading DBD::Firebird

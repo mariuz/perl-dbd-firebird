@@ -89,8 +89,11 @@ use warnings;
 sub crypt {
     my ( $self, $data ) = @_;
     my ( $s, $i, $j ) = @{$self}{qw(s i j)};
-    my ( $x, $y, @out );
-    $#out = length($data) - 1;
+    my ( $x, $y );
+
+    # (the elements exist before the loop: while Perl restores a "local" value,
+    # what is assigned to others through the loop variable is lost)
+    my @out = (0) x length $data;
     for my $o (@out) {
         $i = ( $i + 1 ) & 255;
         $x = $s->[$i];

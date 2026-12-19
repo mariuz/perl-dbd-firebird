@@ -109,6 +109,12 @@ jobs:
         DBD_FIREBIRD_TEST_FFI: 1
       run: make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
 
+    # and through DBD::FirebirdPP, which skips what it does not have yet
+    - name: Test the pure-Perl backend
+      env:
+        DBD_FIREBIRD_TEST_PP: 1
+      run: make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
     - name: Check distribution
       if: matrix.perl == '5.40' && matrix.firebird == '5'
       run: |

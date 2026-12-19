@@ -1,4 +1,18 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * DBD::FirebirdPP has last_insert_id and fb_auto_returning, fb_timeout,
+   fb_dbi_metadata, date values as localtime lists, the methods
+   fb_database_info, fb_tx_info, fb_set_tx_param, fb_prepare_transaction,
+   fb_cancel, fb_drop_database, fb_plan and fb_statement_info, and the class
+   methods create_database and gfix
+ * The test suite runs through DBD::FirebirdPP with the environment variable
+   DBD_FIREBIRD_TEST_PP=1, also in CI
+ * Fix DBD::FirebirdPP: with Firebird 6.0 temporary BLOBs (of CAST, LIST,
+   EXECUTE BLOCK) failed with "invalid BLOB ID"
+ * Fix DBD::FirebirdPP: an Arc4 connection (Firebird 3.0) was lost when the end
+   of "local $dbh->{AutoCommit} = 0" committed a transaction
+ * Fix DBD::FirebirdPP: fb_dbkey_scope had no effect
+
 1.79 [2026-12-19]
  * DBD::FirebirdPP (dbi:FirebirdPP:), a prototype of a driver in Perl only: it
    speaks the Firebird wire protocol itself and needs neither a C compiler nor

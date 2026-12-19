@@ -147,4 +147,21 @@ for (
     is_deeply [ DBD::FirebirdPP::dr::_parse_database($db) ], \@expected, "database $db";
 }
 
+# a commit can happen while Perl restores $dbh->{AutoCommit} after a local
+{
+    package LocalTest;
+    sub TIEHASH { return bless { run => $_[1] }, $_[0] }
+    sub FETCH   { return 0 }
+    sub EXISTS  { return 1 }
+    sub STORE   { $_[0]{run}->(); return }
+}
+for my $name (qw(_arc4 _chacha)) {
+    my @args = ( 'k' x 32, $name eq '_chacha' ? "\0" x 16 : () );
+    my ( $one, $two ) = map { DBD::FirebirdPP::Crypt->$name(@args) } 1, 2;
+    my @got;
+    tie my %h, 'LocalTest', sub { push @got, $one->crypt( 'x' x 100 ) };
+    { local $h{a} = 1; }
+    is_deeply \@got, [ map { $two->crypt( 'x' x 100 ) } @got ], "$name while a local value is restored";
+}
+
 done_testing;

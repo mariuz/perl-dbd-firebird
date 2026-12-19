@@ -32,9 +32,11 @@ use constant test_conf => 't/tests-setup.tmp.conf';
 use constant test_mark => 't/tests-setup.tmp.OK';
 
 # the driver to test: DBD::FirebirdFFI when DBD_FIREBIRD_TEST_FFI asks for it
-# or only that one is being installed (perl Makefile.PL --ffi)
+# or only that one is being installed (perl Makefile.PL --ffi), and
+# DBD::FirebirdPP when DBD_FIREBIRD_TEST_PP asks for it
 sub dbd {
     my $self = shift;
+    return 'DBD::FirebirdPP' if $ENV{DBD_FIREBIRD_TEST_PP};
     return $ENV{DBD_FIREBIRD_TEST_FFI} || ref $self && $self->{ffi}
         ? 'DBD::FirebirdFFI' : 'DBD::Firebird';
 }
@@ -168,6 +170,29 @@ sub is_ffi {
     return $self->dbd eq 'DBD::FirebirdFFI';
 }
 
+=head2 is_pp
+
+True when the tests run through DBD::FirebirdPP.
+
+=head2 needs
+
+  $T->needs('ARRAY columns');
+
+Skip the whole test for a driver that does not have this feature yet.
+
+=cut
+
+sub is_pp {
+    my $self = shift;
+    return $self->dbd eq 'DBD::FirebirdPP';
+}
+
+sub needs {
+    my ( $self, $feature ) = @_;
+    plan skip_all => "$feature: not in DBD::FirebirdPP yet" if $self->is_pp;
+    return;
+}
+
 =head2 tests_init
 
 Read the configurations from the L<tests-setup.conf> file, and checks if
@@ -283,7 +308,7 @@ sub check_dsn {
             or die "Can't parse DBI DSN '$dsn'";
 
     return if $scheme !~ m{dbi}i;        # wrong scheme name
-    return if $driver !~ /^Firebird(?:FFI)?\z/;    # wrong driver name
+    return if $driver !~ /^Firebird(?:FFI|PP)?\z/;    # wrong driver name
     return if !$driver_dsn;              # wrong driver DSN
 
     return $dsn;

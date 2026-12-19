@@ -11,6 +11,7 @@ inc/FirebirdMaker.pm
 inc/pp-messages.pl
 lib/DBD/Firebird/Common.pm
 lib/DBD/Firebird/Cookbook.pod
+lib/DBD/Firebird/Driver.pm
 lib/DBD/Firebird/GetInfo.pm
 lib/DBD/Firebird/Service.pm
 lib/DBD/Firebird/TableInfo.pm

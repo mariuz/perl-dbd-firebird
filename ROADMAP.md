@@ -137,13 +137,14 @@ headers. A pure-Perl backend would let it install anywhere Perl runs:
 - [x] Prototype of the backend `DBD::FirebirdPP` / `dbi:FirebirdPP:` with the
       same DSN attributes: queries, parameters, transactions, BLOBs,
       `RETURNING`, catalog methods, errors
-- [ ] The rest of the features: the `ib_*` methods, `last_insert_id`,
-      statement timeouts, ARRAY columns, streaming BLOBs, scrollable cursors,
-      batches, events, the services API, creating databases
+- [x] The `ib_*` methods, `last_insert_id`, statement timeouts, the DBI
+      metadata, creating databases: 1.80
+- [ ] The rest of the features: ARRAY columns, streaming BLOBs, scrollable
+      cursors, batches, events, the services API
 - [ ] zlib compression of the connection (`WireCompression`)
 - [ ] `Makefile.PL`: when no compiler or client library is found, offer to
       install only the pure-Perl backend instead of failing
-- [ ] Run the existing test suite against both backends in CI
+- [x] Run the existing test suite against both backends in CI: 1.80
 
 ## 9. FFI backend (optional)
 
