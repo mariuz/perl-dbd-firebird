@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.80 [2026-12-20]
  * DBD::FirebirdPP has last_insert_id and fb_auto_returning, fb_timeout,
    fb_dbi_metadata, date values as localtime lists, the methods
    fb_database_info, fb_tx_info, fb_set_tx_param, fb_prepare_transaction,
