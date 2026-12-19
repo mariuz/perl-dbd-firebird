@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-1.78 [unreleased]
+1.78 [2026-12-19]
  * DBD::FirebirdFFI sends the rows of execute_array in batches, with a
    Firebird 4.0 or later client library and server
  * Fix the batches of execute_array (since 1.69) with a server before
