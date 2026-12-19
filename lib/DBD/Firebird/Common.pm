@@ -34,7 +34,8 @@ sub install_db {
 sub install_st {
     my ( $class, $pkg ) = @_;
     no strict 'refs';
-    *{"${pkg}::bind_param_array"} = \&DBD::Firebird::Common::st::bind_param_array;
+    *{"${pkg}::$_"} = \&{"DBD::Firebird::Common::st::$_"}
+      for qw(bind_param_array execute_for_fetch);
     *{"${pkg}::fb_scroll"} = *{"${pkg}::ib_scroll"} = \&DBD::Firebird::Common::st::fb_scroll;
     return;
 }
@@ -698,6 +699,52 @@ sub fb_scroll
     return $sth->fetch;
 }
 
+# execute_array (and execute_for_fetch): the rows of an INSERT, UPDATE or
+# DELETE go to the server in batches (Firebird 4.0+); see BATCH EXECUTION
+my $BATCH_ROWS = 1000;
+
+sub execute_for_fetch
+{
+    my ( $sth, $fetch_tuple_sub, $tuple_status ) = @_;
+
+    my $class = $sth->{ImplementorClass};    # with the driver's own functions
+    return DBD::_::st::execute_for_fetch( $sth, $fetch_tuple_sub, $tuple_status )
+      unless $class->can('_batch_usable')->($sth);
+    my $batch_execute = $class->can('_batch_execute');
+
+    ($tuple_status) ? @$tuple_status = () : $tuple_status = [];
+    my ( $rc_total, $err_count ) = ( 0, 0 );
+    my $more = 1;
+    while ($more) {
+        my @rows;
+        while ( @rows < $BATCH_ROWS ) {
+            my $tuple = $fetch_tuple_sub->();
+            unless ($tuple) { $more = 0; last }
+            push @rows, [@$tuple];
+        }
+        last unless @rows;
+
+        my $status = $batch_execute->( $sth, \@rows ) or return undef;
+        for my $k ( 0 .. $#rows ) {
+            my $rc = $status->[$k];
+            # a row the batch could not take: on its own
+            $rc = $sth->execute( @{ $rows[$k] } ) || [ $sth->err, $sth->errstr, $sth->state ]
+              unless defined $rc;
+            $rc = '0E0' if !ref $rc and $rc eq '0';    # as execute
+            push @$tuple_status, $rc;
+            if ( ref $rc ) { $err_count++ }
+            else { $rc_total = ( $rc >= 0 && $rc_total >= 0 ) ? $rc_total + $rc : -1 }
+        }
+    }
+
+    my $tuples = @$tuple_status;
+    return $sth->set_err( $DBI::stderr, "executing $tuples generated $err_count errors" )
+      if $err_count;
+    $tuples ||= "0E0";
+    return $tuples unless wantarray;
+    return ( $tuples, $rc_total );
+}
+
 # taken from DBI.pm, with this only change:
 #  - remove the call to bind_param without value when $attr is set
 #    * it fails when the column can't contain NULLs
@@ -740,6 +787,8 @@ C<column_info>, C<primary_key_info>, C<foreign_key_info>,
 C<statistics_info>, C<get_info>, C<type_info_all>, C<last_insert_id>) run SQL queries through
 C<prepare> and C<execute>, so both drivers use them:
 C<< DBD::Firebird::Common->install_db($package) >> puts them in a driver's
-C<::db> package. They are documented in L<DBD::Firebird>.
+C<::db> package. C<install_st> does the same for the statement handle
+methods (C<bind_param_array>, C<execute_for_fetch>, C<fb_scroll>). They are
+documented in L<DBD::Firebird>.
 
 =cut

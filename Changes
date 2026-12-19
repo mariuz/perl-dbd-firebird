@@ -1,4 +1,14 @@
 Revision history for Perl extension DBD::Firebird.
+1.78 [unreleased]
+ * DBD::FirebirdFFI sends the rows of execute_array in batches, with a
+   Firebird 4.0 or later client library and server
+ * Fix the batches of execute_array (since 1.69) with a server before
+   Firebird 6.0: a VARCHAR value longer than its column, or not valid in its
+   character set, was stored unless it was in the first row of a batch; the
+   server checks only that one
+ * Fix the ArrayTupleStatus of execute_array (since 1.69) when more than 64
+   rows of a batch fail: the others had -1 and not their error
+
 1.77 [2026-12-19]
  * DBD::FirebirdFFI has scrollable cursors (fb_scrollable, fb_scroll), through
    the object-oriented API of a Firebird 4.0 or later client library

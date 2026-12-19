@@ -196,51 +196,8 @@ sub ping
 
 package DBD::Firebird::st;
 
-# execute_array (and execute_for_fetch): the rows of an INSERT, UPDATE or
-# DELETE go to the server in batches (Firebird 4.0+); see BATCH EXECUTION
-my $BATCH_ROWS = 1000;
-
-sub execute_for_fetch
-{
-    my ( $sth, $fetch_tuple_sub, $tuple_status ) = @_;
-
-    return $sth->SUPER::execute_for_fetch( $fetch_tuple_sub, $tuple_status )
-      unless _batch_usable($sth);
-
-    ($tuple_status) ? @$tuple_status = () : $tuple_status = [];
-    my ( $rc_total, $err_count ) = ( 0, 0 );
-    my $more = 1;
-    while ($more) {
-        my @rows;
-        while ( @rows < $BATCH_ROWS ) {
-            my $tuple = $fetch_tuple_sub->();
-            unless ($tuple) { $more = 0; last }
-            push @rows, [@$tuple];
-        }
-        last unless @rows;
-
-        my $status = _batch_execute( $sth, \@rows ) or return undef;
-        for my $k ( 0 .. $#rows ) {
-            my $rc = $status->[$k];
-            # a row the batch could not take: on its own
-            $rc = $sth->execute( @{ $rows[$k] } ) || [ $sth->err, $sth->errstr, $sth->state ]
-              unless defined $rc;
-            $rc = '0E0' if !ref $rc and $rc eq '0';    # as execute
-            push @$tuple_status, $rc;
-            if ( ref $rc ) { $err_count++ }
-            else { $rc_total = ( $rc >= 0 && $rc_total >= 0 ) ? $rc_total + $rc : -1 }
-        }
-    }
-
-    my $tuples = @$tuple_status;
-    return $sth->set_err( $DBI::stderr, "executing $tuples generated $err_count errors" )
-      if $err_count;
-    $tuples ||= "0E0";
-    return $tuples unless wantarray;
-    return ( $tuples, $rc_total );
-}
-
-# bind_param_array, shared with DBD::FirebirdFFI
+# execute_for_fetch (batches), bind_param_array and fb_scroll, shared with
+# DBD::FirebirdFFI
 BEGIN { DBD::Firebird::Common->install_st(__PACKAGE__) }
 
 1;

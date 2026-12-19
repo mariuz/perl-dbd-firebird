@@ -385,7 +385,15 @@ my %OPTIONAL = (
 # the interface (firebird/fb_c_api.h), arguments after the object, return
 # type ]. A status argument is an IStatus.
 our %METHODS = (
-    'IMaster.getStatus' => [ 0, [], 'opaque' ],
+    'IMaster.getStatus'        => [ 0, [], 'opaque' ],
+    'IMaster.getUtilInterface' => [ 9, [], 'opaque' ],
+
+    'IUtil.getXpbBuilder' => [ 11, [qw(opaque uint32 opaque uint32)], 'opaque' ],
+
+    'IXpbBuilder.dispose'         => [ 0,  [], 'void' ],
+    'IXpbBuilder.insertInt'       => [ 3,  [qw(opaque uint8 sint32)], 'void' ],
+    'IXpbBuilder.getBufferLength' => [ 19, ['opaque'], 'uint32' ],
+    'IXpbBuilder.getBuffer'       => [ 20, ['opaque'], 'opaque' ],
 
     'IStatus.dispose'   => [ 0, [], 'void' ],
     'IStatus.init'      => [ 1, [], 'void' ],
@@ -399,17 +407,20 @@ our %METHODS = (
     'IStatement.getOutputMetadata' => [ 7, ['opaque'], 'opaque' ],
     'IStatement.openCursor'        =>
         [ 9, [qw(opaque opaque opaque opaque opaque uint32)], 'opaque' ],
+    'IStatement.createBatch'       => [ 15, [qw(opaque opaque uint32 opaque)], 'opaque' ],
 
     'IMessageMetadata.release'          => [ 1,  [], 'sint32' ],
     'IMessageMetadata.getOffset'        => [ 13, [qw(opaque uint32)], 'uint32' ],
     'IMessageMetadata.getNullOffset'    => [ 14, [qw(opaque uint32)], 'uint32' ],
     'IMessageMetadata.getBuilder'       => [ 15, ['opaque'], 'opaque' ],
     'IMessageMetadata.getMessageLength' => [ 16, ['opaque'], 'uint32' ],
+    'IMessageMetadata.getAlignedLength' => [ 18, ['opaque'], 'uint32' ],
 
     'IMetadataBuilder.release'     => [ 1,  [], 'sint32' ],
     'IMetadataBuilder.setType'     => [ 2,  [qw(opaque uint32 uint32)], 'void' ],
     'IMetadataBuilder.setSubType'  => [ 3,  [qw(opaque uint32 sint32)], 'void' ],
     'IMetadataBuilder.setLength'   => [ 4,  [qw(opaque uint32 uint32)], 'void' ],
+    'IMetadataBuilder.setCharSet'  => [ 5,  [qw(opaque uint32 uint32)], 'void' ],
     'IMetadataBuilder.setScale'    => [ 6,  [qw(opaque uint32 sint32)], 'void' ],
     'IMetadataBuilder.getMetadata' => [ 11, ['opaque'], 'opaque' ],
 
@@ -422,6 +433,16 @@ our %METHODS = (
     'IResultSet.fetchRelative'   => [ 7,  [qw(opaque sint32 opaque)], 'sint32' ],
     'IResultSet.deprecatedClose' => [ 11, ['opaque'], 'void' ],
     'IResultSet.close'           => [ 13, ['opaque'], 'void' ],
+
+    'IBatch.release'         => [ 1,  [], 'sint32' ],
+    'IBatch.add'             => [ 2,  [qw(opaque uint32 opaque)], 'void' ],
+    'IBatch.execute'         => [ 7,  [qw(opaque opaque)], 'opaque' ],
+    'IBatch.deprecatedClose' => [ 12, ['opaque'], 'void' ],
+    'IBatch.close'           => [ 13, ['opaque'], 'void' ],
+
+    'IBatchCompletionState.dispose'   => [ 0, [], 'void' ],
+    'IBatchCompletionState.getState'  => [ 2, [qw(opaque uint32)], 'sint32' ],
+    'IBatchCompletionState.getStatus' => [ 4, [qw(opaque opaque uint32)], 'void' ],
 );
 my %METHOD;    # those called so far, by the address of their table
 
@@ -2406,7 +2427,7 @@ sub _load_names {
     return;
 }
 
-BEGIN { DBD::Firebird::Common->install_st(__PACKAGE__) }    # bind_param_array
+BEGIN { DBD::Firebird::Common->install_st(__PACKAGE__) }    # bind_param_array, execute_for_fetch
 
 # the parts (date, time) of a localtime() style list that a type takes
 my %DATE_PART = (
@@ -2616,7 +2637,7 @@ sub execute {
     return $rows || '0E0';
 }
 
-# ---- scrollable cursors, through the object-oriented API, as the XS driver
+# ---- the object-oriented API: scrollable cursors and batches, as the XS driver
 
 # the IStatus of the connection, without an error
 sub _oo_status {
@@ -2659,35 +2680,46 @@ sub _message {
     return $meta;
 }
 
-# open the cursor; returns the status vector of an error
-sub _scroll_open {
+# the IStatement and the ITransaction of the statement, to release; nothing
+# on an error, which is then in the status vector of the connection
+sub _interfaces {
     my ( $sth, $dbh ) = @_;
     my $st = $dbh->{fbffi_status};
     my ( $P, $PTR ) = ( $DBD::FirebirdFFI::API::P, $DBD::FirebirdFFI::API::PTR );
 
-    my ( $stmt, $tr );
-    my $pointer = "\0" x $P;
-    DBD::FirebirdFFI::API::fb_get_statement_interface( $st, DBD::FirebirdFFI::API::addr($pointer),
-        $sth->{fbffi_stmt} ) and return $st;
-    $stmt = unpack( $PTR, $pointer );
-    my $pointer2 = "\0" x $P;
+    my $stmt = "\0" x $P;
+    my $tr   = "\0" x $P;
+    DBD::FirebirdFFI::API::fb_get_statement_interface( $st, DBD::FirebirdFFI::API::addr($stmt),
+        $sth->{fbffi_stmt} ) and return;
     if ( DBD::FirebirdFFI::API::fb_get_transaction_interface( $st,
-            DBD::FirebirdFFI::API::addr($pointer2), $dbh->{fbffi_tr} ) )
+            DBD::FirebirdFFI::API::addr($tr), $dbh->{fbffi_tr} ) )
     {
-        DBD::FirebirdFFI::API::oo( 'IStatement.release', $stmt );
-        return $st;
+        DBD::FirebirdFFI::API::oo( 'IStatement.release', unpack( $PTR, $stmt ) );
+        return;
     }
-    $tr = unpack( $PTR, $pointer2 );
+    return ( unpack( $PTR, $stmt ), unpack( $PTR, $tr ) );
+}
 
-    # call a method with the status as its first argument; an error dies
+# a function that calls a method with the status as its first argument; on an
+# error it puts the status vector in $$failed and dies
+sub _caller {
+    my ( $dbh, $failed ) = @_;
     my $status = _oo_status($dbh);
-    my $failed;
-    my $call = sub {
+    return sub {
         my ( $name, $object, @args ) = @_;
         my $result = DBD::FirebirdFFI::API::oo( $name, $object, $status, @args );
-        $failed = _oo_failed($status) and die "$name\n";
+        $$failed = _oo_failed($status) and die "$name\n";
         return $result;
     };
+}
+
+# open the cursor; returns the status vector of an error
+sub _scroll_open {
+    my ( $sth, $dbh ) = @_;
+    my ( $P, $PTR ) = ( $DBD::FirebirdFFI::API::P, $DBD::FirebirdFFI::API::PTR );
+    my ( $stmt, $tr ) = _interfaces( $sth, $dbh ) or return $dbh->{fbffi_status};
+    my $failed;
+    my $call = _caller( $dbh, \$failed );
     my @meta;    # to release
     local ( $@, $SIG{__DIE__} );
     my $ok = eval {
@@ -2790,6 +2822,288 @@ sub _close_cursor {
     DBD::FirebirdFFI::API::isc_dsql_free_statement( $dbh->{fbffi_status}, $sth->{fbffi_stmt},
         DBD::FirebirdFFI::API::DSQL_close() );
     return;
+}
+
+# ---- batches (execute_array), through IBatch. A row is bound as for execute
+# and goes into the batch as text, which the server converts. A batch runs in
+# a savepoint: a server before 6.0 fails the whole batch on a conversion error
+# (after applying the rows before it); then the savepoint is rolled back and
+# the rows are left to the caller, which executes them one by one.
+my $BATCH_TEXT      = 255;                 # bytes of a value converted from text
+my $BATCH_BUFFER    = 16 * 1024 * 1024;    # the buffer of a batch
+my $BATCH_FLUSH     = 8 * 1024 * 1024;     # execute when there is this much
+my $BATCH_DETAILS   = 256;                 # errors with a message (the most there can be)
+my $BATCH_SAVEPOINT = 'DBD_FB_BATCH';
+
+# can execute_array send this statement's rows in batches?
+sub _batch_usable {
+    my ($sth) = @_;
+    my $dbh = _dbh($sth) or return 0;
+    return 0 if $dbh->{fbffi_no_batch} || !$sth->{fbffi_stmt} || !$dbh->{fbffi_db}
+        || !DBD::FirebirdFFI::API::has_oo();
+    return 0 if $sth->{fbffi_returning} || $sth->{fbffi_dml_cursor} || $sth->{ib_timeout};
+    return 0 unless $COUNT_ITEM{ $sth->{fbffi_type} } && @{ $sth->{fbffi_params} };
+
+    # BLOBs and arrays are written before the statement runs
+    return 0 if grep { $_->{type} == DBD::FirebirdFFI::API::SQL_BLOB()
+            || $_->{type} == DBD::FirebirdFFI::API::SQL_ARRAY() } @{ $sth->{fbffi_params} };
+    return 1;
+}
+
+# the layout of the rows, the same for all: [ the metadata, the length of a
+# row, the template for pack, for each parameter its kind and most bytes ]
+sub _batch_layout {
+    my ( $sth, $call, $stmt ) = @_;
+    my $params = $sth->{fbffi_params};
+
+    my $base = $call->( 'IStatement.getInputMetadata', $stmt );
+    my ( $builder, $meta, @kind, @place );
+    my $ok = eval {
+        $builder = $call->( 'IMessageMetadata.getBuilder', $base );
+        for my $i ( 0 .. $#$params ) {
+            my $type = $params->[$i]{type};
+            my $len  = $params->[$i]{len};
+            if ( $type == DBD::FirebirdFFI::API::SQL_NULL() ) {    # "? IS NULL"
+                push @kind, [ 'null', 32767 ];
+                $len = 0;
+            }
+            elsif ( $type == DBD::FirebirdFFI::API::SQL_BOOLEAN() ) {
+                push @kind, [ 'boolean', 32767 ];
+                $len = 1;
+            }
+            else {
+                if (   $type != DBD::FirebirdFFI::API::SQL_TEXT()
+                    && $type != DBD::FirebirdFFI::API::SQL_VARYING() )
+                {
+                    $len = $BATCH_TEXT;
+                    $call->( 'IMetadataBuilder.setCharSet', $builder, $i, 0 );
+                }
+                push @kind, [ 'text', $len ];
+
+                # not the length of the column: a server before 6.0 checks a
+                # value that it need not convert in the first row of a batch
+                # only, and stores longer or malformed ones of the other rows
+                $len++ if $type == DBD::FirebirdFFI::API::SQL_VARYING();
+                $type = DBD::FirebirdFFI::API::SQL_VARYING();
+            }
+            $call->( 'IMetadataBuilder.setType', $builder, $i, $type );
+            $call->( 'IMetadataBuilder.setLength', $builder, $i, $len );
+            $call->( 'IMetadataBuilder.setScale', $builder, $i, 0 );
+        }
+        $meta = $call->( 'IMetadataBuilder.getMetadata', $builder );
+
+        # "@8 S/a*": a length and the bytes at offset 8
+        for my $i ( 0 .. $#$params ) {
+            my $code = { text => 'S/a*', boolean => 'C' }->{ $kind[$i][0] };
+            push @place, [ $call->( 'IMessageMetadata.getOffset', $meta, $i ), $code, 2 * $i ]
+                if $code;
+            push @place,
+                [ $call->( 'IMessageMetadata.getNullOffset', $meta, $i ), 's', 2 * $i + 1 ];
+        }
+        1;
+    };
+    my $error = $@;
+    DBD::FirebirdFFI::API::oo( 'IMetadataBuilder.release', $builder ) if $builder;
+    DBD::FirebirdFFI::API::oo( 'IMessageMetadata.release', $base );
+    my $size = $ok && eval { $call->( 'IMessageMetadata.getAlignedLength', $meta ) };
+    if ( !$size ) {
+        $error = $@ unless $ok && !$@;
+        DBD::FirebirdFFI::API::oo( 'IMessageMetadata.release', $meta ) if $meta;
+        die $error || "IMessageMetadata.getAlignedLength\n";
+    }
+    @place = sort { $a->[0] <=> $b->[0] } @place;
+    return {
+        meta     => $meta,
+        size     => $size,
+        template => join( ' ', map( {"\@$_->[0] $_->[1]"} @place ), "\@$size" ),
+        order    => [ map { $_->[2] } @place ],
+        kind     => \@kind,
+    };
+}
+
+# the row for the batch from the bound values; nothing if one does not fit
+sub _batch_row {
+    my ( $sth, $layout ) = @_;
+    my @item;    # value, null indicator, value ...
+    for my $i ( 0 .. $#{ $layout->{kind} } ) {
+        my ( $kind, $most ) = @{ $layout->{kind}[$i] };
+        my $value = $sth->{fbffi_bind}[$i];
+        my $null  = defined $value ? 0 : -1;
+        if ( $kind eq 'boolean' ) { $value = $value ? 1 : 0 }
+        elsif ( $kind eq 'text' ) {
+            $value = $null ? '' : "$value";
+            utf8::encode($value) if utf8::is_utf8($value);
+            return if length $value > $most;
+        }
+        push @item, $value, $null;
+    }
+    return pack( $layout->{template}, @item[ @{ $layout->{order} } ] );
+}
+
+# the parameters of a batch
+my $BATCH_PARAMS;
+
+sub _batch_params {
+    my ($call) = @_;
+    return $BATCH_PARAMS if defined $BATCH_PARAMS;
+    my $util = DBD::FirebirdFFI::API::oo( 'IMaster.getUtilInterface',
+        DBD::FirebirdFFI::API::fb_get_master_interface() );
+    my $builder = $call->( 'IUtil.getXpbBuilder', $util, 5, undef, 0 );    # BATCH
+    my $params = eval {
+        $call->( 'IXpbBuilder.insertInt', $builder, @$_ )
+            for [ 1, 1 ],              # MULTIERROR
+            [ 2, 1 ],                  # RECORD_COUNTS
+            [ 3, $BATCH_BUFFER ],      # BUFFER_BYTES_SIZE
+            [ 5, $BATCH_DETAILS ];     # DETAILED_ERRORS
+        DBD::FirebirdFFI::API::peek( $call->( 'IXpbBuilder.getBuffer', $builder ),
+            $call->( 'IXpbBuilder.getBufferLength', $builder ) );
+    };
+    my $error = $@;
+    DBD::FirebirdFFI::API::oo( 'IXpbBuilder.dispose', $builder );
+    die $error unless defined $params;
+    return $BATCH_PARAMS = $params;
+}
+
+sub _batch_savepoint {
+    my ( $sth, $dbh, $sql ) = @_;
+    $sql .= "\0";
+    DBD::FirebirdFFI::API::isc_dsql_execute_immediate( $dbh->{fbffi_status}, $dbh->{fbffi_db},
+        $dbh->{fbffi_tr}, 0, DBD::FirebirdFFI::API::addr($sql), $dbh->{fbffi_dialect}, undef )
+        and return _failed( $sth, $dbh );
+    return 1;
+}
+
+# run rows (the numbers in @$numbers, the messages in $$messages) and set
+# their results in @$result, or leave them undefined; false on an error that
+# ends it all (set on the handle)
+sub _batch_run {
+    my ( $sth, $dbh, $stmt, $tr, $layout, $numbers, $messages, $result ) = @_;
+    my $failed;
+    my $call = _caller( $dbh, \$failed );
+
+    my ( $batch, $savepoint, $state );
+    my $ok = eval {
+        my $params = _batch_params($call);
+        $batch = $call->( 'IStatement.createBatch', $stmt, $layout->{meta}, length $params,
+            DBD::FirebirdFFI::API::addr($params) );
+        1;
+    };
+    if ( !$ok ) {
+        my $error = $@;
+        Carp::croak("execute_array: $error") unless $failed;
+
+        # a Firebird 3 server: "feature is not supported"
+        my ($code) = unpack( $DBD::FirebirdFFI::API::PTR, DBD::FirebirdFFI::API::peek(
+                $failed + $DBD::FirebirdFFI::API::P, $DBD::FirebirdFFI::API::P ) );
+        $dbh->{fbffi_no_batch} = 1 if $code == DBD::FirebirdFFI::API::isc_wish_list();
+        return 1;
+    }
+
+    $ok = eval {
+        $call->( 'IBatch.add', $batch, scalar @$numbers, DBD::FirebirdFFI::API::addr($$messages) );
+        $savepoint = _batch_savepoint( $sth, $dbh, "SAVEPOINT $BATCH_SAVEPOINT" ) ? 1 : -1;
+        $state = $call->( 'IBatch.execute', $batch, $tr ) if $savepoint > 0;
+        1;
+    };
+    my $error = $@;
+    if ($state) {
+        my $one = DBD::FirebirdFFI::API::oo( 'IMaster.getStatus',
+            DBD::FirebirdFFI::API::fb_get_master_interface() );
+        my $status = _oo_status($dbh);
+        for my $j ( 0 .. $#$numbers ) {
+            my $rows = DBD::FirebirdFFI::API::oo( 'IBatchCompletionState.getState', $state,
+                $status, $j );
+            if ( $rows != -1 ) {    # (-2: it ran, the count is not known)
+                $result->[ $numbers->[$j] ] = $rows < 0 ? -1 : $rows;
+                next;
+            }
+
+            # no message: there are too many errors. The caller executes the
+            # row, which gives its error
+            DBD::FirebirdFFI::API::oo( 'IStatus.init', $one );
+            DBD::FirebirdFFI::API::oo( 'IBatchCompletionState.getStatus', $state, $status,
+                $one, $j );
+            my $vector = _oo_failed($one) or next;
+            my ( $message, $code, $sqlstate ) = DBD::FirebirdFFI::API::status_error($vector);
+            $result->[ $numbers->[$j] ] = [ $code, $message, $sqlstate ];
+        }
+        DBD::FirebirdFFI::API::oo( 'IStatus.dispose', $one );
+        DBD::FirebirdFFI::API::oo( 'IBatchCompletionState.dispose', $state );
+    }
+
+    # (as with a cursor: an error leaves the object to release)
+    my $status = _oo_status($dbh);
+    DBD::FirebirdFFI::API::oo( DBD::FirebirdFFI::API::oo_version($batch) >= 4
+        ? 'IBatch.close' : 'IBatch.deprecatedClose', $batch, $status );
+    DBD::FirebirdFFI::API::oo( 'IBatch.release', $batch ) if _oo_failed($status);
+
+    Carp::croak("execute_array: $error") unless $ok || $failed;
+    return 1 unless $savepoint;      # the rows did not go in
+    return if $savepoint < 0;
+    return _batch_savepoint( $sth, $dbh, $ok ? "RELEASE SAVEPOINT $BATCH_SAVEPOINT ONLY"
+        : "ROLLBACK TO SAVEPOINT $BATCH_SAVEPOINT" );
+}
+
+# execute the rows (array references) in batches: for each the number of
+# rows it changed, an error [ err, errstr, state ], or undef for a row that
+# the caller must execute itself; nothing on an error that stops it all
+sub _batch_execute {
+    my ( $sth, $tuples ) = @_;
+    my $dbh = _dbh($sth);
+    DBD::FirebirdFFI::db::_start_tx( $dbh, $sth ) or return;
+    my ( $stmt, $tr ) = _interfaces( $sth, $dbh ) or return _failed( $sth, $dbh );
+
+    my @result;
+    $#result = $#$tuples;
+    my $np = @{ $sth->{fbffi_params} };
+    my ( $layout, $failed );
+    local ( $@, $SIG{__DIE__} );
+    my $done = eval {
+        $layout = eval { _batch_layout( $sth, _caller( $dbh, \$failed ), $stmt ) };
+        die $@ unless $layout || $failed;
+
+        my ( @numbers, $messages );
+        $messages = '';
+        my $ok = 1;
+        for my $k ( $layout ? 0 .. $#$tuples : () ) {
+            my $tuple = $tuples->[$k];
+            next if ref $tuple ne 'ARRAY' || @$tuple != $np;    # execute gives the error
+            my $bound = 1;
+            for my $i ( 0 .. $np - 1 ) {
+                $bound = _bind( $sth, $i, $tuple->[$i] ) or last;
+            }
+            if ( !$bound ) {
+                $result[$k] = [ $sth->err, $sth->errstr, $sth->state ];
+                $sth->set_err( undef, undef );
+                next;
+            }
+            my $row = _batch_row( $sth, $layout ) // next;
+            if ( length($messages) + length($row) > $BATCH_FLUSH && @numbers ) {
+                $ok = _batch_run( $sth, $dbh, $stmt, $tr, $layout, \@numbers, \$messages, \@result )
+                    or last;
+                @numbers  = ();
+                $messages = '';
+            }
+            last if $dbh->{fbffi_no_batch};
+            push @numbers, $k;
+            $messages .= $row;
+        }
+        $ok = _batch_run( $sth, $dbh, $stmt, $tr, $layout, \@numbers, \$messages, \@result )
+            if $ok && @numbers;
+        $ok ? 1 : 0;
+    };
+    my $error = $@;
+    DBD::FirebirdFFI::API::oo( 'IMessageMetadata.release', $layout->{meta} ) if $layout;
+    DBD::FirebirdFFI::API::oo( 'ITransaction.release', $tr );
+    DBD::FirebirdFFI::API::oo( 'IStatement.release', $stmt );
+    die $error unless defined $done;
+    return unless $done;
+
+    # as after execute
+    $dbh->{ib_last_returning} = undef
+        if $sth->{fbffi_type} == DBD::FirebirdFFI::API::isc_info_sql_stmt_insert();
+    DBD::FirebirdFFI::db::_auto_commit( $dbh, $sth ) or return;
+    return \@result;
 }
 
 # SELECT ... FOR UPDATE: a name for UPDATE ... WHERE CURRENT OF
@@ -3637,19 +3951,17 @@ this driver:
 
 or, in the unpacked distribution, C<perl Makefile.PL --ffi>.
 
-=head2 Not supported
-
-=over 4
-
-=item * C<execute_array> in batches: it works, one row at a time
-
-=back
-
 =head2 Scrollable cursors
 
 L<DBD::Firebird/SCROLLABLE CURSORS> work, with a Firebird 4.0 or later client
 library (no headers are needed) and, over the network, a Firebird 5.0 or later
 server. They use the object-oriented API of the client library.
+
+=head2 Batches
+
+C<execute_array> sends the rows in batches, as in
+L<DBD::Firebird/BATCH EXECUTION>, with a Firebird 4.0 or later client library
+(no headers are needed) and server; otherwise one by one. (since 1.78)
 
 =head2 Events
 
