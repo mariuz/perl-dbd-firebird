@@ -201,7 +201,7 @@ jobs:
     - name: Install Perl dependencies
       run: |
         perl -V
-        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception FFI::Platypus
+        cpanm --notest DBI File::Which Math::BigFloat Test::CheckDeps Test::Deep Test::Exception FFI::Platypus Crypt::URandom
 
     - name: Configure
       run: perl Makefile.PL

@@ -130,12 +130,17 @@ interface.
 Today DBD::Firebird needs a C compiler, the Firebird client library and its
 headers. A pure-Perl backend would let it install anywhere Perl runs:
 
-- [ ] Implement the Firebird wire protocol in Perl (protocol 13+, SRP
-      authentication, wire encryption, optional zlib compression), the way
+- [x] Implement the Firebird wire protocol in Perl (protocol 13+, SRP
+      authentication, wire encryption), the way
       [node-firebird](https://github.com/hgourvest/node-firebird) does for
       Node.js and `firebirdsql` does for Python and Go
-- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdPP` /
-      `dbi:FirebirdPP:` with the same DSN attributes and `ib_*` methods
+- [x] Prototype of the backend `DBD::FirebirdPP` / `dbi:FirebirdPP:` with the
+      same DSN attributes: queries, parameters, transactions, BLOBs,
+      `RETURNING`, catalog methods, errors
+- [ ] The rest of the features: the `ib_*` methods, `last_insert_id`,
+      statement timeouts, ARRAY columns, streaming BLOBs, scrollable cursors,
+      batches, events, the services API, creating databases
+- [ ] zlib compression of the connection (`WireCompression`)
 - [ ] `Makefile.PL`: when no compiler or client library is found, offer to
       install only the pure-Perl backend instead of failing
 - [ ] Run the existing test suite against both backends in CI

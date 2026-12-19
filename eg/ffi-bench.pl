@@ -1,6 +1,7 @@
 #!/usr/bin/perl
 #
-#   Compare DBD::Firebird (XS) with DBD::FirebirdFFI on the same database.
+#   Compare DBD::Firebird (XS) with DBD::FirebirdFFI and, for a server of
+#   Firebird 3.0 or later, DBD::FirebirdPP on the same database.
 #
 #   usage: perl eg/ffi-bench.pl 'dbi:Firebird:db=...;host=...' user password [rows]
 #
@@ -14,7 +15,8 @@ use Time::HiRes qw(time);
 my ( $dsn, $user, $pass, $rows ) = @ARGV;
 die "usage: $0 dsn user password [rows]\n" unless $dsn;
 $rows ||= 20_000;
-( my $ffi_dsn = $dsn ) =~ s/^dbi:Firebird:/dbi:FirebirdFFI:/i;
+my @names = qw(XS FFI PP);
+my %driver = ( XS => 'Firebird', FFI => 'FirebirdFFI', PP => 'FirebirdPP' );
 
 my $table = 'FFI_BENCH';
 
@@ -51,9 +53,11 @@ my @tests = (
 );
 
 my %t;
-for my $driver ( [ XS => $dsn ], [ FFI => $ffi_dsn ] ) {
-    my ( $name, $d ) = @$driver;
-    my $dbh = DBI->connect( $d, $user, $pass, { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+for my $name (@names) {
+    ( my $d = $dsn ) =~ s/^dbi:Firebird:/dbi:$driver{$name}:/i;
+    my $dbh = eval {
+        DBI->connect( $d, $user, $pass, { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
+    } or warn("$name: $@"), next;
     eval { $dbh->do("DROP TABLE $table") };
     $dbh->do( "CREATE TABLE $table (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(30), "
             . 'amount DOUBLE PRECISION, d DATE, flag SMALLINT)' );
@@ -66,9 +70,8 @@ for my $driver ( [ XS => $dsn ], [ FFI => $ffi_dsn ] ) {
     $dbh->disconnect;
 }
 
-printf "%-48s %9s %9s %7s\n", '', 'XS', 'FFI', 'FFI/XS';
+@names = grep { $t{ $tests[0][0] }{$_} } @names;
+printf "%-44s" . ' %9s' x @names . "\n", '', @names;
 for my $test (@tests) {
-    my $r = $t{ $test->[0] };
-    printf "%-48s %8.3fs %8.3fs %6.1fx\n", $test->[0], $r->{XS}, $r->{FFI},
-        $r->{FFI} / ( $r->{XS} || 1e-9 );
+    printf "%-44s" . ' %8.3fs' x @names . "\n", $test->[0], @{ $t{ $test->[0] } }{@names};
 }
