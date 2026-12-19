@@ -2081,7 +2081,6 @@ package DBD::FirebirdFFI::st;
 use strict;
 use warnings;
 use overload ();
-use POSIX ();
 
 our $imp_data_size = 0;
 
@@ -3309,61 +3308,9 @@ sub _read_row {
     return \@row;
 }
 
-# an integer with a scale: a decimal string with -scale digits
-sub _scaled {
-    my ( $n, $scale ) = @_;
-    my $neg = $n < 0;
-    my $s = $neg ? substr( "$n", 1 ) : "$n";
-    my $digits = -$scale;
-    $s = ( '0' x ( $digits + 1 - length $s ) ) . $s if length $s <= $digits;
-    substr( $s, -$digits, 0 ) = '.';
-    return ( $neg ? '-' : '' ) . $s;
-}
-
-# a Firebird date (days since 1858-11-17) and time (1/10000 s) in a format:
-# 'ISO', 'TM' (a list like localtime()'s) or one of strftime. With an offset
-# in minutes for the time zone types.
-sub _datetime {
-    my ( $kind, $fmt, $days, $ticks, $offset ) = @_;
-
-    my $secs = int( $ticks / 10000 );
-    my @time = ( $secs % 60, int( $secs / 60 ) % 60, int( $secs / 3600 ) );
-    my ( $y, $m, $d ) = ( 1900, 1, 0 );    # a time alone: no date
-    if ( $kind ne 'time' ) {
-        my $l = $days + 2400001 + 68569;
-        my $n = int( 4 * $l / 146097 );
-        $l = $l - int( ( 146097 * $n + 3 ) / 4 );
-        my $i = int( 4000 * ( $l + 1 ) / 1461001 );
-        $l = $l - int( 1461 * $i / 4 ) + 31;
-        my $j = int( 80 * $l / 2447 );
-        $d = $l - int( 2447 * $j / 80 );
-        $l = int( $j / 11 );
-        $m = $j + 2 - 12 * $l;
-        $y = 100 * ( $n - 49 ) + $i + $l;
-    }
-
-    if ( $fmt eq 'ISO' || $fmt eq 'iso' ) {
-        my $date = sprintf '%04d-%02d-%02d', $y, $m, $d;
-        my $time = sprintf '%02d:%02d:%02d.%04d', @time[ 2, 1, 0 ], $ticks % 10000;
-        my $v = $kind eq 'date' ? $date : $kind eq 'time' ? $time : "$date $time";
-        $v .= sprintf ' %s%02d:%02d', $offset < 0 ? '-' : '+',
-            int( abs($offset) / 60 ), abs($offset) % 60
-            if defined $offset;
-        return $v;
-    }
-    if ( $fmt eq 'TM' || $fmt eq 'tm' ) {
-        my ( $wday, $yday ) = ( 0, 0 );
-        if ( $kind ne 'time' ) {
-            my $leap = $y % 4 == 0 && $y % 100 != 0 || $y % 400 == 0;
-            $wday = ( $days + 3 ) % 7;
-            $yday = ( 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 )[ $m - 1 ]
-                + $d - 1 + ( $leap && $m > 2 ? 1 : 0 );
-        }
-        return [ @time, $d, $m - 1, $y - 1900, $wday, $yday, 0,
-            ( defined $offset ? ( $ticks % 10000, $offset ) : () ) ];
-    }
-    return POSIX::strftime( $fmt, @time, $d || 1, $m - 1, $y - 1900 );
-}
+# shared with DBD::FirebirdPP
+*_scaled   = \&DBD::Firebird::Common::_scaled;
+*_datetime = \&DBD::Firebird::Common::_datetime;
 
 sub _read_blob {
     my ( $sth, $dbh, $quad, $utf8 ) = @_;

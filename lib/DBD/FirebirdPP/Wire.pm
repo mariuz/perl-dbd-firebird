@@ -1,0 +1,802 @@
+#
+#   DBD::FirebirdPP::Wire - the Firebird wire protocol
+#
+#   You may distribute under the terms of either the GNU General Public
+#   License or the Artistic License, as specified in the Perl README file.
+#
+#   One object is one connection to a server. The methods die with a
+#   DBD::FirebirdPP::Error.
+#
+
+package DBD::FirebirdPP::Wire;
+
+use 5.010;
+use strict;
+use warnings;
+
+use Socket ();
+use DBD::FirebirdPP::Auth ();
+use DBD::FirebirdPP::Crypt ();
+
+# the operations (src/remote/protocol.h)
+use constant {
+    op_connect           => 1,
+    op_accept            => 3,
+    op_reject            => 4,
+    op_disconnect        => 6,
+    op_response          => 9,
+    op_attach            => 19,
+    op_detach            => 21,
+    op_transaction       => 29,
+    op_commit            => 30,
+    op_rollback          => 31,
+    op_get_segment       => 36,
+    op_put_segment       => 37,
+    op_close_blob        => 39,
+    op_info_database     => 40,
+    op_commit_retaining  => 50,
+    op_open_blob2        => 56,
+    op_create_blob2      => 57,
+    op_allocate_statement => 62,
+    op_execute           => 63,
+    op_fetch             => 65,
+    op_fetch_response    => 66,
+    op_free_statement    => 67,
+    op_prepare_statement => 68,
+    op_set_cursor        => 69,
+    op_info_sql          => 70,
+    op_dummy             => 71,
+    op_execute2          => 76,
+    op_sql_response      => 78,
+    op_rollback_retaining => 86,
+    op_cont_auth         => 92,
+    op_ping              => 93,
+    op_accept_data       => 94,
+    op_crypt             => 96,
+    op_crypt_key_callback => 97,
+    op_cond_accept       => 98,
+};
+
+# the protocol versions: 13 is Firebird 3.0, 16 and 17 are 4.0, 18 is 5.0.
+# (19 can send small BLOBs with the rows, 20 has flags for prepare.)
+my @VERSIONS = ( 13 .. 18 );
+
+use constant {
+    ptype_lazy_send => 5,
+    INVALID_OBJECT  => 0xffff,    # the statement that was just allocated
+    DSQL_close      => 1,
+    DSQL_drop       => 2,
+};
+
+# the status vector
+use constant { arg_end => 0, arg_gds => 1, arg_string => 2, arg_number => 4,
+    arg_interpreted => 5, arg_warning => 18, arg_sql_state => 19 };
+
+use constant {
+    isc_connect_reject => 335544421,
+    isc_network_error  => 335544721,
+    isc_net_connect_err => 335544722,
+    isc_net_read_err   => 335544726,
+    isc_net_write_err  => 335544727,
+};
+
+my $READ_SIZE = 65536;
+
+# ---- the connection ----
+
+# host, port, database, user, password, dpb (clumplets: [ item, value ]),
+# timeout (of the TCP connect, in seconds), wire_crypt (Disabled, Enabled or
+# Required), wire_crypt_plugins and auth_plugins (the preferred first)
+sub connect {
+    my ( $class, %arg ) = @_;
+    my $self = bless {
+        host => $arg{host}, in => '', pos => 0, out => '', pending => 0, protocol => 0,
+    }, $class;
+    $self->{socket} = _socket( @arg{qw(host port timeout)} );
+
+    my $ok = eval {
+        my $dpb = $self->_login( \%arg );
+        $self->_send( pack( 'N2', op_attach, 0 ) . _str( $arg{database} )
+                . _str( _dpb( @{ $arg{dpb} || [] }, @$dpb ) ) );
+        $self->{db} = $self->_authenticate( $self->_op )->{object};
+        delete $self->{login};
+        1;
+    };
+    if ( !$ok ) {
+        my $error = $@;
+        $self->close;
+        die $error;
+    }
+    return $self;
+}
+
+sub _socket {
+    my ( $host, $port, $timeout ) = @_;
+    local $@;
+    my $class = eval { local $SIG{__DIE__}; require IO::Socket::IP; 1 } ? 'IO::Socket::IP'
+        : do { require IO::Socket::INET; 'IO::Socket::INET' };
+    my $socket = $class->new(
+        PeerHost => $host,
+        PeerPort => $port,
+        Proto    => 'tcp',
+        ( $timeout ? ( Timeout => $timeout ) : () ),
+    );
+    if ( !$socket ) {
+        my $reason = $@ || "$!";
+        $reason =~ s/^IO::Socket::\w+: //;
+        DBD::FirebirdPP::Error->throw( arg_gds, isc_network_error, arg_string, $host,
+            arg_gds, isc_net_connect_err, arg_interpreted, $reason );
+    }
+    binmode $socket;
+    setsockopt $socket, Socket::IPPROTO_TCP(), Socket::TCP_NODELAY(), 1;
+    setsockopt $socket, Socket::SOL_SOCKET(),  Socket::SO_KEEPALIVE(), 1;
+    return $socket;
+}
+
+# negotiate the protocol, log in and start the encryption: the DPB items that
+# op_attach needs for it
+sub _login {
+    my ( $self, $arg ) = @_;
+    my $level = ucfirst lc( $arg->{wire_crypt} || 'Enabled' );
+    _fail("WireCrypt: unknown value '$level'") unless $level =~ /^(?:Disabled|Enabled|Required)\z/;
+    my ( $user, $password ) = map { defined $_ ? $_ : '' } @{$arg}{qw(user password)};
+    my @plugins = grep { DBD::FirebirdPP::Auth->knows($_) }
+        @{ $arg->{auth_plugins} || \@DBD::FirebirdPP::Auth::PLUGINS };
+    _fail('no authentication plugin that this driver supports (Srp256, Srp, ...)') unless @plugins;
+
+    my $auth = $self->_auth( sub { DBD::FirebirdPP::Auth->new( $user, $password ) } );
+    $self->{login} = { auth => $auth, plugin => $plugins[0], plugins => \@plugins, keys => '' };
+    my $list = join ',', @plugins;
+
+    # who connects: tag, length, value; the public key in numbered parts
+    my $id = '';
+    my $n = 0;
+    my $os_user = $^O eq 'MSWin32' ? $ENV{USERNAME} : getpwuid $<;
+    require Sys::Hostname;
+    my $me = eval { local $SIG{__DIE__}; Sys::Hostname::hostname() };
+    for (
+        [ 9, $user ], [ 8, $plugins[0] ], [ 10, $list ],                  # login, plugin(s)
+        ( map { [ 7, chr( $n++ ) . $_ ] } $auth->public =~ /(.{1,254})/g ),
+        [ 11, pack 'V', $level eq 'Disabled' ? 0 : $level eq 'Enabled' ? 1 : 2 ],
+        [ 1, $os_user ], [ 4, $me ], [ 6, '' ]                        # user, host, verification
+        )
+    {
+        my ( $tag, $value ) = @$_;
+        $value = '' unless defined $value;
+        _fail('the user name is too long') if length $value > 255;
+        $id .= pack 'C C/a*', $tag, $value;
+    }
+    $self->_send( pack( 'N4', op_connect, op_attach, 3, 1 ) . _str( $arg->{database} )
+            . pack( 'N', scalar @VERSIONS ) . _str($id)
+            . join '', map { pack 'N5', 0xffff8000 | $_, 1, 0, ptype_lazy_send, 2 * ( $_ - 9 ) }
+            @VERSIONS );
+
+    my $op = $self->_op;
+    $self->_raise( $self->_response ) if $op == op_response;
+    DBD::FirebirdPP::Error->throw( arg_gds, isc_connect_reject ) if $op == op_reject;
+    $self->_unexpected($op)
+        unless $op == op_accept || $op == op_accept_data || $op == op_cond_accept;
+    ( $self->{protocol}, undef, my $type ) = $self->_ints(3);
+    $self->{protocol} &= 0x7fff;
+    $self->{lazy} = ( $type & 0xff ) == ptype_lazy_send;
+
+    my @dpb;
+    if ( $op != op_accept ) {
+        my ( $data, $name ) = ( $self->_string, $self->_string );
+        my ($authenticated) = $self->_ints(1);
+        $self->{login}{keys} = $self->_string;
+
+        if ( $op == op_cond_accept ) {
+
+            # the login comes before op_attach, and then the encryption
+            $self->_answer( $data, $name );
+            $self->_authenticate( $self->_op );
+            $self->_encrypt( $auth->{key}, $self->{login}{keys}, $arg->{wire_crypt_plugins} )
+                if $level ne 'Disabled' && $auth->{key};
+        }
+        elsif ( !$authenticated ) {
+
+            # without encryption it goes with op_attach
+            push @dpb, [ 84, $self->_proof( $data, $name ) ], [ 86, $self->{login}{plugin} ],
+                [ 85, $list ];
+        }
+    }
+    _fail('the server does not offer wire encryption, which WireCrypt=Required asks for')
+        if $level eq 'Required' && !$self->{cipher};
+    return \@dpb;
+}
+
+# the data to send for what the server sent: the proof for its salt and key, or
+# the public key if it only named a plugin
+sub _proof {
+    my ( $self, $data, $name ) = @_;
+    my $login = $self->{login};
+    if ( length $name && $name ne $login->{plugin} ) {
+        _fail( "the server asks for the authentication plugin $name, this driver offered "
+                . join ',', @{ $login->{plugins} } )
+            unless grep { $_ eq $name } @{ $login->{plugins} };
+        $login->{plugin} = $name;
+    }
+    return $login->{auth}->public unless length $data;
+    return $self->_auth( sub { $login->{auth}->proof( $login->{plugin}, $data ) } );
+}
+
+sub _answer {
+    my ( $self, $data, $name ) = @_;
+    my $answer = $self->_proof( $data, $name );
+    $self->_send( pack( 'N', op_cont_auth ) . join '', map { _str($_) }
+            $answer, $self->{login}{plugin}, join( ',', @{ $self->{login}{plugins} } ), '' );
+    return;
+}
+
+# go on with the login until the server answers the request: its response
+sub _authenticate {
+    my ( $self, $op ) = @_;
+    my $login = $self->{login};
+    while ( $op == op_cont_auth ) {
+        my ( $data, $name, undef, $keys ) = map { $self->_string } 1 .. 4;
+        $login->{keys} .= $keys;
+        $self->_answer( $data, $name );
+        $op = $self->_op;
+    }
+    $self->_unexpected($op) unless $op == op_response;
+    my $r = $self->_response;
+    $self->_raise($r);
+    $login->{keys} .= $r->{data};
+    return $r;
+}
+
+sub _auth {
+    my ( $self, $code ) = @_;
+    my $result = eval { local $SIG{__DIE__}; $code->() };
+    return $result if defined $result;
+    ( my $error = $@ ) =~ s/\s+\z//;
+    return _fail("login: $error");
+}
+
+# choose a cipher of those the server offers; none if there is no common one
+sub _encrypt {
+    my ( $self, $key, $keys, $wanted ) = @_;
+    my ( $type, %offered, %iv ) = ('');
+    for ( my $pos = 0; $pos + 2 <= length $keys; ) {
+        my ( $tag, $value ) = unpack "x$pos C C/a*", $keys;
+        $pos += 2 + length $value;
+        if    ( $tag == 0 ) { $type = $value }
+        elsif ( $tag == 1 ) { $offered{$_} = 1 for $type eq 'Symmetric' ? split( /[\s,;]+/, $value ) : () }
+        elsif ( $tag == 3 && $value =~ /^([^\0]+)\0(.*)\z/s ) { $iv{$1} = $2 }
+    }
+    my %known = map { $_ => 1 } @DBD::FirebirdPP::Crypt::PLUGINS;
+    my ($plugin) = grep { $known{$_} && $offered{$_} } @{ $wanted || \@DBD::FirebirdPP::Crypt::PLUGINS }
+        or return;
+
+    # both directions have the same key and IV; the answer is encrypted already
+    my ( $enc, $dec ) = map {
+        $self->_auth( sub { DBD::FirebirdPP::Crypt->new( $plugin, $key, $iv{$plugin} ) } )
+    } 1, 2;
+    $self->_send( pack( 'N', op_crypt ) . _str($plugin) . _str('Symmetric') );
+    $self->_flush;
+    @{$self}{qw(enc dec cipher)} = ( $enc, $dec, $plugin );
+    $self->response;
+    return;
+}
+
+sub protocol { return $_[0]{protocol} }
+sub cipher   { return $_[0]{cipher} }
+
+sub detach {
+    my ($self) = @_;
+    my $ok = eval {
+        $self->_send( pack 'N2', op_detach, $self->{db} );
+        $self->response;
+        $self->_send( pack 'N', op_disconnect );
+        $self->_flush;
+        1;
+    };
+    my $error = $@;
+    $self->close;
+    die $error unless $ok;
+    return 1;
+}
+
+sub close {
+    my ($self) = @_;
+    my $socket = delete $self->{socket} or return;
+    CORE::close($socket);
+    return;
+}
+
+sub ping {
+    my ($self) = @_;
+    $self->_send( pack 'N', op_ping );
+    return $self->response;
+}
+
+# ---- transactions ----
+
+sub start_transaction {
+    my ( $self, $tpb ) = @_;
+    $self->_send( pack( 'N2', op_transaction, $self->{db} ) . _str( $tpb // '' ) );
+    return $self->response->{object};
+}
+
+my %END = ( 'commit' => op_commit, 'rollback' => op_rollback,
+    'commit_retaining' => op_commit_retaining, 'rollback_retaining' => op_rollback_retaining );
+
+sub end_transaction {
+    my ( $self, $tr, $how ) = @_;
+    $self->_send( pack 'N2', $END{$how}, $tr );
+    $self->response;
+    return 1;
+}
+
+# ---- statements ----
+
+# the reply to the info request: [ statement handle, reply ]
+sub prepare {
+    my ( $self, $tr, $dialect, $sql, $items, $size ) = @_;
+    my $prepare = sub {
+        my ($stmt) = @_;
+        return pack( 'N4', op_prepare_statement, $tr, $stmt, $dialect ) . _str($sql)
+            . _str($items) . pack 'N', $size;
+    };
+
+    # with lazy sending both in one round trip
+    $self->_send( pack( 'N2', op_allocate_statement, $self->{db} )
+            . ( $self->{lazy} ? $prepare->(INVALID_OBJECT) : '' ) );
+    my $stmt = eval { $self->response->{object} };
+    if ( !defined $stmt ) {
+        my $error = $@;
+        eval { $self->response } if $self->{lazy} && $self->{socket};
+        die $error;
+    }
+    $self->_send( $prepare->($stmt) ) unless $self->{lazy};
+    my $r = eval { $self->response };
+    if ( !$r ) {
+        my $error = $@;
+        $self->free( $stmt, DSQL_drop ) if $self->{socket};
+        die $error;
+    }
+    return ( $stmt, $r->{data} );
+}
+
+sub statement_info {
+    my ( $self, $stmt, $items, $size ) = @_;
+    $self->_send( pack( 'N3', op_info_sql, $stmt, 0 ) . _str($items) . pack 'N', $size );
+    return $self->response->{data};
+}
+
+sub database_info {
+    my ( $self, $items, $size ) = @_;
+    $self->_send( pack( 'N3', op_info_database, $self->{db}, 0 ) . _str($items) . pack 'N', $size );
+    return $self->response->{data};
+}
+
+# run a statement with the message of its parameters (a BLR description and
+# the encoded values, or empty). With columns: the one row it returns, or
+# undef if there is none
+sub execute {
+    my ( $self, $stmt, $tr, $blr, $message, $columns ) = @_;
+    my $out = pack( 'N3', $columns ? op_execute2 : op_execute, $stmt, $tr )
+        . _str($blr) . pack( 'N2', 0, length $blr ? 1 : 0 ) . $message;
+    $out .= _str( _blr($columns) ) . pack 'N', 0 if $columns;
+    $out .= pack 'N', 0 if $self->{protocol} >= 16;    # timeout
+    $out .= pack 'N', 0 if $self->{protocol} >= 18;    # cursor flags
+    $self->_send($out);
+    my $row;
+    if ($columns) {
+        $self->_drain;
+        my $op = $self->_op;
+        if ( $op == op_response ) {    # an error
+            $self->_raise( $self->_response );
+            return;
+        }
+        $self->_unexpected($op) unless $op == op_sql_response;
+        $row = $self->_row($columns) if ( $self->_ints(1) )[0];
+    }
+    $self->response;
+    return $row;
+}
+
+# up to $count rows: ( rows, true at the end, error after these rows )
+sub fetch {
+    my ( $self, $stmt, $columns, $count ) = @_;
+    $self->_send( pack( 'N2', op_fetch, $stmt ) . _str( _blr($columns) ) . pack 'N2', 0, $count );
+    $self->_drain;
+    my @rows;
+    while (1) {
+        my $op = $self->_op;
+        if ( $op == op_response ) {
+            my $r = $self->_response;
+            return ( \@rows, 1, DBD::FirebirdPP::Error->new( @{ $r->{status} } ) );
+        }
+        $self->_unexpected($op) unless $op == op_fetch_response;
+        my ( $status, $messages ) = $self->_ints(2);
+        return ( \@rows, $status == 100 ) unless $messages;
+        push @rows, $self->_row($columns);
+    }
+}
+
+sub set_cursor {
+    my ( $self, $stmt, $name ) = @_;
+    $self->_send( pack( 'N2', op_set_cursor, $stmt ) . _str("$name\0") . pack 'N', 0 );
+    $self->response;
+    return 1;
+}
+
+# close the cursor or drop the statement: sent with the next request, and an
+# error is ignored
+sub free {
+    my ( $self, $stmt, $how ) = @_;
+    $self->{out} .= pack 'N3', op_free_statement, $stmt, $how;
+    $self->{pending}++;
+    return;
+}
+
+# ---- BLOBs (an id: 8 bytes) ----
+
+sub read_blob {
+    my ( $self, $tr, $id, $max ) = @_;
+    $self->_send( pack( 'N', op_open_blob2 ) . _str('') . pack( 'N', $tr ) . $id );
+    my $blob = $self->response->{object};
+    my ( $data, $state ) = ( '', 0 );
+    while ( $state != 2 && !( defined $max && length $data > $max ) ) {
+        $self->_send( pack 'N4', op_get_segment, $blob, 65000, 0 );
+        my $r = $self->response;
+        $state = $r->{object};    # 2: that was all
+        $data .= join '', unpack '(v/a*)*', $r->{data};
+    }
+    $self->_close_blob($blob);
+    return $data;
+}
+
+sub write_blob {
+    my ( $self, $tr, $data ) = @_;
+    $self->_send( pack( 'N', op_create_blob2 ) . _str('') . pack 'N3', $tr, 0, 0 );
+    my $r = $self->response;
+    for ( my $pos = 0; $pos < length $data; $pos += 32000 ) {
+        my $part = substr $data, $pos, 32000;
+        $self->_send( pack( 'N3', op_put_segment, $r->{object}, length $part ) . _str($part) );
+        $self->response;
+    }
+    $self->_send( pack 'N2', op_close_blob, $r->{object} );
+    $self->response;
+    return $r->{blob_id};
+}
+
+sub _close_blob {
+    my ( $self, $blob ) = @_;
+    $self->{out} .= pack 'N2', op_close_blob, $blob;
+    $self->{pending}++;
+    return;
+}
+
+# An exception that is not from here, such as the die of a program's own
+# signal handler (a timeout with alarm), leaves an answer half read. The next
+# request would take the rest for its own answer, so the connection is closed.
+for my $name ( qw(ping start_transaction end_transaction prepare statement_info
+    database_info execute fetch set_cursor read_blob write_blob) )
+{
+    no strict 'refs';
+    no warnings 'redefine';
+    my $code = \&$name;
+    *$name = sub {
+        my ( $self, $list ) = ( $_[0], wantarray );
+        my ( @result, $error );
+        {
+            local $@;
+            eval { @result = $list ? &$code : scalar &$code; 1 } and last;
+            $error = $@;
+        }
+        if ( defined $error ) {
+            $self->close unless ref $error && eval { $error->isa('DBD::FirebirdPP::Error') };
+            die $error;
+        }
+        return $list ? @result : $result[0];
+    };
+}
+
+# ---- messages: the values of a row ----
+
+# the types, by their SQL type: the BLR (a string or a function of the
+# column), and the wire format: [ bytes, format of unpack ]
+my $scaled = sub { my ($blr) = @_; return sub { chr($blr) . pack 'c', $_[0]{scale} } };
+our %TYPES = (
+    452 => [ sub { pack 'C v2', 15, $_[0]{subtype}, $_[0]{bytes} } ],    # CHAR
+    448 => [ sub { pack 'C v2', 38, $_[0]{subtype}, $_[0]{bytes} } ],    # VARCHAR
+    500   => [ $scaled->(7),  4, 'l>' ],                                 # SMALLINT
+    496   => [ $scaled->(8),  4, 'l>' ],                                 # INTEGER
+    580   => [ $scaled->(16), 8, 'q>' ],                                 # BIGINT
+    482   => [ chr 10, 4,  'f>' ],                                       # FLOAT
+    480   => [ chr 27, 8,  'd>' ],                                       # DOUBLE PRECISION
+    530   => [ chr 11, 8,  'd>' ],
+    570   => [ chr 12, 4,  'l>' ],                                       # DATE
+    560   => [ chr 13, 4,  'N' ],                                        # TIME
+    510   => [ chr 35, 8,  'l> N' ],                                     # TIMESTAMP
+    32756 => [ chr 28, 8,  'N N' ],                                      # TIME WITH TIME ZONE
+    32750 => [ chr 30, 12, 'N N l>' ],                                   # (with its offset)
+    32754 => [ chr 29, 12, 'l> N N' ],                                   # TIMESTAMP WITH TIME ZONE
+    32748 => [ chr 31, 16, 'l> N N l>' ],
+    32764 => [ chr 23, 4,  'C' ],                                        # BOOLEAN
+    520   => [ pack( 'C c', 9, 0 ), 8, 'a8' ],                           # BLOB
+    540   => [ pack( 'C c', 9, 0 ), 8, 'a8' ],                           # ARRAY
+);
+
+# the BLR of a message: each value and its NULL indicator
+sub message_blr {
+    my (@types) = @_;
+    return pack( 'C4 v', 5, 2, 4, 0, 2 * @types ) . join( '', map { "$_\x07\0" } @types )
+        . "\xff\x4c";
+}
+
+sub _blr {
+    my ($columns) = @_;
+    return $columns->[0]{blr} ||= message_blr( map {
+        my $c = $_;
+        my $type = $TYPES{ $c->{as} } or _fail("unsupported column type $c->{as}");
+        ref $type->[0] ? $type->[0]->($c) : $type->[0];
+    } @$columns );
+}
+
+# one message: the NULLs as a bitmap, then the other values. A value of
+# several numbers is an array.
+sub _row {
+    my ( $self, $columns ) = @_;
+    my $nulls = $self->_take( 4 * int( ( @$columns + 31 ) / 32 ) );
+    my @row;
+    my $i = -1;
+    for my $c (@$columns) {
+        $i++;
+        if ( vec $nulls, $i, 1 ) {
+            push @row, undef;
+            next;
+        }
+        my ( undef, $size, $format ) = @{ $TYPES{ $c->{as} } };
+        if ($size) {
+            my @v = unpack $format, $self->_take($size);
+            push @row, @v > 1 ? \@v : $v[0];
+        }
+        elsif ( $c->{as} == 452 ) {
+            push @row, $self->_take_padded( $c->{bytes} );
+        }
+        else {
+            push @row, $self->_string;
+        }
+    }
+    return \@row;
+}
+
+# ---- packets ----
+
+# a counted string, and padding to 4 bytes
+sub _str {
+    my ($s) = @_;
+    return pack( 'N', length $s ) . $s . "\0" x ( -length($s) & 3 );
+}
+
+# a DPB; version 2 has room for long values
+sub _dpb {
+    my @items = grep { defined $_->[1] } @_;
+    my $long = grep { length $_->[1] > 255 } @items;
+    return chr( $long ? 2 : 1 ) . join '', map { pack $long ? 'C V/a*' : 'C C/a*', @$_ } @items;
+}
+
+sub _send { $_[0]{out} .= $_[1]; return }
+
+sub _flush {
+    my ($self) = @_;
+    return unless length $self->{out};
+    $self->_lost(isc_net_write_err) unless $self->{socket};
+    my $data = $self->{out};
+    $self->{out} = '';
+    $data = $self->{enc}->crypt($data) if $self->{enc};
+
+    # an error, not a signal, if the server closed the connection
+    local $SIG{PIPE} = 'IGNORE';
+    my $pos = 0;
+    while ( $pos < length $data ) {
+        my $n = syswrite $self->{socket}, $data, length($data) - $pos, $pos;
+        if ( defined $n ) { $pos += $n }
+        elsif ( !$!{EINTR} ) { $self->_lost( isc_net_write_err, "$!" ) }
+    }
+    return;
+}
+
+# at least $n bytes from $self->{pos} on
+sub _need {
+    my ( $self, $n ) = @_;
+    return if length( $self->{in} ) - $self->{pos} >= $n;
+    $self->_flush;
+    $self->_lost(isc_net_read_err) unless $self->{socket};
+    substr $self->{in}, 0, $self->{pos}, '';
+    $self->{pos} = 0;
+    while ( length $self->{in} < $n ) {
+        my $data;
+        my $got = sysread $self->{socket}, $data, $READ_SIZE;
+        if ( !defined $got ) {
+            next if $!{EINTR};
+            $self->_lost( isc_net_read_err, "$!" );
+        }
+        $self->_lost(isc_net_read_err) unless $got;
+        $self->{in} .= $self->{dec} ? $self->{dec}->crypt($data) : $data;
+    }
+    return;
+}
+
+sub _take {
+    my ( $self, $n ) = @_;
+    $self->_need($n) if length( $self->{in} ) - $self->{pos} < $n;
+    my $data = substr $self->{in}, $self->{pos}, $n;
+    $self->{pos} += $n;
+    return $data;
+}
+
+sub _take_padded {
+    my ( $self, $n ) = @_;
+    return substr $self->_take( ( $n + 3 ) & ~3 ), 0, $n;
+}
+
+sub _ints   { my ( $self, $n ) = @_; return unpack 'l>*', $self->_take( 4 * $n ) }
+sub _string { my ($self) = @_; return $self->_take_padded( unpack 'N', $self->_take(4) ) }
+
+# the next operation
+sub _op {
+    my ($self) = @_;
+    while (1) {
+        my ($op) = $self->_ints(1);
+        next if $op == op_dummy;
+        if ( $op == op_crypt_key_callback ) {
+            $self->close;
+            _fail('the database is encrypted and asks for a key, which this driver does not support');
+        }
+        return $op;
+    }
+}
+
+# the rest of op_response
+sub _response {
+    my ($self) = @_;
+    my ($object) = $self->_ints(1);
+    my %r = ( object => $object, blob_id => $self->_take(8), data => $self->_string );
+    my @status;
+    while (1) {
+        my ($arg) = $self->_ints(1);
+        last if $arg == arg_end;
+        my $text = $arg == arg_string || $arg == arg_interpreted || $arg == arg_sql_state;
+        push @status, $arg, $text ? $self->_string : $self->_ints(1);
+    }
+    $r{status} = \@status;
+    return \%r;
+}
+
+# the answers to what free() and the like sent
+sub _drain {
+    my ($self) = @_;
+    while ( $self->{pending} ) {
+        $self->{pending}--;
+        my $op = $self->_op;
+        $self->_unexpected($op) unless $op == op_response;
+        $self->_response;
+    }
+    return;
+}
+
+# the answer of the server to a request; an error dies
+sub response {
+    my ($self) = @_;
+    $self->_drain;
+    my $op = $self->_op;
+    $self->_unexpected($op) unless $op == op_response;
+    my $r = $self->_response;
+    $self->_raise($r);
+    return $r;
+}
+
+# ---- errors ----
+
+sub _raise {
+    my ( $self, $r ) = @_;
+    my $status = $r->{status};
+    DBD::FirebirdPP::Error->throw(@$status)
+        if @$status && $status->[0] == arg_gds && $status->[1];
+    return;
+}
+
+# the connection is of no use after these two
+sub _lost {
+    my ( $self, $code, $reason ) = @_;
+    $self->close;
+    DBD::FirebirdPP::Error->throw( arg_gds, isc_network_error, arg_string, $self->{host},
+        arg_gds, $code, ( defined $reason ? ( arg_interpreted, $reason ) : () ) );
+}
+
+sub _unexpected {
+    my ( $self, $op ) = @_;
+    $self->close;
+    return _fail("unexpected answer of the server (operation $op); the connection is closed");
+}
+
+sub _fail { my ($text) = @_; die DBD::FirebirdPP::Error->new( arg_interpreted, $text ) }
+
+# ----------------------------------------------------------------------
+
+package DBD::FirebirdPP::Error;
+
+use strict;
+use warnings;
+
+use overload '""' => sub { $_[0]{text} }, 'bool' => sub { 1 }, fallback => 1;
+
+use constant { isc_random => 335544382, isc_sqlerr => 335544436 };
+
+# from a status vector: the text, SQLCODE and SQLSTATE, as the client library
+# has them
+sub new {
+    my ( $class, @status ) = @_;
+    require DBD::FirebirdPP::Messages;
+    my ( @lines, $state, $mapped, $exact );
+    my $first = $status[0] == 1 ? $status[1] : 0;
+    my $sqlcode;
+    while (@status) {
+        my ( $type, $value ) = splice @status, 0, 2;
+        if ( $type == 19 ) { $state = $value }    # arg_sql_state
+        elsif ( $type == 5 ) { push @lines, $value }
+        elsif ( $type == 1 || $type == 18 ) {
+            my @args;
+            push @args, ( splice @status, 0, 2 )[1]
+                while @status && ( $status[0] == 2 || $status[0] == 4 );
+            $sqlcode = $args[0] if $type == 1 && $value == isc_sqlerr && !defined $sqlcode;
+            my $m = DBD::FirebirdPP::Messages::get($value);
+            push @lines, $m ? _format( $m->[2], @args ) : "unknown ISC error $value";
+            if ( $type == 1 && $m && length $m->[1] && !$exact
+                && $value != isc_random && $value != isc_sqlerr && $m->[1] ne '00000' )
+            {
+                $mapped = $m->[1];
+                $exact  = $mapped !~ /^(?:22000|42000|HY000)\z/;    # not a general one
+            }
+        }
+        else { push @lines, "error $value" }
+    }
+
+    # the message of the SQLCODE comes first
+    if ($first) {
+        my $m = DBD::FirebirdPP::Messages::get($first);
+        $sqlcode = $m && length $m->[0] ? $m->[0] : -999 unless defined $sqlcode;
+        my $text = DBD::FirebirdPP::Messages::get(
+            0x14000000 | ( $sqlcode < 0 ? 13 << 16 | 1000 + $sqlcode : 14 << 16 | $sqlcode ) );
+        unshift @lines, $text ? _format( $text->[2] ) : "SQLCODE $sqlcode";
+    }
+    return bless {
+        sqlcode => $sqlcode || -1,
+        state   => $state || $mapped || 'HY000',
+        text    => join( "\n-", @lines ),
+        gds     => $first,
+    }, $class;
+}
+
+sub throw { my $class = shift; die $class->new(@_) }
+
+sub _format {
+    my ( $text, @args ) = @_;
+
+    # a server of Firebird 6.0 sends names in quotes, which the text has too
+    my %quoted = map { $_ => 1 } grep { ( $args[ $_ - 1 ] // '' ) =~ /^".*"\z/s } 1 .. @args;
+    $text =~ s/"\@(\d)"/$quoted{$1} ? "\@$1" : qq{"\@$1"}/ge;
+    $text =~ s/\@(\d)/defined $args[ $1 - 1 ] ? $args[ $1 - 1 ] : ''/ge;
+    return $text;
+}
+
+1;
+
+__END__
+
+=head1 NAME
+
+DBD::FirebirdPP::Wire - the Firebird wire protocol
+
+=head1 DESCRIPTION
+
+Part of L<DBD::FirebirdPP>: a connection to a Firebird server (protocol
+versions 13 to 18, Firebird 3.0 and later) over TCP, with the login,
+encryption, transactions, statements and BLOBs. Its interface is internal.
+
+=cut

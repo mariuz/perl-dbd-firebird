@@ -46,6 +46,10 @@ with most of the features of the first: it calls the client library through
 [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus), so it needs no C
 compiler and no Firebird headers; see `perldoc DBD::FirebirdFFI`.
 
+`DBD::FirebirdPP` (`dbi:FirebirdPP:`) is a first prototype of a driver in Perl
+only: it speaks the Firebird wire protocol itself and does not need the client
+library either. It has the basic features; see `perldoc DBD::FirebirdPP`.
+
 ## Installation
 
 From CPAN:

@@ -1,0 +1,1030 @@
+#
+#   DBD::FirebirdPP - DBI driver for Firebird in Perl only
+#
+#   Copyright (c) 2026 the DBD::Firebird authors
+#
+#   You may distribute under the terms of either the GNU General Public
+#   License or the Artistic License, as specified in the Perl README file.
+#
+
+package DBD::FirebirdPP;
+
+use 5.010;
+use strict;
+use warnings;
+
+use Config ();
+use DBI 1.41 ();
+
+use DBD::Firebird::Common ();
+use DBD::FirebirdPP::Wire ();
+
+our $VERSION = '0.01';
+
+our $drh;
+our ( $err, $errstr, $sqlstate ) = ( 0, '', '' );
+
+sub driver {
+    return $drh if $drh;
+    my ( $class, $attr ) = @_;
+    die "DBD::FirebirdPP needs a perl with 64-bit integers\n" if $Config::Config{ivsize} < 8;
+
+    $drh = DBI::_new_drh(
+        "${class}::dr",
+        {   Name        => 'FirebirdPP',
+            Version     => $VERSION,
+            Err         => \$err,
+            Errstr      => \$errstr,
+            State       => \$sqlstate,
+            Attribution => "DBD::FirebirdPP $VERSION (pure Perl)",
+        }
+    );
+    return $drh;
+}
+
+sub CLONE { undef $drh }
+
+# run a call of the protocol; an error is set in the handle
+sub _try {
+    my ( $h, $code ) = @_;
+    my $result;
+    return $result if eval { local $SIG{__DIE__}; $result = $code->(); 1 };
+    return _set_error( $h, $@ );
+}
+
+sub _set_error {
+    my ( $h, $e ) = @_;
+    $h->set_err( ref $e ? @{$e}{qw(sqlcode text state)} : ( -1, $e, 'HY000' ) );
+    return;
+}
+
+# ----------------------------------------------------------------------
+
+package DBD::FirebirdPP::dr;
+
+use strict;
+use warnings;
+
+our $imp_data_size = 0;
+
+# connection options of the DSN or connect(): [ DPB item, is a number ]
+my %DPB_OPTIONS = (
+    ib_charset           => [ 48,  0 ],
+    ib_role              => [ 60,  0 ],
+    ib_cache             => [ 5,   1 ],
+    ib_dbkey_scope       => [ 47,  1 ],
+    ib_session_time_zone => [ 91,  0 ],
+    ib_set_bind          => [ 93,  0 ],
+    ib_decfloat_round    => [ 94,  0 ],
+    ib_decfloat_traps    => [ 95,  0 ],
+    ib_parallel_workers  => [ 100, 1 ],
+    ib_search_path       => [ 105, 0 ],
+);
+
+sub connect {
+    my ( $drh, $dsn, $user, $pass, $attr ) = @_;
+    $attr = DBD::Firebird::Common::_ib_names( $attr || {} );
+
+    # the DSN as the XS driver reads it; its parameters by their ib_ names
+    my $p = {};
+    DBD::Firebird::Common->_OdbcParse( $dsn, $p, \@DBD::Firebird::Common::DSN_KEYS );
+    $p = DBD::Firebird::Common::_ib_names($p);
+    my $db = $p->{database} || $ENV{ISC_DATABASE};
+    return $drh->set_err( -1, 'no database in the DSN', 'HY000' )
+        unless defined $db && length $db;
+    my ( $host, $port, $path ) = _parse_database($db);
+
+    $user = $ENV{ISC_USER}     unless defined $user && length $user;
+    $pass = $ENV{ISC_PASSWORD} unless defined $pass && length $pass;
+    my $option  = sub { defined $p->{ $_[0] } ? $p->{ $_[0] } : $attr->{ $_[0] } };
+    my $dialect = $option->('ib_dialect') || 3;
+    return $drh->set_err( -1, 'Positive timeout required', 'HY000' )
+        if defined $p->{timeout} && !( $p->{timeout} > 0 );
+
+    my $bytes = sub { my $v = "$_[0]"; utf8::encode($v) if utf8::is_utf8($v); return $v };
+    my @dpb = (
+        [ 77, '' ],    # the strings are UTF-8
+        [ 28, defined $user ? $bytes->($user) : undef ],
+        [ 63, pack 'V', $dialect ],
+        [ 71, pack 'V', $$ ],
+        [ 74, $bytes->($0) ],
+    );
+    for my $name ( sort keys %DPB_OPTIONS ) {
+        my $value = $option->($name);
+        next unless defined $value && length $value;
+        my ( $item, $is_int ) = @{ $DPB_OPTIONS{$name} };
+        push @dpb, [ $item, $is_int ? pack( 'V', $value ) : $bytes->($value) ];
+    }
+    my $triggers = $option->('ib_db_triggers');
+    push @dpb, [ 72, "\1" ] if defined $triggers && !$triggers;
+
+    # fb_config: the entries of firebird.conf that the client library would use
+    my %config;
+    for ( split /[\r\n;]+/, $option->('ib_config') // '' ) {
+        $config{ lc $1 } = $2 if /^\s*(\w+)\s*=\s*(.*?)\s*\z/;
+    }
+    my $list = sub { defined $config{ $_[0] } ? [ split /[\s,]+/, $config{ $_[0] } ] : undef };
+
+    my $wire = DBD::FirebirdPP::_try( $drh, sub {
+        DBD::FirebirdPP::Wire->connect(
+            host               => $host,
+            port               => $port,
+            database           => $bytes->($path),
+            user               => defined $user ? $bytes->($user) : undef,
+            password           => defined $pass ? $bytes->($pass) : undef,
+            timeout            => $p->{timeout},
+            dpb                => \@dpb,
+            wire_crypt         => $config{wirecrypt},
+            wire_crypt_plugins => $list->('wirecryptplugin'),
+            auth_plugins       => $list->('authclient'),
+        );
+    } ) or return;
+
+    my ($name) = $dsn =~ /(db=[^;]+)/;
+    $name ||= "db=$db";
+    my ( $outer, $dbh ) = DBI::_new_dbh( $drh, { Name => $name } );
+    $dbh->{fbpp_wire}    = $wire;
+    $dbh->{fbpp_dialect} = $dialect;
+    $dbh->{fbpp_sths}    = {};
+    $dbh->{fbpp_ddl}     = 0;
+    $dbh->{fbpp_cursors} = 0;
+    $dbh->{ib_charset}   = $option->('ib_charset');
+    $dbh->{$_} = 0 for qw(ib_enable_utf8 ib_bignum ib_softcommit ib_dbi_metadata ib_auto_returning);
+    $dbh->{ib_embedded}        = '';
+    $dbh->{ib_dateformat}      = '%x';
+    $dbh->{ib_timeformat}      = '%X';
+    $dbh->{ib_timestampformat} = '%c';
+    $dbh->STORE( Active => 1 );
+    return $outer;
+}
+
+# host, port and path of host:path, host/port:path, [IPv6]/port:path or
+# inet://host:port/path; without a host the local one
+sub _parse_database {
+    my ($db) = @_;
+    my ( $host, $port, $path );
+    if ( $db =~ m{^inet[46]?://(?:(\[[^\]]+\]|[^/:]+)(?::(\w+))?)?/(.+)\z}is ) {
+        ( $host, $port, $path ) = ( $1, $2, $3 );
+    }
+    elsif ( $db =~ m{^(\[[^\]]+\]|[^/\\:]{2,})(?:/(\w+))?:(.+)\z}s ) {    # (not C:\...)
+        ( $host, $port, $path ) = ( $1, $2, $3 );
+    }
+    else { $path = $db }
+    $host = 'localhost' unless defined $host;
+    $host =~ s/^\[(.*)\]\z/$1/;
+    return ( $host, $port || 3050, $path );
+}
+
+sub data_sources { return () }
+
+sub disconnect_all { }
+
+# ----------------------------------------------------------------------
+
+package DBD::FirebirdPP::db;
+
+use strict;
+use warnings;
+use Scalar::Util ();
+
+# the catalog methods, get_info, type_info_all of DBD::Firebird
+BEGIN { DBD::Firebird::Common->install_db(__PACKAGE__) }
+
+our $imp_data_size = 0;
+
+sub _start_tx {
+    my ( $dbh, $h ) = @_;
+    return 1 if defined $dbh->{fbpp_tr};
+    my $tr = DBD::FirebirdPP::_try( $h, sub { $dbh->{fbpp_wire}->start_transaction } );
+    return unless defined $tr;
+    $dbh->{fbpp_tr} = $tr;
+    return 1;
+}
+
+# the transaction ends: the open cursors with it, and after DDL also the
+# prepared statements, which would keep their tables in use. fb_softcommit
+# keeps the transaction (unless $hard).
+sub _end_tx {
+    my ( $dbh, $h, $commit, $hard ) = @_;
+    my $ddl = $dbh->{fbpp_ddl};
+    $dbh->{fbpp_ddl} = 0;
+    my $tr = $dbh->{fbpp_tr};
+    return 1 unless defined $tr;
+    my $how = $commit ? 'commit' : 'rollback';
+    my $retain = $dbh->{ib_softcommit} && !$ddl && !$hard;
+    if ($retain) {
+        $how .= '_retaining';
+    }
+    else {
+        for my $sth ( grep { defined } values %{ $dbh->{fbpp_sths} } ) {
+            if ($ddl) {
+                DBD::FirebirdPP::st::_drop($sth);
+                $sth->STORE( Active => 0 );
+            }
+            elsif ( $sth->{fbpp_open} ) {
+                DBD::FirebirdPP::st::_close_cursor( $sth, $dbh );
+                $sth->STORE( Active => 0 );
+            }
+        }
+    }
+    my $ok = DBD::FirebirdPP::_try( $h, sub { $dbh->{fbpp_wire}->end_transaction( $tr, $how ) } );
+    $dbh->{fbpp_tr} = undef if $ok && !$retain || !$dbh->{fbpp_wire}{socket};
+    return $ok;
+}
+
+# under AutoCommit: commit once no cursor is open (after DDL: at once)
+sub _auto_commit {
+    my ( $dbh, $h ) = @_;
+    return 1 unless $dbh->{AutoCommit};
+    return 1 if $dbh->{fbpp_cursors} && !$dbh->{fbpp_ddl} && !$dbh->{ib_softcommit};
+    return _end_tx( $dbh, $h, 1 );
+}
+
+sub commit {
+    my ($dbh) = @_;
+    if ( $dbh->{AutoCommit} ) {
+        warn "commit ineffective with AutoCommit enabled" if $dbh->FETCH('Warn');
+        return 1;
+    }
+    return _end_tx( $dbh, $dbh, 1 );
+}
+
+sub rollback {
+    my ($dbh) = @_;
+    if ( $dbh->{AutoCommit} ) {
+        warn "rollback ineffective with AutoCommit enabled" if $dbh->FETCH('Warn');
+        return 1;
+    }
+    return _end_tx( $dbh, $dbh, 0 );
+}
+
+sub do {
+    my ( $dbh, $statement, $attr, @params ) = @_;
+    my $sth = $dbh->prepare( $statement, $attr ) or return undef;
+    my $rv = $sth->execute(@params);
+    return undef unless defined $rv;
+    $sth->finish if $sth->FETCH('Active');    # (a RETURNING)
+    return $rv;
+}
+
+sub prepare {
+    my ( $dbh, $statement, $attr ) = @_;
+    return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbpp_wire};
+    $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
+    for my $name (qw(scrollable blob_stream timeout)) {
+        return $dbh->set_err( 2, "fb_$name is not supported by DBD::FirebirdPP yet", 'HYC00' )
+            if $attr->{"ib_$name"};
+    }
+
+    my ( $outer, $sth ) = DBI::_new_sth( $dbh, { Statement => $statement } );
+    $sth->{fbpp_dbh} = $dbh;
+    Scalar::Util::weaken( $sth->{fbpp_dbh} );
+    for my $name (qw(ib_dateformat ib_timeformat ib_timestampformat)) {
+        $sth->{$name} = $dbh->{$name};
+        for my $value ( $attr->{ib_time_all}, $attr->{$name} ) {
+            $sth->{$name} = $value if _is_format($value);
+        }
+    }
+    for my $k ( grep { !/^ib_/ } keys %$attr ) {    # ChopBlanks ...
+        $sth->STORE( $k, $attr->{$k} );
+    }
+
+    DBD::FirebirdPP::st::_prepare( $sth, $dbh, $statement ) or return;
+    $dbh->{fbpp_sths}{ Scalar::Util::refaddr($sth) } = $sth;
+    Scalar::Util::weaken( $dbh->{fbpp_sths}{ Scalar::Util::refaddr($sth) } );
+    return $outer;
+}
+
+# a date or time format, as the XS driver takes it
+sub _is_format { return defined $_[0] && length $_[0] >= 2 && length $_[0] <= 30 }
+
+sub ping {
+    my ($dbh) = @_;
+    return 0 unless $dbh->FETCH('Active') && $dbh->{fbpp_wire};
+    return eval { local $SIG{__DIE__}; $dbh->{fbpp_wire}->ping; 1 } ? 1 : 0;
+}
+
+sub disconnect {
+    my ($dbh) = @_;
+    return 1 unless $dbh->{fbpp_wire};
+    $dbh->STORE( Active => 0 );
+    my $alive = $dbh->{fbpp_wire}{socket};
+    _end_tx( $dbh, $dbh, 0, 1 ) if $alive;    # as the XS driver: roll back
+    for my $sth ( values %{ $dbh->{fbpp_sths} } ) {
+        DBD::FirebirdPP::st::_drop($sth) if $sth;
+    }
+    my $wire = delete $dbh->{fbpp_wire};
+    return 1 unless $alive && $wire->{socket};
+    return DBD::FirebirdPP::_try( $dbh, sub { $wire->detach } );
+}
+
+sub STORE {
+    my ( $dbh, $attr, $value ) = @_;
+    if ( $attr eq 'AutoCommit' ) {
+        my $on = $value ? 1 : 0;
+        if ( $on && !$dbh->{AutoCommit} && $dbh->{fbpp_wire} ) {
+            _end_tx( $dbh, $dbh, 1 ) or return;
+        }
+        $dbh->{AutoCommit} = $on;
+        return 1;
+    }
+    if ( my $key = _attr_key($attr) ) {
+        if ( $key eq 'ib_enable_utf8' ) {    # only with the UTF8 charset
+            my $cs = $dbh->{ib_charset};
+            if ( $value && !( defined $cs && uc $cs eq 'UTF8' ) ) {
+                require Carp;
+                Carp::croak( 'fb_enable_utf8 requires fb_charset=UTF8 in DSN (you gave '
+                        . ( defined $cs ? $cs : '<nothing>' ) . ')' );
+            }
+            $value = $value ? 1 : 0;
+        }
+        elsif ( $key eq 'ib_softcommit' ) {
+            my $was = $dbh->{$key};
+            $dbh->{$key} = $value ? 1 : 0;
+            return $was && !$value ? _end_tx( $dbh, $dbh, 1 ) : 1;
+        }
+        elsif ( $key eq 'ib_bignum' ) {
+            require Math::BigFloat if $value;
+            $value = $value ? 1 : 0;
+        }
+        elsif ( $key =~ /^ib_(?:dbi_metadata|auto_returning|timeout)\z/ ) {
+            ( my $name = $key ) =~ s/^ib_/fb_/;
+            return $dbh->set_err( 2, "$name is not supported by DBD::FirebirdPP yet", 'HYC00' )
+                if $value;
+            $value = 0;
+        }
+        elsif ( $key eq 'ib_time_all' ) {
+            if ( _is_format($value) ) {
+                $dbh->{$_} = $value for qw(ib_dateformat ib_timeformat ib_timestampformat);
+            }
+            return 1;
+        }
+        elsif ( $key =~ /format$/ ) {
+            return 1 unless _is_format($value);
+        }
+        elsif ( $key eq 'ib_embedded' ) {
+            return 1;    # read only
+        }
+        $dbh->{$key} = $value;
+        return 1;
+    }
+    return $dbh->SUPER::STORE( $attr, $value );
+}
+
+# fb_x and ib_x are one attribute: its key in the handle
+sub _attr_key { return $_[0] =~ /^(?:ib|fb)_(\w+)/ ? "ib_$1" : undef }
+
+sub FETCH {
+    my ( $dbh, $attr ) = @_;
+    return $dbh->{AutoCommit} if $attr eq 'AutoCommit';
+    if ( my $key = _attr_key($attr) ) {
+        return $dbh->{$key};
+    }
+    return $dbh->SUPER::FETCH($attr);
+}
+
+sub DESTROY {
+    my ($dbh) = @_;
+    return if $dbh->FETCH('InactiveDestroy');    # a forked child's copy
+    $dbh->disconnect if $dbh->{fbpp_wire};
+}
+
+# ----------------------------------------------------------------------
+
+package DBD::FirebirdPP::st;
+
+use strict;
+use warnings;
+
+our $imp_data_size = 0;
+
+BEGIN { DBD::Firebird::Common->install_st(__PACKAGE__) }    # bind_param_array, execute_for_fetch
+
+use constant {
+    SQL_TEXT         => 452,   SQL_VARYING         => 448,   SQL_SHORT     => 500,
+    SQL_LONG         => 496,   SQL_INT64           => 580,   SQL_FLOAT     => 482,
+    SQL_DOUBLE       => 480,   SQL_TIMESTAMP       => 510,   SQL_TYPE_DATE => 570,
+    SQL_TYPE_TIME    => 560,   SQL_BLOB            => 520,   SQL_ARRAY     => 540,
+    SQL_BOOLEAN      => 32764, SQL_INT128          => 32752, SQL_DEC16     => 32760,
+    SQL_DEC34        => 32762, SQL_TIMESTAMP_TZ    => 32754, SQL_TIME_TZ   => 32756,
+    SQL_TIME_TZ_EX   => 32750, SQL_TIMESTAMP_TZ_EX => 32748,
+};
+
+# the statement types
+use constant { stmt_select => 1, stmt_insert => 2, stmt_update => 3, stmt_delete => 4,
+    stmt_ddl => 5, stmt_exec_procedure => 8, stmt_select_for_upd => 12 };
+
+# DBI type codes, as the XS driver has them
+my %DBI_TYPE = (
+    SQL_TEXT()            => DBI::SQL_CHAR(),
+    SQL_VARYING()         => DBI::SQL_VARCHAR(),
+    SQL_SHORT()           => DBI::SQL_SMALLINT(),
+    SQL_LONG()            => DBI::SQL_INTEGER(),
+    SQL_INT64()           => DBI::SQL_BIGINT(),
+    SQL_FLOAT()           => DBI::SQL_FLOAT(),
+    SQL_DOUBLE()          => DBI::SQL_DOUBLE(),
+    SQL_TIMESTAMP()       => DBI::SQL_TIMESTAMP(),
+    SQL_TYPE_DATE()       => DBI::SQL_DATE(),
+    SQL_TYPE_TIME()       => DBI::SQL_TIME(),
+    SQL_TIMESTAMP_TZ()    => DBI::SQL_TIMESTAMP(),
+    SQL_TIMESTAMP_TZ_EX() => DBI::SQL_TIMESTAMP(),
+    SQL_TIME_TZ()         => DBI::SQL_TYPE_TIME(),
+    SQL_TIME_TZ_EX()      => DBI::SQL_TYPE_TIME(),
+    SQL_ARRAY()           => DBI::SQL_ARRAY(),
+    SQL_INT128()          => DBI::SQL_DECIMAL(),
+    SQL_DEC16()           => DBI::SQL_DECIMAL(),
+    SQL_DEC34()           => DBI::SQL_DECIMAL(),
+    SQL_BOOLEAN()         => DBI::SQL_BOOLEAN(),
+);
+
+# the types read as text, which the server formats: the text length
+my %AS_TEXT = ( SQL_INT128() => 48, SQL_DEC16() => 32, SQL_DEC34() => 48 );
+
+# bytes per character of the multi-byte character sets (RDB$CHARACTER_SETS)
+my %BYTES_PER_CHAR = ( 3 => 3, 4 => 4, 5 => 2, 6 => 2, 44 => 2, 56 => 2, 57 => 2,
+    67 => 2, 68 => 2, 69 => 4 );
+
+# the count that is the number of rows of a statement (isc_info_req_*)
+my %COUNT_ITEM = ( stmt_insert() => 14, stmt_update() => 15, stmt_delete() => 16 );
+
+# the description of the columns and parameters (isc_info_sql_*)
+use constant { info_end => 1, info_truncated => 2, info_select => 4, info_bind => 5,
+    info_describe_vars => 7, info_describe_end => 8, info_sqlda_seq => 9,
+    info_sqlda_start => 20, info_stmt_type => 21, info_records => 23 };
+my %VAR_ITEM = ( 11 => 'type', 12 => 'subtype', 13 => 'scale', 14 => 'len',
+    16 => 'name', 17 => 'relname', 19 => 'alias' );
+my $DESCRIBE = pack 'C*', info_describe_vars, info_sqlda_seq,
+    ( sort { $a <=> $b } keys %VAR_ITEM ), info_describe_end;
+our $INFO_SIZE = 32000;
+
+my $GONE = 'statement handle is no longer valid: prepared statements are dropped when a '
+    . 'transaction that ran DDL ends; prepare it again';
+
+sub _dbh { return $_[0]->{fbpp_dbh} }
+
+# little-endian, signed
+sub _int {
+    my ($bytes) = @_;
+    my $n = length $bytes or return 0;
+    return $n >= 8 ? unpack( 'q<', $bytes ) : $n == 4 ? unpack( 'l<', $bytes )
+        : $n == 2 ? unpack( 's<', $bytes ) : unpack 'c', $bytes;
+}
+
+sub _prepare {
+    my ( $sth, $dbh, $statement ) = @_;
+    DBD::FirebirdPP::db::_start_tx( $dbh, $sth ) or return;
+    utf8::encode($statement) if utf8::is_utf8($statement);
+
+    my $wire = $dbh->{fbpp_wire};
+    my ( $cols, $params ) = ( [], [] );
+    my %vars = ( info_select() => $cols, info_bind() => $params );
+    my $type = 0;
+    DBD::FirebirdPP::_try( $sth, sub {
+        my $items = pack( 'C2', info_stmt_type, info_select ) . $DESCRIBE
+            . chr(info_bind) . $DESCRIBE;
+        ( $sth->{fbpp_stmt}, my $reply ) =
+            $wire->prepare( $dbh->{fbpp_tr}, $dbh->{fbpp_dialect}, $statement, $items, $INFO_SIZE );
+        my $cut = _describe( $reply, \%vars, \$type );
+
+        # a reply that did not fit is continued from the next variable
+        while ($cut) {
+            my $n = @$cols + @$params;
+            my $request = '';
+            for my $kind ( info_select, info_bind ) {
+                $request .= pack( 'C2 v C', info_sqlda_start, 2, 1 + @{ $vars{$kind} }, $kind )
+                    . $DESCRIBE;
+            }
+            $cut = _describe( $wire->statement_info( $sth->{fbpp_stmt}, $request, $INFO_SIZE ), \%vars );
+            die "the description of the statement is too long\n" if $cut && $n == @$cols + @$params;
+        }
+        1;
+    } ) or return;
+    $sth->{fbpp_type} = $type;
+
+    # INSERT/UPDATE/DELETE/MERGE ... RETURNING: of one row (run like a
+    # procedure) or of several rows (a cursor, Firebird 5.0+)
+    my $dml = $statement =~ /^\s*(?:INSERT|UPDATE|DELETE|MERGE)(?![A-Za-z0-9])/i;
+    $sth->{fbpp_returning}  = $dml && $type == stmt_exec_procedure;
+    $sth->{fbpp_dml_cursor} = $dml && $type == stmt_select;
+
+    my $size = 8;
+    for my $c (@$cols) {
+        $c->{as}    = $c->{type};
+        $c->{bytes} = $c->{len};
+        if ( my $len = $AS_TEXT{ $c->{type} } ) {
+            @{$c}{qw(as bytes subtype)} = ( SQL_VARYING, $len, 0 );
+        }
+        my $charset = $c->{subtype} & 0xff;
+        $c->{bpc}    = $BYTES_PER_CHAR{$charset} if $c->{type} == SQL_TEXT;
+        $c->{utf8cs} = $charset == 3 || $charset == 4;
+        $size += 8 + $c->{bytes};
+    }
+
+    # rows per round trip: about 64 KB; one where the cursor's position counts
+    my $batch = int( 65536 / $size ) || 1;
+    $sth->{fbpp_batch} = $type == stmt_select_for_upd ? 1 : $batch > 1000 ? 1000 : $batch;
+    $sth->{NAME} = [ map { length $cols->[$_]{alias} ? $cols->[$_]{alias} : "COLUMN$_" } 0 .. $#$cols ];
+    $sth->{fbpp_cols}   = $cols;
+    $sth->{fbpp_params} = $params;
+    $sth->{fbpp_bind}   = [];
+    $sth->{fbpp_values} = {};
+    $sth->STORE( NUM_OF_PARAMS => scalar @$params );
+    $sth->STORE( NUM_OF_FIELDS => scalar @$cols );
+    return 1;
+}
+
+# add the variables of an info reply; true if it was cut
+sub _describe {
+    my ( $reply, $vars, $type ) = @_;
+    my ( $pos, $list, $var ) = (0);
+    while ( $pos < length $reply ) {
+        my $item = ord substr $reply, $pos++, 1;
+        return 0 if $item == info_end;
+        return 1 if $item == info_truncated;
+        if ( $item == info_select || $item == info_bind ) { $list = $vars->{$item}; next }
+        if ( $item == info_describe_end ) { push @$list, $var if $var; undef $var; next }
+        my $value = unpack "x$pos v/a*", $reply;
+        $pos += 2 + length $value;
+        if    ( $item == info_stmt_type ) { $$type = _int($value) if $type }
+        elsif ( $item == info_sqlda_seq ) { $var = { map { $_ => '' } values %VAR_ITEM } }
+        elsif ( my $name = $VAR_ITEM{$item} ) {
+            $var->{$name} = $item <= 14 ? _int($value) : $value;
+            if ( $item == 11 ) {
+                $var->{nullable} = $var->{type} & 1;
+                $var->{type} &= ~1;
+            }
+        }
+    }
+    return 1;
+}
+
+sub bind_param {
+    my ( $sth, $param, $value, $attr ) = @_;
+    return $sth->set_err( -1, "bind_param: parameter $param out of range", 'HY000' )
+        if $param !~ /^\d+$/ || $param < 1 || $param > @{ $sth->{fbpp_params} };
+    return _bind( $sth, $param - 1, $value );
+}
+
+# check a value as the XS driver does, and keep it for execute
+sub _bind {
+    my ( $sth, $i, $value ) = @_;
+    my $p = $sth->{fbpp_params}[$i];
+    if ( !defined $value ) {
+        return $sth->set_err( 1, "You have not provided a value for non-nullable parameter #$i.", 'HY000' )
+            unless $p->{nullable};
+        delete $sth->{fbpp_values}{ $i + 1 };
+        $sth->{fbpp_bind}[$i] = undef;
+        return 1;
+    }
+    my $type = $p->{type};
+    return $sth->set_err( 2, 'ARRAY parameters are not supported by DBD::FirebirdPP yet', 'HYC00' )
+        if $type == SQL_ARRAY;
+    $sth->{fbpp_values}{ $i + 1 } = $value;
+    if ( $type != SQL_BOOLEAN ) {
+        my $bytes = "$value";
+        utf8::encode($bytes) if utf8::is_utf8($bytes);
+        my $max = $type == SQL_TEXT || $type == SQL_VARYING ? $p->{len} : $AS_TEXT{$type} ? 64 : undef;
+        return $sth->set_err( 2, sprintf(
+                'String truncation (%s): attempted to bind %d octets to column sized %d',
+                $type == SQL_TEXT ? 'SQL_TEXT' : 'SQL_VARYING', length $bytes, $max ), 'HY000' )
+            if defined $max && length $bytes > $max;
+        $value = $bytes;
+    }
+    $sth->{fbpp_bind}[$i] = $value;
+    return 1;
+}
+
+# the message of the parameters, as text for most, which the server converts:
+# its BLR and the values
+sub _message {
+    my ( $sth, $dbh ) = @_;
+    my $params = $sth->{fbpp_params};
+    return ( '', '' ) unless @$params;
+    my @blr;
+    my $nulls = "\0" x ( 4 * int( ( @$params + 31 ) / 32 ) );
+    my $data  = '';
+    for my $i ( 0 .. $#$params ) {
+        my $p     = $params->[$i];
+        my $value = $sth->{fbpp_bind}[$i];
+        my $type  = $p->{type};
+        if ( !defined $value ) {
+            vec( $nulls, $i, 1 ) = 1;
+            push @blr, pack 'C v', 37, 1;
+        }
+        elsif ( $type == SQL_BLOB ) {
+            push @blr, pack 'C c', 9, 0;
+            $data .= $dbh->{fbpp_wire}->write_blob( $dbh->{fbpp_tr}, $value );
+        }
+        elsif ( $type == SQL_BOOLEAN ) {    # as Perl sees it, like the XS driver
+            push @blr, chr 23;
+            $data .= $value ? "\1\0\0\0" : "\0\0\0\0";
+        }
+        else {
+            die 'a value of more than 32767 bytes for parameter ' . ( $i + 1 ) . "\n"
+                if length $value > 32767;
+            push @blr, $type == SQL_TEXT || $type == SQL_VARYING
+                ? pack( 'C v2', 38, $p->{subtype} & 0xffff, length $value )
+                : pack( 'C v', 37, length $value );
+            $data .= DBD::FirebirdPP::Wire::_str($value);
+        }
+    }
+    return ( DBD::FirebirdPP::Wire::message_blr(@blr), $nulls . $data );
+}
+
+sub execute {
+    my ( $sth, @bind ) = @_;
+    my $dbh = _dbh($sth) or return $sth->set_err( -1, 'the database handle is gone', 'HY000' );
+    if (@bind) {
+        return $sth->set_err( -1, sprintf( 'execute: %d values for %d parameters',
+                scalar @bind, scalar @{ $sth->{fbpp_params} } ), 'HY000' )
+            if @bind != @{ $sth->{fbpp_params} };
+        for my $i ( 0 .. $#bind ) {
+            _bind( $sth, $i, $bind[$i] ) or return;
+        }
+    }
+    if ( $sth->FETCH('Active') ) {
+        my $values = $sth->{fbpp_values};
+        $sth->finish;
+        $sth->{fbpp_values} = $values;
+    }
+    return $sth->set_err( 2, $GONE, 'HY000' )
+        unless defined $sth->{fbpp_stmt} && $dbh->{fbpp_wire};
+    DBD::FirebirdPP::db::_start_tx( $dbh, $sth ) or return;
+
+    my $type = $sth->{fbpp_type};
+    my $cols = $sth->{fbpp_cols};
+    my $cursor = $type == stmt_select || $type == stmt_select_for_upd;
+    $sth->{fbpp_rows}    = 0;
+    $sth->{fbpp_pending} = undef;
+    $dbh->{fbpp_ddl}++ if $type == stmt_ddl;
+
+    my ( $row, $rows );
+    my $ok = eval {
+        local $SIG{__DIE__};
+        my $wire = $dbh->{fbpp_wire};
+        my ( $blr, $message ) = _message( $sth, $dbh );
+        $row = $wire->execute( $sth->{fbpp_stmt}, $dbh->{fbpp_tr}, $blr, $message,
+            !$cursor && @$cols ? $cols : undef );
+        $rows = $sth->{fbpp_returning} || $sth->{fbpp_dml_cursor} ? _changed( $sth, $dbh )
+            : $COUNT_ITEM{$type} ? _changed( $sth, $dbh, $COUNT_ITEM{$type} ) : -1;
+        if ( $type == stmt_select_for_upd && !$sth->{CursorName} ) {
+            my $name = sprintf 'perl%16.16X', $sth->{fbpp_stmt};
+            $wire->set_cursor( $sth->{fbpp_stmt}, $name );
+            $sth->{CursorName} = $name;
+        }
+        1;
+    };
+    if ( !$ok ) {
+        my $error = $@;
+        DBD::FirebirdPP::db::_auto_commit( $dbh, $sth );
+        return DBD::FirebirdPP::_set_error( $sth, $error );
+    }
+
+    if ($cursor) {
+        $sth->{fbpp_open} = 1;
+        @{$sth}{qw(fbpp_buffer fbpp_at_end fbpp_late)} = ( [], 0, undef );
+        $dbh->{fbpp_cursors}++;
+        $sth->STORE( Active => 1 );
+        return '0E0' unless $sth->{fbpp_dml_cursor};
+        $sth->{fbpp_rows} = $rows < 0 ? 0 : $rows;
+        return $sth->{fbpp_rows} || '0E0';
+    }
+
+    # EXECUTE PROCEDURE or RETURNING: the one row is already there (a
+    # RETURNING that changed nothing has none, not the NULLs the server sends)
+    if (@$cols) {
+        $sth->{fbpp_pending} = $rows || !$sth->{fbpp_returning} ? $row : undef;
+        $sth->STORE( Active => 1 );
+        return $rows || '0E0';
+    }
+    $sth->{fbpp_rows} = $rows;
+    DBD::FirebirdPP::db::_auto_commit( $dbh, $sth ) or return;
+    $sth->FETCH('Active');    # (again the last handle used, for $DBI::rows)
+    return $rows || '0E0';
+}
+
+# the rows the statement changed, of one kind or of all; -1 if not known
+sub _changed {
+    my ( $sth, $dbh, $kind ) = @_;
+    my $reply = $dbh->{fbpp_wire}->statement_info( $sth->{fbpp_stmt}, chr(info_records), 64 );
+    return -1 unless length $reply && ord $reply == info_records;
+    my $info = unpack 'x v/a*', $reply;
+    my ( $pos, %count ) = (0);
+    while ( $pos < length $info ) {
+        my $item = ord substr $info, $pos, 1;
+        last if $item == info_end;
+        my $value = unpack 'x' . ( $pos + 1 ) . ' v/a*', $info;
+        $count{$item} = _int($value);
+        $pos += 3 + length $value;
+    }
+    my $sum = 0;
+    $sum += $count{$_} || 0 for $kind ? $kind : values %COUNT_ITEM;
+    return $sum;
+}
+
+sub fetch {
+    my ($sth) = @_;
+    my $dbh = _dbh($sth) or return;
+
+    my $row;
+    if ( $sth->{fbpp_open} ) {
+        if ( !@{ $sth->{fbpp_buffer} } && !$sth->{fbpp_at_end} ) {
+            my ( $rows, $end, $error ) = eval {
+                local $SIG{__DIE__};
+                $dbh->{fbpp_wire}->fetch( @{$sth}{qw(fbpp_stmt fbpp_cols fbpp_batch)} );
+            };
+            $error = $@ unless $rows;
+            $sth->{fbpp_buffer} = $rows || [];
+            $sth->{fbpp_at_end} = $end || $error ? 1 : 0;
+            $sth->{fbpp_late} = $error;    # for after the rows that came before it
+        }
+        $row = shift @{ $sth->{fbpp_buffer} };
+        if ( !$row ) {
+            my $error = $sth->{fbpp_late};
+            $sth->finish;                  # (which clears the error)
+            DBD::FirebirdPP::_set_error( $sth, $error ) if $error;
+            return;
+        }
+        $sth->{fbpp_rows}++ unless $sth->{fbpp_dml_cursor};
+    }
+    else {    # the row of EXECUTE PROCEDURE or RETURNING
+        $row = $sth->{fbpp_pending};
+        if ( !$row ) {
+            $sth->finish if $sth->FETCH('Active');
+            return;
+        }
+    }
+    if ( !_values( $sth, $dbh, $row ) ) {
+        my @err = ( $sth->err, $sth->errstr, $sth->state );
+        $sth->finish;
+        return $sth->set_err(@err);
+    }
+    if ( !$sth->{fbpp_open} ) {
+        $sth->finish;
+        $sth->{fbpp_rows} = 1;
+    }
+    if ( $sth->FETCH('ChopBlanks') ) {
+        s/ +\z// for grep { defined && !ref } @$row;
+    }
+    return $sth->_set_fbav($row);
+}
+
+*fetchrow_arrayref = \&fetch;
+
+# make the values of $row, as Wire.pm decoded them, those of the XS driver
+sub _values {
+    my ( $sth, $dbh, $row ) = @_;
+    my $utf8 = $dbh->{ib_enable_utf8};
+    my $i = -1;
+    for my $c ( @{ $sth->{fbpp_cols} } ) {
+        my $v = $row->[ ++$i ];
+        next unless defined $v;
+        my $t = $c->{type};
+        if ( $t == SQL_VARYING ) {
+            utf8::decode($v) if $utf8;
+        }
+        elsif ( $t == SQL_SHORT || $t == SQL_LONG || $t == SQL_INT64 ) {
+            next if $c->{scale} >= 0;
+            $v = DBD::Firebird::Common::_scaled( $v, $c->{scale} );
+        }
+        elsif ( $t == SQL_TEXT ) {
+            my $bpc = $c->{bpc} || 1;
+            if ( $bpc > 1 ) {    # padded to bytes: cut to the declared characters
+                my $chars = $c->{bytes} / $bpc;
+                if ( $c->{utf8cs} ) {
+                    utf8::decode($v);
+                    $v = substr $v, 0, $chars if length $v > $chars;
+                    utf8::encode($v) unless $utf8;
+                }
+                else { $v = substr $v, 0, $chars }
+            }
+            elsif ($utf8) { utf8::decode($v) }
+        }
+        elsif ( $AS_TEXT{$t} ) {
+            next unless $dbh->{ib_bignum};
+            my $class = $t == SQL_INT128 && !$c->{scale} ? 'Math::BigInt' : 'Math::BigFloat';
+            $v = $class->new($v);
+        }
+        elsif ( $t == SQL_TYPE_DATE ) {
+            $v = DBD::Firebird::Common::_datetime( 'date', $sth->{ib_dateformat}, $v, 0 );
+        }
+        elsif ( $t == SQL_TYPE_TIME ) {
+            $v = DBD::Firebird::Common::_datetime( 'time', $sth->{ib_timeformat}, 0, $v );
+        }
+        elsif ( $t == SQL_TIMESTAMP ) {
+            $v = DBD::Firebird::Common::_datetime( 'timestamp', $sth->{ib_timestampformat}, @$v );
+        }
+        elsif ( $t == SQL_TIME_TZ || $t == SQL_TIME_TZ_EX ) {
+            $v = _zoned( $sth, 'time', 0, @$v );
+        }
+        elsif ( $t == SQL_TIMESTAMP_TZ || $t == SQL_TIMESTAMP_TZ_EX ) {
+            $v = _zoned( $sth, 'timestamp', @$v );
+        }
+        elsif ( $t == SQL_BOOLEAN ) {    # a boolean from Perl 5.36, else 1 or 0
+            $v = $] >= 5.036 ? !!$v : $v ? 1 : 0;
+        }
+        elsif ( $t == SQL_BLOB ) {
+            $v = _read_blob( $sth, $dbh, $v, $c->{subtype} == 1 && $utf8 ) // return;
+        }
+        elsif ( $t == SQL_ARRAY ) {
+            return $sth->set_err( 2, 'ARRAY columns are not supported by DBD::FirebirdPP yet', 'HYC00' );
+        }
+        else { next }                    # FLOAT, DOUBLE PRECISION
+        $row->[$i] = $v;
+    }
+    return 1;
+}
+
+# a time in UTC with its zone: an offset + 1439 minutes, or the number of a
+# named one (shown in UTC unless the server sent its offset)
+sub _zoned {
+    my ( $sth, $kind, $days, $ticks, $zone, $offset ) = @_;
+    $offset = $zone <= 2878 ? $zone - 1439 : 0 unless defined $offset;
+    $ticks += $offset * 600_000;
+    if    ( $ticks < 0 )            { $ticks += 864_000_000; $days-- }
+    elsif ( $ticks >= 864_000_000 ) { $ticks -= 864_000_000; $days++ }
+    return DBD::Firebird::Common::_datetime( $kind,
+        $sth->{ $kind eq 'time' ? 'ib_timeformat' : 'ib_timestampformat' }, $days, $ticks, $offset );
+}
+
+sub _read_blob {
+    my ( $sth, $dbh, $id, $utf8 ) = @_;
+    my $max  = $sth->FETCH('LongReadLen');
+    my $data = DBD::FirebirdPP::_try( $sth,
+        sub { $dbh->{fbpp_wire}->read_blob( $dbh->{fbpp_tr}, $id, $max ) } ) // return;
+    if ( length $data > $max ) {
+        return $sth->set_err( -1, "Not enough LongReadLen buffer ($max bytes)", 'HY000' )
+            unless $sth->FETCH('LongTruncOk');
+        $data = substr $data, 0, $max;
+    }
+    utf8::decode($data) if $utf8;
+    return $data;
+}
+
+sub rows {
+    my ($sth) = @_;
+    my $rows = $sth->{fbpp_rows};
+    return defined $rows ? $rows : -1;
+}
+
+sub _close_cursor {
+    my ( $sth, $dbh ) = @_;
+    return unless $sth->{fbpp_open};
+    $sth->{fbpp_open}   = 0;
+    $sth->{fbpp_buffer} = [];
+    $dbh->{fbpp_cursors}--;
+    $dbh->{fbpp_wire}->free( $sth->{fbpp_stmt}, DBD::FirebirdPP::Wire::DSQL_close() )
+        if $dbh->{fbpp_wire};
+    return;
+}
+
+sub finish {
+    my ($sth) = @_;
+    my $dbh = _dbh($sth);
+    $sth->{fbpp_pending} = undef;
+    $sth->{fbpp_values}  = {};
+    _close_cursor( $sth, $dbh ) if $dbh;
+    $sth->STORE( Active => 0 );
+    DBD::FirebirdPP::db::_auto_commit( $dbh, $sth ) if $dbh && $dbh->{fbpp_wire};
+    return 1;
+}
+
+sub FETCH {
+    my ( $sth, $attr ) = @_;
+    $attr =~ s/^fb_/ib_/;
+    my $cols = $sth->{fbpp_cols} || [];
+    return [ map { !!$_->{nullable} } @$cols ] if $attr eq 'NULLABLE';
+    return [ map { $_->{scale} } @$cols ]      if $attr eq 'SCALE';
+    return [ map { $_->{len} } @$cols ]        if $attr eq 'PRECISION';
+    return [ map { length $_->{relname} ? $_->{relname} : undef } @$cols ] if $attr eq 'ib_table';
+    return [ map { $DBI_TYPE{ $_->{type} } // -9000 - $_->{type} - ( $_->{nullable} ? 1 : 0 ) } @$cols ]
+        if $attr eq 'TYPE';
+    if ( $attr eq 'ParamValues' ) {
+        my $values = $sth->{fbpp_values} || {};
+        return %$values ? {%$values} : undef;
+    }
+    return $sth->{$attr} if $attr =~ /^(?:NAME|CursorName|ib_\w+)$/;
+    return $sth->SUPER::FETCH($attr);
+}
+
+sub STORE {
+    my ( $sth, $attr, $value ) = @_;
+    if ( $attr =~ /^(?:fb|ib)_(\w+)/ ) {
+        my $name = $1;
+        return $sth->set_err( 2, "fb_$name is not supported by DBD::FirebirdPP yet", 'HYC00' )
+            if $value && $name =~ /^(?:scrollable|blob_stream|timeout)\z/;
+        $sth->{"ib_$name"} = $value;
+        return 1;
+    }
+    return $sth->SUPER::STORE( $attr, $value );
+}
+
+# for DBD::Firebird::Common: no batches and no scrollable cursors yet
+sub _batch_usable { return 0 }
+
+sub _scroll_set {
+    return $_[0]->set_err( 2, 'fb_scroll is not supported by DBD::FirebirdPP yet', 'HYC00' );
+}
+
+sub _drop {
+    my ($sth) = @_;
+    my $dbh  = $sth->{fbpp_dbh};
+    my $stmt = $sth->{fbpp_stmt};
+    if ( $sth->{fbpp_open} ) {
+        $sth->{fbpp_open} = 0;
+        $dbh->{fbpp_cursors}-- if $dbh;
+    }
+    $sth->{fbpp_stmt} = undef;
+    $dbh->{fbpp_wire}->free( $stmt, DBD::FirebirdPP::Wire::DSQL_drop() )
+        if defined $stmt && $dbh && $dbh->{fbpp_wire};
+    return;
+}
+
+sub DESTROY {
+    my ($sth) = @_;
+    my $dbh = $sth->{fbpp_dbh};
+    return if $sth->FETCH('InactiveDestroy');    # a forked child's copy
+    if ($dbh) {
+        # (commits under AutoCommit, as finish does)
+        $sth->finish if $dbh->{fbpp_wire} && $sth->FETCH('Active');
+        delete $dbh->{fbpp_sths}{ Scalar::Util::refaddr($sth) };
+    }
+    _drop($sth);
+}
+
+1;
+
+__END__
+
+=head1 NAME
+
+DBD::FirebirdPP - DBI driver for Firebird in Perl only (prototype)
+
+=head1 SYNOPSIS
+
+  use DBI;
+
+  my $dbh = DBI->connect(
+      'dbi:FirebirdPP:db=/var/lib/firebird/data/test.fdb;host=localhost;fb_charset=UTF8',
+      'SYSDBA', 'masterkey', { RaiseError => 1, fb_enable_utf8 => 1 } );
+
+=head1 DESCRIPTION
+
+A prototype of a driver that speaks the Firebird wire protocol itself: it
+needs neither a C compiler nor the Firebird client library. The DSN and the
+attributes are those of L<DBD::Firebird>, as far as they are supported.
+
+It connects over TCP to a server of Firebird 3.0 or later. A DSN without a
+host means C<localhost>: there is no embedded engine. It needs a Perl with
+64-bit integers.
+
+=head2 Login and encryption
+
+The login uses the authentication plugin C<Srp256> or C<Srp>: the server must
+have one of them in C<AuthServer>, and a password for the user that was set
+with it. There is no C<Legacy_Auth>, whose password hash is not safe to send.
+
+The connection is encrypted if the server offers it, which is its default, with
+the plugin C<ChaCha64>, C<ChaCha> (Firebird 4.0 and later) or C<Arc4>. The
+attribute C<fb_config> takes the entries C<WireCrypt>, C<WireCryptPlugin> and
+C<AuthClient> of F<firebird.conf>: with C<fb_config =E<gt> 'WireCrypt=Required'>
+the connection fails if it would not be encrypted.
+
+The ciphers in Perl take about half a second for a megabyte. With
+L<CryptX|https://metacpan.org/dist/CryptX> installed they are much faster; it is
+used by itself. The login takes part of a second, as Perl calculates with large
+numbers.
+
+=head2 Interrupted requests
+
+A C<die> in a signal handler of the program, such as a timeout with C<alarm>,
+interrupts a request at once. The connection is then closed, because the rest
+of the answer is still on its way; connect again to go on.
+
+=head2 Supported
+
+Transactions, AutoCommit and C<fb_softcommit>; prepared statements with
+parameters; all data types but ARRAY; C<RETURNING> and C<EXECUTE PROCEDURE>;
+named cursors (C<FOR UPDATE>); BLOBs; the catalog methods; the date formats;
+the errors with the messages, codes and SQLSTATEs of the client library.
+
+=head2 Not supported yet
+
+ARRAY columns, events, the services API, scrollable cursors, batches
+(C<execute_array> runs the rows one by one), streaming BLOBs, C<fb_timeout>,
+C<fb_dbi_metadata>, C<fb_auto_returning> and C<last_insert_id>, the
+C<fb_*> methods called through C<func>, creating databases, compression, and
+databases that need a key from the client.
+
+=head1 SEE ALSO
+
+L<DBD::Firebird>, L<DBD::FirebirdFFI>
+
+=head1 COPYRIGHT
+
+Copyright (c) 2026 the DBD::Firebird authors.
+
+You may distribute under the terms of either the GNU General Public License
+or the Artistic License, as specified in the Perl README file.
+
+=cut

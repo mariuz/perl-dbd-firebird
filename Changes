@@ -1,4 +1,12 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * DBD::FirebirdPP (dbi:FirebirdPP:), a prototype of a driver in Perl only: it
+   speaks the Firebird wire protocol itself and needs neither a C compiler nor
+   the Firebird client library. For servers of Firebird 3.0 and later, with
+   the Srp256 and Srp login and wire encryption (ChaCha64, ChaCha, Arc4). It
+   has queries and parameters, transactions, all data types but ARRAY, BLOBs,
+   RETURNING, the catalog methods and the error messages of the client library
+
 1.78 [2026-12-19]
  * DBD::FirebirdFFI sends the rows of execute_array in batches, with a
    Firebird 4.0 or later client library and server

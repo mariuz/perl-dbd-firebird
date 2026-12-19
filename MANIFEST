@@ -8,6 +8,7 @@ Firebird.h
 Firebird.pm
 Firebird.xs
 inc/FirebirdMaker.pm
+inc/pp-messages.pl
 lib/DBD/Firebird/Common.pm
 lib/DBD/Firebird/Cookbook.pod
 lib/DBD/Firebird/GetInfo.pm
@@ -18,6 +19,11 @@ lib/DBD/Firebird/TableInfo/Firebird21.pm
 lib/DBD/Firebird/TableInfo/Firebird60.pm
 lib/DBD/Firebird/TypeInfo.pm
 lib/DBD/FirebirdFFI.pm
+lib/DBD/FirebirdPP.pm
+lib/DBD/FirebirdPP/Auth.pm
+lib/DBD/FirebirdPP/Crypt.pm
+lib/DBD/FirebirdPP/Messages.pm
+lib/DBD/FirebirdPP/Wire.pm
 Makefile.PL
 MANIFEST			This list of files
 README
@@ -86,6 +92,8 @@ t/dbi-table_info.t
 t/dbi-tables.t
 t/ffi-basic.t
 t/ffi-events.t
+t/pp-basic.t
+t/pp-crypt.t
 t/rt101393.t
 t/services-backup.t
 t/services-maintenance.t
