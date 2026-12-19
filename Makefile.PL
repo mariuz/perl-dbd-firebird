@@ -273,8 +273,14 @@ qq(*.xsi *.old t/*.old *~ t/*~ trace.txt t/trace.txt lib/DBD/Firebird/*~ lib/DBD
             },
             bugtracker => { web => 'https://github.com/mariuz/perl-dbd-firebird/issues' },
         },
-        # DBD::FirebirdFFI, the backend through FFI (optional)
-        prereqs => { runtime => { recommends => { 'FFI::Platypus' => '1.00' } } },
+        # optional: FFI::Platypus for DBD::FirebirdFFI, the others for
+        # DBD::FirebirdPP (random numbers on Windows, faster encryption)
+        prereqs => {
+            runtime => {
+                recommends => { 'FFI::Platypus' => '1.00' },
+                suggests   => { 'Crypt::URandom' => 0, 'CryptX' => 0 },
+            },
+        },
     },
 );
 
