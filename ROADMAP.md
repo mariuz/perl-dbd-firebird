@@ -166,7 +166,7 @@ the client library but no C compiler and no Firebird headers:
 - [x] Reach the OO API (section 7) through its C interface (`IMaster`
       and friends as function tables), which FFI can call without C++:
       1.77, scrollable cursors
-- [ ] `execute_array` in batches (IBatch) through it
+- [x] `execute_array` in batches (IBatch) through it: 1.78
 - [x] `Makefile.PL`: when no compiler is found but the client library is,
       offer the FFI backend: 1.73, `perl Makefile.PL --ffi`
 - [x] Run the existing test suite against the FFI backend in CI: 1.73,

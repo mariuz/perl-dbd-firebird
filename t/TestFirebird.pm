@@ -163,24 +163,9 @@ sub event_callbacks {
     return DBD::FirebirdFFI->event_callbacks;
 }
 
-=head2 needs_xs
-
-  $T->needs_xs('events');
-
-Skips the test file when it runs through DBD::FirebirdFFI, which does not have
-that feature.
-
-=cut
-
 sub is_ffi {
     my $self = shift;
     return $self->dbd eq 'DBD::FirebirdFFI';
-}
-
-sub needs_xs {
-    my ( $self, $feature ) = @_;
-    plan skip_all => "DBD::FirebirdFFI does not support $feature"
-        if $self->is_ffi;
 }
 
 =head2 tests_init

@@ -1,7 +1,7 @@
 #!perl
 #
-#   execute_array: the rows go to the server in batches (Firebird 4.0+,
-#   a driver built with the headers of Firebird 4.0+); otherwise one by one.
+#   execute_array: the rows go to the server in batches (Firebird 4.0+, and
+#   the client library too); otherwise one by one.
 #   The results are the same either way.
 #
 
@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs_xs('batch execution');
 
 my ( $dbh, $error_str ) =
   $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
@@ -35,10 +34,13 @@ $dbh->do(
 $dbh->{fb_dateformat} = '%Y-%m-%d';
 
 my $ins = $dbh->prepare("INSERT INTO $table (id, name, d, n) VALUES (?, ?, ?, ?)");
-note( 'batches: ' . ( DBD::Firebird::st::_batch_usable($ins) ? 'yes' : 'no (one by one)' ) );
+note( 'batches: ' . ( $ins->func('_batch_usable') ? 'yes' : 'no (one by one)' ) );
 
+# (a NUMERIC is '0.50' or 0.5, depending on the driver)
 sub all_rows {
-    $dbh->selectall_arrayref("SELECT id, name, d, n FROM $table ORDER BY id");
+    my $rows = $dbh->selectall_arrayref("SELECT id, name, d, n FROM $table ORDER BY id");
+    defined $_->[3] and $_->[3] += 0 for @$rows;
+    return $rows;
 }
 
 # many rows
@@ -55,6 +57,27 @@ is_deeply [ grep { $_ ne 1 } @status ], [], '... each 1';
 my $all = all_rows();
 is scalar(@$all), 2500, 'all inserted';
 is_deeply $all->[1], [ 2, 'name 2', '2026-12-16', '0.5' ], 'the values';
+
+# they went in a batch and not one by one, unless the server has none (then
+# the statement is not usable after the first try)
+SKIP: {
+    skip 'no batches with this client library or server', 3 unless $ins->func('_batch_usable');
+    $dbh->do("DELETE FROM $table");
+    my $result = $ins->func( [ [ 1, 'a', undef, 1 ], [ 1, 'b', undef, 1 ], [3], [ 4, 'd', undef, 2 ] ],
+        '_batch_execute' );
+    is_deeply [ @$result[ 0, 3 ] ], [ 1, 1 ], 'a batch: the rows ran in it';
+    is ref $result->[1], 'ARRAY', '... a duplicate key is an error';
+    ok !defined $result->[2], '... a short row is left to execute';
+}
+
+# a value that is too long, after one that fits
+$dbh->do("DELETE FROM $table");
+@status = ();
+eval { $ins->execute_array( { ArrayTupleStatus => \@status }, [ 1 .. 4 ],
+    [ 'a', 'b' x 21, 'c' x 80, 'd' x 20 ], undef, undef ) };
+is_deeply [ map { ref $_ ? 'error' : $_ } @status ], [ 1, 'error', 'error', 1 ],
+  'values longer than the column: an error for each';
+is_deeply [ map { $_->[1] } @{ all_rows() } ], [ 'a', 'd' x 20 ], '... and not in the table';
 
 # NULLs, dates given in different ways, bind_param_array
 $dbh->do("DELETE FROM $table");
@@ -89,6 +112,35 @@ ok $status[2][0], '... an error code';
 is ref $status[3], 'ARRAY', 'the bad date: an error';
 like $status[3][1], qr/conversion error/i, '... the message';
 is_deeply [ map { $_->[0] } @{ all_rows() } ], [ 1, 2, 4 ], 'the good rows are in the table';
+
+# more errors in a batch than the server gives messages for
+for my $n ( 100, 600 ) {
+    $dbh->do("DELETE FROM $table");
+    @status = ();
+    eval { $ins->execute_array( { ArrayTupleStatus => \@status }, [ 0, (0) x $n, 1 ], 'x', undef, undef ) };
+    is_deeply [ @status[ 0, $n + 1 ] ], [ 1, 1 ], "$n rows that fail: the others are inserted";
+    is scalar( grep { ref && $_->[1] =~ /PRIMARY or UNIQUE KEY/ } @status ), $n,
+      '... each of them has its error';
+}
+
+# a text of several bytes per character, and one longer than fits as text
+{
+    my @text = ( "\x{17e}\x{263a}", '', ' a ' );
+    my $longest = '2026-01-04' . ' ' x 300;
+    local $dbh->{fb_enable_utf8} = 1;
+    $dbh->do("DELETE FROM $table");
+    my $utf8 = $dbh->prepare("INSERT INTO $table (id, name, d, n) VALUES (?, ?, ?, ?)");
+    @status = ();
+    eval { $utf8->execute_array( { ArrayTupleStatus => \@status }, [ 1 .. 4 ], [ @text, 'long' ],
+        [ undef, undef, undef, $longest ], '-12.25' ) };
+    is_deeply [ @status[ 0 .. 2 ] ], [ 1, 1, 1 ], 'texts in a batch';
+    is_deeply [ map { @$_[ 1, 3 ] } @{ all_rows() }[ 0 .. 2 ] ],
+      [ map { ( $_, '-12.25' ) } @text ], '... their values';
+    ok defined $status[3], '... a long date value has a result';
+    undef $utf8;
+    $dbh->do("DELETE FROM $table");
+    $dbh->do("INSERT INTO $table (id, name) VALUES ($_, 'x')") for 1, 2, 4;
+}
 
 # UPDATE and DELETE
 my $upd = $dbh->prepare("UPDATE $table SET name = ? WHERE id = ?");
@@ -143,6 +195,33 @@ $dbh->do("DROP TABLE $table");
     $sth->execute_array( {}, [ 1 .. 3 ], [ 5, undef, 'x' ] );
     is_deeply $dbh->selectcol_arrayref("SELECT isnull FROM $name ORDER BY id"), [ 0, 1, 0 ],
       '? IS NULL in a batch';
+    undef $sth;
+    $dbh->do("DROP TABLE $name");
+}
+
+# every type: the rows of a batch are those of execute
+{
+    my $name = 'TEST_BATCH_TYPES';
+    eval { $dbh->do("DROP TABLE $name") };
+    my @type = ( 'SMALLINT', 'INTEGER', 'BIGINT', 'NUMERIC(18,4)', 'FLOAT', 'DOUBLE PRECISION',
+        'CHAR(5)', 'VARCHAR(5)', 'DATE', 'TIME', 'TIMESTAMP', 'BOOLEAN' );
+    my @row = ( -5, 70000, '-9007199254740993', '-12345.6789', 0.5, 1e100, 'ab', 'cd',
+        '2026-02-28', '12:34:56', '2026-02-28 12:34:56', 1 );
+    my ($major) = $dbh->get_info(18) =~ /(\d+)/;
+    if ( $major >= 4 ) {
+        push @type, 'NUMERIC(38,2)', 'DECFLOAT(34)', 'TIMESTAMP WITH TIME ZONE';
+        push @row, '123456789012345678901234567890.25', '1.5E+100', '2026-02-28 12:34:56 +02:00';
+    }
+    my $cols = join ', ', map {"c$_ $type[$_]"} 0 .. $#type;
+    $dbh->do("CREATE TABLE $name (id INTEGER, $cols)");
+    my $sth = $dbh->prepare( "INSERT INTO $name VALUES (?" . ', ?' x @type . ')' );
+    my @rows = ( [@row], [ (undef) x @row ], [ 0, 1, 2, 3, 4, 5, '', '', @row[ 8 .. 10 ], 0, @row[ 12 .. $#row ] ] );
+    $sth->execute( $_, @{ $rows[ $_ - 1 ] } ) for 1 .. 3;
+    my @source = map { [ $_ + 3, @{ $rows[ $_ - 1 ] } ] } 1 .. 3;
+    is $sth->execute_for_fetch( sub { shift @source } ), 3, 'every type in a batch';
+    my $got = $dbh->selectall_arrayref("SELECT * FROM $name ORDER BY id");
+    shift @$_ for @$got;
+    is_deeply [ @$got[ 3 .. 5 ] ], [ @$got[ 0 .. 2 ] ], '... the values are those of execute';
     undef $sth;
     $dbh->do("DROP TABLE $name");
 }
