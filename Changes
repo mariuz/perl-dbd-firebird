@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.79 [2026-12-19]
  * DBD::FirebirdPP (dbi:FirebirdPP:), a prototype of a driver in Perl only: it
    speaks the Firebird wire protocol itself and needs neither a C compiler nor
    the Firebird client library. For servers of Firebird 3.0 and later, with
