@@ -26,14 +26,17 @@ use constant {
     op_disconnect        => 6,
     op_response          => 9,
     op_attach            => 19,
+    op_create            => 20,
     op_detach            => 21,
     op_transaction       => 29,
     op_commit            => 30,
     op_rollback          => 31,
+    op_prepare           => 32,
     op_get_segment       => 36,
     op_put_segment       => 37,
     op_close_blob        => 39,
     op_info_database     => 40,
+    op_info_transaction  => 42,
     op_commit_retaining  => 50,
     op_open_blob2        => 56,
     op_create_blob2      => 57,
@@ -48,7 +51,9 @@ use constant {
     op_dummy             => 71,
     op_execute2          => 76,
     op_sql_response      => 78,
+    op_drop_database     => 81,
     op_rollback_retaining => 86,
+    op_cancel            => 91,
     op_cont_auth         => 92,
     op_ping              => 93,
     op_accept_data       => 94,
@@ -87,7 +92,8 @@ my $READ_SIZE = 65536;
 
 # host, port, database, user, password, dpb (clumplets: [ item, value ]),
 # timeout (of the TCP connect, in seconds), wire_crypt (Disabled, Enabled or
-# Required), wire_crypt_plugins and auth_plugins (the preferred first)
+# Required), wire_crypt_plugins and auth_plugins (the preferred first), create
+# (true to create the database)
 sub connect {
     my ( $class, %arg ) = @_;
     my $self = bless {
@@ -97,7 +103,7 @@ sub connect {
 
     my $ok = eval {
         my $dpb = $self->_login( \%arg );
-        $self->_send( pack( 'N2', op_attach, 0 ) . _str( $arg{database} )
+        $self->_send( pack( 'N2', $arg{create} ? op_create : op_attach, 0 ) . _str( $arg{database} )
                 . _str( _dpb( @{ $arg{dpb} || [] }, @$dpb ) ) );
         $self->{db} = $self->_authenticate( $self->_op )->{object};
         delete $self->{login};
@@ -311,6 +317,33 @@ sub close {
     return;
 }
 
+# the database is gone, and the connection with it
+sub drop_database {
+    my ($self) = @_;
+    $self->_send( pack 'N2', op_drop_database, $self->{db} );
+    $self->response;
+    $self->close;
+    return 1;
+}
+
+# cancel the request that runs, from a signal handler: true if there is one.
+# It has no answer of its own: the request ends with an error. (While a packet
+# waits or is being encrypted or sent, the cancel goes after it.)
+sub cancel {
+    my ($self) = @_;
+    return 0 unless $self->{busy} && $self->{socket};
+    $self->{cancel} = 1;
+    $self->_flush_cancel unless $self->{flushing} || length $self->{out};
+    return 1;
+}
+
+sub _flush_cancel {
+    my ($self) = @_;
+    return unless delete $self->{cancel};
+    $self->_write( pack 'N2', op_cancel, 3 );    # fb_cancel_raise
+    return;
+}
+
 sub ping {
     my ($self) = @_;
     $self->_send( pack 'N', op_ping );
@@ -333,6 +366,20 @@ sub end_transaction {
     $self->_send( pack 'N2', $END{$how}, $tr );
     $self->response;
     return 1;
+}
+
+# the first phase of a two-phase commit
+sub prepare_transaction {
+    my ( $self, $tr ) = @_;
+    $self->_send( pack 'N2', op_prepare, $tr );
+    $self->response;
+    return 1;
+}
+
+sub transaction_info {
+    my ( $self, $tr, $items, $size ) = @_;
+    $self->_send( pack( 'N3', op_info_transaction, $tr, 0 ) . _str($items) . pack 'N', $size );
+    return $self->response->{data};
 }
 
 # ---- statements ----
@@ -379,13 +426,13 @@ sub database_info {
 
 # run a statement with the message of its parameters (a BLR description and
 # the encoded values, or empty). With columns: the one row it returns, or
-# undef if there is none
+# undef if there is none. The timeout is in milliseconds.
 sub execute {
-    my ( $self, $stmt, $tr, $blr, $message, $columns ) = @_;
+    my ( $self, $stmt, $tr, $blr, $message, $columns, $timeout ) = @_;
     my $out = pack( 'N3', $columns ? op_execute2 : op_execute, $stmt, $tr )
         . _str($blr) . pack( 'N2', 0, length $blr ? 1 : 0 ) . $message;
     $out .= _str( _blr($columns) ) . pack 'N', 0 if $columns;
-    $out .= pack 'N', 0 if $self->{protocol} >= 16;    # timeout
+    $out .= pack 'N', $timeout || 0 if $self->{protocol} >= 16;
     $out .= pack 'N', 0 if $self->{protocol} >= 18;    # cursor flags
     $self->_send($out);
     my $row;
@@ -479,8 +526,8 @@ sub _close_blob {
 # An exception that is not from here, such as the die of a program's own
 # signal handler (a timeout with alarm), leaves an answer half read. The next
 # request would take the rest for its own answer, so the connection is closed.
-for my $name ( qw(ping start_transaction end_transaction prepare statement_info
-    database_info execute fetch set_cursor read_blob write_blob) )
+for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
+    prepare statement_info database_info execute fetch set_cursor read_blob write_blob) )
 {
     no strict 'refs';
     no warnings 'redefine';
@@ -490,9 +537,11 @@ for my $name ( qw(ping start_transaction end_transaction prepare statement_info
         my ( @result, $error );
         {
             local $@;
+            local $self->{busy} = 1;    # for cancel
             eval { @result = $list ? &$code : scalar &$code; 1 } and last;
             $error = $@;
         }
+        delete $self->{cancel};    # too late for it
         if ( defined $error ) {
             $self->close unless ref $error && eval { $error->isa('DBD::FirebirdPP::Error') };
             die $error;
@@ -507,8 +556,8 @@ for my $name ( qw(ping start_transaction end_transaction prepare statement_info
 # column), and the wire format: [ bytes, format of unpack ]
 my $scaled = sub { my ($blr) = @_; return sub { chr($blr) . pack 'c', $_[0]{scale} } };
 our %TYPES = (
-    452 => [ sub { pack 'C v2', 15, $_[0]{subtype}, $_[0]{bytes} } ],    # CHAR
-    448 => [ sub { pack 'C v2', 38, $_[0]{subtype}, $_[0]{bytes} } ],    # VARCHAR
+    452 => [ sub { pack 'C v2', 15, $_[0]{charset}, $_[0]{bytes} } ],    # CHAR
+    448 => [ sub { pack 'C v2', 38, $_[0]{charset}, $_[0]{bytes} } ],    # VARCHAR
     500   => [ $scaled->(7),  4, 'l>' ],                                 # SMALLINT
     496   => [ $scaled->(8),  4, 'l>' ],                                 # INTEGER
     580   => [ $scaled->(16), 8, 'q>' ],                                 # BIGINT
@@ -523,7 +572,9 @@ our %TYPES = (
     32754 => [ chr 29, 12, 'l> N N' ],                                   # TIMESTAMP WITH TIME ZONE
     32748 => [ chr 31, 16, 'l> N N l>' ],
     32764 => [ chr 23, 4,  'C' ],                                        # BOOLEAN
-    520   => [ pack( 'C c', 9, 0 ), 8, 'a8' ],                           # BLOB
+    # BLOB: with its subtype and character set. As a mere quad (what ARRAY is)
+    # Firebird 6.0 does not keep a temporary one for the client.
+    520   => [ sub { pack 'C v2', 17, map { $_ & 0xffff } @{ $_[0] }{qw(subtype scale)} }, 8, 'a8' ],
     540   => [ pack( 'C c', 9, 0 ), 8, 'a8' ],                           # ARRAY
 );
 
@@ -592,8 +643,16 @@ sub _flush {
     my ($self) = @_;
     return unless length $self->{out};
     $self->_lost(isc_net_write_err) unless $self->{socket};
+    local $self->{flushing} = 1;
     my $data = $self->{out};
     $self->{out} = '';
+    $self->_write($data);
+    $self->_flush_cancel while $self->{cancel};
+    return;
+}
+
+sub _write {
+    my ( $self, $data ) = @_;
     $data = $self->{enc}->crypt($data) if $self->{enc};
 
     # an error, not a signal, if the server closed the connection

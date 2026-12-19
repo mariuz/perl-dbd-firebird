@@ -35,7 +35,7 @@ $major ||= 0;
 {
     my $probe = $dbh->prepare('SELECT 1 FROM RDB$DATABASE');
     unless ( eval { $probe->{fb_timeout} = 1000; 1 } ) {
-        like( $@, qr/fb_timeout needs a Firebird 4\.0 or later client library/,
+        like( $@, qr/fb_timeout needs a (?:Firebird 4\.0 or later client library|server of Firebird 4\.0 or later)/,
             'old client: timeout refused' );
         lives_ok { $probe->{fb_timeout} = 0 } 'old client: 0 accepted';
         done_testing();

@@ -48,7 +48,8 @@ compiler and no Firebird headers; see `perldoc DBD::FirebirdFFI`.
 
 `DBD::FirebirdPP` (`dbi:FirebirdPP:`) is a first prototype of a driver in Perl
 only: it speaks the Firebird wire protocol itself and does not need the client
-library either. It has the basic features; see `perldoc DBD::FirebirdPP`.
+library either. ARRAY columns, events, the services API and some other features
+are still missing; see `perldoc DBD::FirebirdPP`.
 
 ## Installation
 

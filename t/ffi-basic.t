@@ -16,6 +16,8 @@ use lib 't', '.';
 use TestFirebird;
 my $T = TestFirebird->new;
 
+plan skip_all => 'a test of DBD::FirebirdFFI' if $T->is_pp;
+
 plan skip_all => 'FFI::Platypus is not installed'
   unless eval { require FFI::Platypus; FFI::Platypus->VERSION('1.00'); 1 };
 

@@ -29,6 +29,7 @@ my ( $ref, $error_str ) =
 plan skip_all => "no connection: $error_str" if $error_str;
 plan skip_all => 'DBD::FirebirdPP has no embedded engine'
   if $T->{tdsn} =~ /^dbi:FirebirdEmbedded:/i;
+plan skip_all => 'compares DBD::FirebirdPP with another driver' if $T->is_pp;
 require DBD::FirebirdPP;
 plan skip_all => "no random numbers for the login: $@"
   if !eval { DBD::FirebirdPP::Auth->new( 'u', 'p' ); 1 };
@@ -298,7 +299,7 @@ for ( [ 'SELECT * FROM NO_SUCH_TABLE', '42S02' ], [ 'SELECT 1/0 FROM RDB$DATABAS
     is $dbh->state, $_->[1], "the SQLSTATE of $_->[0]";
 }
 is $dbh->selectrow_array('SELECT 1 FROM RDB$DATABASE'), 1, 'the connection works after errors';
-for my $call ( [ fb_scrollable => 1 ], [ fb_timeout => 10 ], [ fb_blob_stream => 1 ] ) {
+for my $call ( [ fb_scrollable => 1 ], [ fb_blob_stream => 1 ] ) {
     ok !eval { $dbh->prepare( 'SELECT 1 FROM RDB$DATABASE', {@$call} ); 1 }, "$call->[0]: not supported";
     like $@, qr/$call->[0] is not supported/, '... says so';
 }
@@ -342,6 +343,23 @@ SKIP: {
     my @row = eval { $h->selectrow_array('SELECT 1 FROM RDB$DATABASE') };
     is_deeply \@row, [], '... its late answer is not that of the next query';
     ok !$h->ping, '... as the connection is closed';
+}
+
+# ---- cancel from one of Perl's usual signal handlers ----
+
+SKIP: {
+    skip 'no alarm that interrupts', 5 if $^O eq 'MSWin32';
+    my $h = $connect->($dsn);
+    ok !$h->func('fb_cancel'), 'nothing to cancel';
+    my $sent;
+    local $SIG{ALRM} = sub { $sent = $h->func('fb_cancel') };
+    alarm 1;
+    ok !eval { $h->do('EXECUTE BLOCK AS DECLARE N BIGINT = 0; BEGIN'
+              . ' WHILE (N < 1000000000) DO N = N + 1; END'); 1 }, 'a query cancelled by fb_cancel';
+    alarm 0;
+    like $@, qr/cancelled/, '... with the error of the server';
+    ok $sent, '... fb_cancel says so';
+    is $h->selectrow_array('SELECT 1 FROM RDB$DATABASE'), 1, '... the connection goes on';
 }
 
 # ---- the catalog, and the end ----
