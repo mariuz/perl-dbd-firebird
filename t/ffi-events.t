@@ -159,6 +159,44 @@ is scalar @warnings, 1, 'one warning';
 like $warnings[0], qr/callback died: oops/, '... message';
 @warnings = ();
 
+# --- many ends of a handle ------------------------------------------------------
+# while events come: to cancel them crashed the program now and then
+{
+    my $n = 0;
+    for my $round ( 1 .. 1500 ) {
+        my $ev = $dbh->func( $one, $two, 'fb_init_event' );
+        $dbh->func( $ev, sub { $n++; 1 }, 'fb_register_callback' );
+        post($one);
+        my $x = 0;
+        $x += $_ for 1 .. $round % 50 * 40;
+        undef $ev;
+        post($one);
+    }
+    pass 'handles that end while events come';
+
+    # without events: the registrations are used again
+    my $fds = sub { opendir my $d, '/proc/self/fd' or return; scalar( () = readdir $d ) };
+    my $before = $fds->();
+    for ( 1 .. 300 ) {
+        my $ev = $dbh->func( $two, 'fb_init_event' );
+        $dbh->func( $ev, $count, 'fb_register_callback' );
+    }
+  SKIP: {
+        skip 'no /proc/self/fd', 1 unless defined $before;
+        cmp_ok $fds->() - $before, '<=', 4, 'handles without events leave no files open';
+    }
+    my ( $n1, $n2 ) = ( 0, 0 );
+    my ( $ev1, $ev2 ) = map { $dbh->func( $two, 'fb_init_event' ) } 1, 2;
+    $dbh->func( $ev1, sub { $n1 += $_[0]{$two}; 1 }, 'fb_register_callback' );
+    $dbh->func( $ev2, sub { $n2 += $_[0]{$two}; 1 }, 'fb_register_callback' );
+    post($two);
+    ok busy_until( sub { $n1 && $n2 } ), 'a registration used again calls the new callback';
+    post($two);
+    ok busy_until( sub { $n1 > 1 && $n2 > 1 } ), '... again';
+    is "$n1 $n2", '2 2', '... once for each event';
+    $dbh->func( $_, 'fb_cancel_callback' ) for $ev1, $ev2;
+}
+
 # --- the end of the handle, and of the connection ------------------------------
 # (an event posted before may still call it until then)
 $dbh->func( $evh, $count, 'fb_register_callback' );

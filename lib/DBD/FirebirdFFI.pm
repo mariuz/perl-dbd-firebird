@@ -333,7 +333,6 @@ my %FUNCS = (
                 sint32 opaque)] ],
     isc_wait_for_event          => [ [qw(opaque opaque uint16 opaque opaque)] ],
     isc_que_events              => [ [qw(opaque opaque opaque uint16 opaque opaque opaque)] ],
-    isc_cancel_events           => [ [qw(opaque opaque opaque)] ],
     isc_commit_retaining        => [ [qw(opaque opaque)] ],
     isc_rollback_retaining      => [ [qw(opaque opaque)] ],
     isc_prepare_transaction     => [ [qw(opaque opaque)] ],
@@ -937,6 +936,7 @@ sub fb_drop_database {
         _error( $dbh, $dbh->{fbffi_status} );
         return 0;
     }
+    DBD::FirebirdFFI::Event::_detached( $dbh->{fbffi_db} );
     DBD::FirebirdFFI::API::mfree( delete $dbh->{$_} ) for qw(fbffi_db fbffi_tr fbffi_status);
     return 1;
 }
@@ -1023,6 +1023,7 @@ sub disconnect {
         if $dbh->{fbffi_oo_status};
     my $rc = DBD::FirebirdFFI::API::isc_detach_database( $dbh->{fbffi_status}, $dbh->{fbffi_db} );
     my $ok = $rc ? _error( $dbh, $dbh->{fbffi_status} ) : 1;
+    DBD::FirebirdFFI::Event::_detached( $dbh->{fbffi_db} );
     DBD::FirebirdFFI::API::mfree( delete $dbh->{$_} ) for qw(fbffi_db fbffi_tr fbffi_status);
     return $ok;
 }
@@ -1409,6 +1410,13 @@ sub DESTROY {
 # a pipe, which sends SIGIO, and Perl runs the handler of a signal in its own
 # thread, between two operations. The handler gets the counts and calls the
 # callback.
+#
+# isc_cancel_events is never called: Firebird takes a registration off its
+# list, and only then calls the function. A cancel in between frees what the
+# thread of Firebird still uses, and the program crashes. Instead the pipe
+# sends no more signals, and the registration is parked: until its event
+# comes, the connection ends, or the same events are registered again, which
+# takes it back.
 
 package DBD::FirebirdFFI::Event;
 
@@ -1420,7 +1428,8 @@ use Fcntl ();
 use constant MAX_EVENTS => 15;
 
 my %ACTIVE;       # the handles with a callback queued, by address (weak)
-my @RETIRED;      # channels not in use: [ time, channel ]
+my @RETIRED;      # channels to use again: [ time, channel ]
+my %PARKED;       # channels Firebird may still flush: { db }{ event block } = [ channel ]
 my $FFLUSH;       # its address
 my $PREVIOUS;     # the program's own handler of SIGIO
 my $INSTALLED;    # ours
@@ -1428,7 +1437,7 @@ my $INSTALLED;    # ours
 # A new thread and a forked child have a copy of an event handle, which is
 # not theirs to use or to free. (No CLONE_SKIP: Perl panics on the weak
 # references to an object that was not cloned.)
-sub CLONE { %ACTIVE = (); @RETIRED = (); $INSTALLED = undef }
+sub CLONE { %ACTIVE = (); @RETIRED = (); %PARKED = (); $INSTALLED = undef }
 sub _tid { return $INC{'threads.pm'} ? threads->tid : 0 }
 sub _mine { return $_[0]{pid} == $$ && $_[0]{tid} == _tid() }
 
@@ -1519,8 +1528,10 @@ sub _libc {
 sub _channel {
     _libc();
 
-    # Firebird may still call fflush() for a short time after its event was
-    # cancelled: never close a stream, and use it again only later
+    # never close a stream that Firebird may still flush. After a disconnect
+    # it may for a short time: use those again only later
+    _sweep() unless @RETIRED;
+    shift @RETIRED while @RETIRED && $RETIRED[0][1]{pid} != $$;    # (of the parent)
     return ( shift @RETIRED )->[1] if @RETIRED && $RETIRED[0][0] + 10 < time;
 
     pipe( my $r, my $w ) or return;
@@ -1555,6 +1566,45 @@ sub _drain {
     return $n || 0;
 }
 
+# Did Firebird flush the stream of a parked channel? 1: yes, it is free; 0: not
+# yet; -1: unknown, as a forked child writes its copy of the byte when it exits
+sub _flushed {
+    my ($channel) = @_;
+    return 0 unless _drain($channel);
+    _fflush( $channel->{stream} );
+    return _drain($channel) ? -1 : 1;
+}
+
+# the parked channels whose event came meanwhile
+sub _sweep {
+    for my $blocks ( values %PARKED ) {
+        for my $block ( grep { length } keys %$blocks ) {
+            my @wait;
+            for my $channel ( @{ $blocks->{$block} } ) {
+                my $flushed = $channel->{pid} == $$ ? _flushed($channel) : 0;
+                if    ( $flushed > 0 ) { unshift @RETIRED, [ 0, $channel ] }
+                elsif ($flushed)       { push @{ $blocks->{''} }, $channel }
+                else                   { push @wait, $channel }
+            }
+            if (@wait) { $blocks->{$block} = \@wait }
+            else       { delete $blocks->{$block} }
+        }
+    }
+    return;
+}
+
+# the connection has ended, and its registrations with it
+sub _detached {
+    my ($db) = @_;
+    my $blocks = delete $PARKED{$db} or return;
+    for my $channel ( grep { $_->{pid} == $$ } map { @$_ } values %$blocks ) {
+        _fflush( $channel->{stream} );
+        _drain($channel);
+        push @RETIRED, [ time, $channel ];
+    }
+    return;
+}
+
 sub _on_signal {
     my $ours;
     for my $self ( grep { defined } values %ACTIVE ) {
@@ -1581,9 +1631,12 @@ sub _register {
     if ( $self->{callback} ) { $self->_cancel($dbh) or return }
 
     _install();
-    $self->_open_channel
-        or return $dbh->set_err( 2, "fb_register_callback: no signal from a pipe: $!", 'HY000' );
     $self->{callback} = $code;
+    return 1 if $self->_unpark;
+    if ( !$self->_open_channel ) {
+        delete $self->{callback};
+        return $dbh->set_err( 2, "fb_register_callback: no signal from a pipe: $!", 'HY000' );
+    }
     return 1 if $self->_queue;
     $self->_stop;
     delete $self->{callback};
@@ -1598,40 +1651,69 @@ sub _open_channel {
     return 1;
 }
 
-# have Firebird call fflush() at the next event
-sub _queue {
+sub _activate {
     my ($self) = @_;
     my $addr = Scalar::Util::refaddr($self);
     $ACTIVE{$addr} = $self;
     Scalar::Util::weaken( $ACTIVE{$addr} );
+    return;
+}
+
+# Take back a parked registration of the same events with the same counts
+sub _unpark {
+    my ($self) = @_;
+    my $blocks  = $PARKED{ $self->{dbh}{fbffi_db} } or return 0;
+    my $block   = DBD::FirebirdFFI::API::peek( $self->{events}, $self->{size} );
+    _sweep();
+    my $parked  = $blocks->{$block} or return 0;
+    my $channel = shift @$parked;
+    delete $blocks->{$block} unless @$parked;
+    $self->{channel} = $channel;
+    $self->_activate;
+    if ( !_async( $channel, 1 ) ) { $self->_stop(1); return 0 }
+
+    # an event that came before the signal was on
+    my $in = '';
+    vec( $in, fileno $channel->{read}, 1 ) = 1;
+    $self->_wake if select( $in, undef, undef, 0 ) > 0;
+    return 1;
+}
+
+# have Firebird call fflush() at the next event
+sub _queue {
+    my ($self) = @_;
+    $self->_activate;
     my $stream = $self->{channel}{stream};
+    $self->{channel}{block} = DBD::FirebirdFFI::API::peek( $self->{events}, $self->{size} );
     _fputc( 1, $stream );
     local $SIG{PIPE} = 'IGNORE';
     return !DBD::FirebirdFFI::API::isc_que_events( $self->{status}, $self->{dbh}{fbffi_db},
         $self->{id}, $self->{size}, $self->{events}, $FFLUSH, $stream );
 }
 
-# Cancel it. Firebird calls fflush() for that too: the signal ends first.
+# No more callbacks. The registration stays: see above.
 sub _dequeue {
     my ($self) = @_;
-    return 1 unless $self->{channel};
-    $self->_stop;
-    my $dbh = $self->{dbh};
-    return 1 unless $dbh && $dbh->{fbffi_db};
-    local $SIG{PIPE} = 'IGNORE';
-    return !DBD::FirebirdFFI::API::isc_cancel_events( $self->{status}, $dbh->{fbffi_db},
-        $self->{id} );
+    $self->_stop(1);
+    return 1;
 }
 
-# no more callbacks: leave nothing that sends a signal
+# Leave nothing that sends a signal. With $park Firebird may still flush the
+# stream; it cannot be taken back if $unknown.
 sub _stop {
-    my ($self) = @_;
+    my ( $self, $park, $unknown ) = @_;
     delete $ACTIVE{ Scalar::Util::refaddr($self) };
     my $channel = delete $self->{channel} or return;
     _async( $channel, 0 );
+    my $db = $self->{dbh} && $self->{dbh}{fbffi_db};
+    if ( $park && $db ) {
+        push @{ $PARKED{$db}{ $unknown ? '' : $channel->{block} } }, $channel;
+        return;
+    }
     _fflush( $channel->{stream} );
     _drain($channel);
-    push @RETIRED, [ time, $channel ];
+    if   ($park) { push @RETIRED,    [ time, $channel ] }
+    else         { unshift @RETIRED, [ 0,    $channel ] }
     return;
 }
 
@@ -1647,7 +1729,7 @@ sub _wake {
     # another stream.
     _fflush( $channel->{stream} );
     if ( _drain($channel) ) {
-        $self->_dequeue;
+        $self->_stop( 1, 1 );
         $self->_open_channel && $self->_queue or $self->_lost;
         return 1;
     }
@@ -1683,7 +1765,7 @@ sub _cancel {
     Carp::croak('No callback found for this event handle. Have you called fb_register_callback?')
         unless $self->{callback};
     delete $self->{callback};
-    return $self->_dequeue ? 1 : DBD::FirebirdFFI::db::_error( $dbh, $self->{status} );
+    return $self->_dequeue;
 }
 
 # the connection ends
@@ -3169,6 +3251,13 @@ long call, such as a query, ends before the callback runs, and C<sleep> ends
 early. A callback may run in the middle of a method of a database handle: do
 not use the same connection in it. If it dies, that is a warning and it is
 not called again.
+
+After C<fb_cancel_callback>, or the end of the event handle, the callback is
+not called again, but the server keeps the registration until one of the
+events is posted or the connection ends: to cancel it could crash the program
+(a race in the client library). Another handle for the same events uses it
+again; a program that registers ever new names on one connection uses two file
+descriptors for each.
 
 =head2 Differences
 
