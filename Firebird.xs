@@ -288,134 +288,33 @@ static char *_fb_sql_info_item(SV *sth, imp_sth_t *imp_sth, char item, int *out_
     }
 }
 
-static int _cancel_callback(SV *dbh, IB_EVENT *ev)
-{
-    ISC_STATUS status[ISC_STATUS_LENGTH];
-    D_imp_dbh(dbh);
+#define FB_EVENT_CLASS "DBD::Firebird::Event"
 
-    int ret = 0;
+/* the event handle of an object */
+static IB_EVENT *_fb_event(SV *rv)
+{
+    IB_EVENT *ev;
+
+    if (!sv_isobject(rv) || !sv_derived_from(rv, FB_EVENT_CLASS)
+        || !SvPOK(SvRV(rv)) || SvCUR(SvRV(rv)) != sizeof(IB_EVENT))
+        croak("Not a " FB_EVENT_CLASS " object");
+    ev = (IB_EVENT *) SvPVX(SvRV(rv));
+    if (ev->self != SvRV(rv))
+        croak("The event handle belongs to another thread");
+    return ev;
+}
+
+static int _cancel_callback(IB_EVENT *ev)
+{
     if (ev->exec_cb)
         croak("Can't be called from inside a callback");
-    if (ev->perl_cb) {
-        ev->state = INACTIVE;
-        SvREFCNT_dec(ev->perl_cb);
-        ev->perl_cb = (SV*)NULL;
-        isc_cancel_events(status, &(imp_dbh->db), &(ev->id));
-        if (ib_error_check(dbh, status))
-            ret = 0;
-        else
-            ret = 1;
-    } else
+    if (!ev->perl_cb)
         croak("No callback found for this event handle. Have you called ib_register_callback?");
-    return ret;
+    ib_event_stop(ev);
+    SvREFCNT_dec(ev->perl_cb);
+    ev->perl_cb = (SV*)NULL;
+    return 1;
 }
-
-static int _call_perlsub(IB_EVENT ISC_FAR *ev, short length,
-#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
-const ISC_UCHAR *updated
-#else
-char ISC_FAR *updated
-#endif
-)
-{
-    int retval = 1;
-#if defined(USE_THREADS) || defined(USE_ITHREADS) || defined(MULTIPLICITY)
-    /* save context, set context from dbh */
-    void *context = PERL_GET_CONTEXT;
-    PERL_SET_CONTEXT(ev->dbh->context);
-    {
-#else
-    void *context = PERL_GET_CONTEXT;
-    PerlInterpreter *cb_perl = perl_alloc();
-    PERL_SET_CONTEXT(cb_perl);
-    {
-#endif
-        dSP;
-        int i, count;
-        SV **svp;
-        HV *posted_events = newHV();
-        ISC_ULONG ecount[15];
-#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
-        ISC_UCHAR *result = ev->result_buffer;
-#else
-        char ISC_FAR *result = ev->result_buffer;
-#endif
-
-        while (length--)
-            *result++ = *updated++;
-        isc_event_counts(ecount, ev->epb_length, ev->event_buffer,
-                         ev->result_buffer);
-        for (i = 0; i < ev->num; i++)
-        {
-            if (ecount[i])
-            {
-                svp = hv_store(posted_events, *(ev->names + i), strlen(*(ev->names + i)),
-                               newSViv(ecount[i]), 0);
-                if (svp == NULL)
-                    croak("Bad: key '%s' not stored", *(ev->names + i));
-            }
-        }
-        ENTER;
-        SAVETMPS;
-        PUSHMARK(SP);
-        XPUSHs(sv_2mortal(newRV_noinc((SV*)posted_events)));
-        PUTBACK;
-        count = perl_call_sv(ev->perl_cb, G_SCALAR);
-        SPAGAIN;
-        if (count > 0)
-            retval = POPi;
-        PUTBACK;
-        FREETMPS;
-        LEAVE;
-#if defined(USE_THREADS) || defined(USE_ITHREADS) || defined(MULTIPLICITY)
-    }
-
-    /* restore old context*/
-    PERL_SET_CONTEXT(context);
-#else
-    }
-    PERL_SET_CONTEXT(context);
-    perl_free(cb_perl);
-#endif
-    return retval;
-}
-
-/* callback function for events, called by Firebird */
-/* static isc_callback _async_callback(IB_EVENT ISC_FAR *ev, short length, char ISC_FAR *updated) */
-static ISC_EVENT_CALLBACK _async_callback(IB_EVENT ISC_FAR *ev,
-#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
-ISC_USHORT length, const ISC_UCHAR *updated
-#else
-short length, char ISC_FAR *updated
-#endif
-)
-{
-    ISC_STATUS status[ISC_STATUS_LENGTH];
-
-    switch (ev->state) {
-    case INACTIVE:
-        break;
-    case ACTIVE:
-        ev->exec_cb = 1;
-        if (_call_perlsub(ev, length, updated) == 0) {
-            ev->state = INACTIVE;
-            ev->exec_cb = 0;
-            break;
-        }
-        ev->exec_cb = 0;
-        isc_que_events(
-            status,
-            &(ev->dbh->db),
-            &(ev->id),
-            ev->epb_length,
-            ev->event_buffer,
-            (ISC_EVENT_CALLBACK)_async_callback,
-            ev
-        );
-    }
-    return (0);
-}
-
 
 /*
  * DBD::Firebird::Blob methods: the object, and the error reporting DBI
@@ -455,6 +354,7 @@ MODULE = DBD::Firebird     PACKAGE = DBD::Firebird
 
 BOOT:
     HV *stash = gv_stashpv( "DBD::Firebird", TRUE );
+    ib_event_boot();
     newCONSTSUB( stash, "fb_api_ver", newSViv(FB_API_VER) );
     newCONSTSUB( stash, "client_major_version", newSViv( isc_get_client_major_version() ) );
     newCONSTSUB( stash, "client_minor_version", newSViv( isc_get_client_minor_version() ) );
@@ -1637,6 +1537,8 @@ ib_drop_database(dbh)
     FREE_SETNULL(imp_dbh->timeformat);
     FREE_SETNULL(imp_dbh->timestampformat);
 
+    ib_events_end(imp_dbh);
+
     /* drop */
     isc_drop_database(status, &(imp_dbh->db));
 
@@ -1726,10 +1628,11 @@ ib_init_event(dbh, ...)
             croak("Max number of events exceeded.");
 
         /* init members */
-        ev.dbh           = imp_dbh;
+        ev.dbh           = NULL;
+        ev.self          = NULL;
+        ev.next          = NULL;
         ev.event_buffer  = NULL;
         ev.result_buffer = NULL;
-        ev.id            = 0;
         ev.num           = cnt;
         ev.perl_cb       = NULL;
         ev.state         = INACTIVE;
@@ -1740,11 +1643,11 @@ ib_init_event(dbh, ...)
         for (i = 0; i < MAX_EVENTS; i++)
         {
             if (i < cnt) {
-                /* dangerous!
-                *(ev.names + i) = SvPV_nolen(ST(i + 1));
-                */
-				Newx(ev.names[i], SvCUR(ST(i + 1)) + 1, char);
-                strcpy(ev.names[i], SvPV_nolen(ST(i + 1)));
+                STRLEN len;
+                char  *name = SvPV(ST(i + 1), len);
+                Newx(ev.names[i], len + 1, char);
+                Copy(name, ev.names[i], len, char);
+                ev.names[i][len] = '\0';
             }
             else
                 *(ev.names + i) = NULL;
@@ -1777,8 +1680,10 @@ ib_init_event(dbh, ...)
 		ISC_ULONG ecount[15];
         isc_wait_for_event(status, &(imp_dbh->db), ev.epb_length, ev.event_buffer,
                        ev.result_buffer);
-        if (ib_error_check(dbh, status))
-            XSRETURN_UNDEF; //croak("error in isc_wait_for_event()");
+        if (ib_error_check(dbh, status)) {
+            ib_event_free(&ev);
+            XSRETURN_UNDEF;
+        }
         isc_event_counts(ecount, ev.epb_length, ev.event_buffer,
                        ev.result_buffer);
     }
@@ -1786,6 +1691,11 @@ ib_init_event(dbh, ...)
     RETVAL = sv_bless(
         newRV_noinc(newSVpvn((char *)&ev, sizeof(ev))),
         gv_stashpvn(CLASS, strlen(CLASS), GV_ADD));
+    {
+        IB_EVENT *evp = (IB_EVENT *) SvPVX(SvRV(RETVAL));
+        evp->self = SvRV(RETVAL);
+        ib_event_link(imp_dbh, evp);
+    }
 
     DBI_TRACE_imp_xxh(imp_dbh, 2, (DBIc_LOGPIO(imp_dbh), "Leaving init_event()\n"));
 }
@@ -1801,36 +1711,28 @@ ib_register_callback(dbh, ev_rv, perl_cb)
     ALIAS:
     fb_register_callback = 1
     PREINIT:
-    IB_EVENT *ev = (IB_EVENT *)SvPV_nolen(SvRV(ev_rv));
-    ISC_STATUS status[ISC_STATUS_LENGTH];
+    IB_EVENT *ev = _fb_event(ev_rv);
     D_imp_dbh(dbh);
     CODE:
 {
     DBI_TRACE_imp_xxh(imp_dbh, 2, (DBIc_LOGPIO(imp_dbh), "Entering register_callback()..\n"));
 
-    /* save the perl callback function */
-    if (ev->perl_cb == (SV*)NULL)
-        ev->perl_cb = newSVsv(perl_cb);
-    else {
-        if (_cancel_callback(dbh, ev))
-            SvSetSV(ev->perl_cb, perl_cb);
-        else
-            XSRETURN_UNDEF;
-    }
-    /* set up the events */
-    isc_que_events(
-        status,
-        &(imp_dbh->db),
-        &(ev->id),
-        ev->epb_length,
-        ev->event_buffer,
-        (ISC_EVENT_CALLBACK)_async_callback,
-        ev);
-    if (ib_error_check(dbh, status))
+    if (ev->dbh != imp_dbh)
+    {
+        do_error(dbh, 2, "ib_register_callback: the event handle is not of this connection");
         XSRETURN_UNDEF;
-    else
-        RETVAL = 1;
-    ev->state = ACTIVE;
+    }
+    if (ev->perl_cb)
+        _cancel_callback(ev);
+
+    ev->perl_cb = newSVsv(perl_cb);
+    if (!ib_event_start(dbh, imp_dbh, ev))
+    {
+        SvREFCNT_dec(ev->perl_cb);
+        ev->perl_cb = NULL;
+        XSRETURN_UNDEF;
+    }
+    RETVAL = 1;
 }
     OUTPUT:
     RETVAL
@@ -1843,9 +1745,10 @@ ib_cancel_callback(dbh, ev_rv)
     ALIAS:
     fb_cancel_callback = 1
     PREINIT:
-    IB_EVENT *ev = (IB_EVENT *) SvPV_nolen(SvRV(ev_rv));
+    IB_EVENT *ev = _fb_event(ev_rv);
     CODE:
-    RETVAL = _cancel_callback(dbh, ev);
+    PERL_UNUSED_VAR(dbh);
+    RETVAL = _cancel_callback(ev);
     OUTPUT:
     RETVAL
 
@@ -1861,7 +1764,7 @@ ib_wait_event(dbh, ev_rv)
     SV **svp;
     ISC_STATUS status[ISC_STATUS_LENGTH];
     D_imp_dbh(dbh);
-    IB_EVENT *ev = (IB_EVENT *)SvPV_nolen(SvRV(ev_rv));
+    IB_EVENT *ev = _fb_event(ev_rv);
     CODE:
 {
     isc_wait_for_event(status, &(imp_dbh->db), ev->epb_length, ev->event_buffer,
@@ -2082,43 +1985,11 @@ void
 DESTROY(ev_rv)
     SV *ev_rv
     PREINIT:
-    IB_EVENT *evh = (IB_EVENT *)SvPV_nolen(SvRV(ev_rv));
-    int i;
-    ISC_STATUS status[ISC_STATUS_LENGTH];
+    IB_EVENT *ev = (IB_EVENT *) SvPV_nolen(SvRV(ev_rv));
     CODE:
-{
-    DBI_TRACE_imp_xxh(evh->dbh, 2, (DBIc_LOGPIO(evh->dbh), "Entering DBD::Firebird::Event::DESTROY..\n"));
-#ifdef DBI_USE_THREADS
-	if (PERL_GET_CONTEXT != evh->dbh->context) {
-		DBI_TRACE_imp_xxh(evh->dbh, 2, (DBIc_LOGPIO(evh->dbh),
-			"DBD::Firebird::Event::DESTROY ignored because owned by thread %p not current thread %p\n",
-			evh->dbh->context, (PerlInterpreter *)PERL_GET_CONTEXT)
-		);
-		XSRETURN(0);
-	}
-#endif
-    for (i = 0; i < evh->num; i++)
-        if (*(evh->names + i))
-            Safefree(*(evh->names + i));
-    if (evh->names)
-        Safefree(evh->names);
-    if (evh->perl_cb) {
-        SvREFCNT_dec(evh->perl_cb);
-        isc_cancel_events(status, &(evh->dbh->db), &(evh->id));
-    }
-    if (evh->event_buffer)
-#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
-        isc_free((ISC_SCHAR*)evh->event_buffer);
-#else
-        isc_free(evh->event_buffer);
-#endif
-    if (evh->result_buffer)
-#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
-        isc_free((ISC_SCHAR*)evh->result_buffer);
-#else
-        isc_free(evh->result_buffer);
-#endif
-}
+    /* (a new thread's copy owns nothing) */
+    if (ev->self == SvRV(ev_rv))
+        ib_event_free(ev);
 
 
 MODULE = DBD::Firebird     PACKAGE = DBD::Firebird::Blob

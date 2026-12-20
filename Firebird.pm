@@ -1280,6 +1280,35 @@ Associates an event handle with an asynchronous callback. A callback will be
 passed a hashref as its argument, this hashref contains pair(s) of posted
 event's name and its corresponding count.
 
+The callback runs in the thread of the program, between two Perl operations,
+as a signal handler does (until 1.82 it ran in a thread of the Firebird client
+library, which could crash the program):
+
+=over
+
+=item *
+
+A long call, such as a query or C<fb_wait_event>, ends before the callback
+runs.
+
+=item *
+
+An event ends a C<sleep>, C<select> or C<sysread> early, so that the callback
+can run. For this the driver sends itself the signal C<SIGURG>; a program that
+has its own handler in C<$SIG{URG}> gets its callbacks when the C<sleep> is
+over. On Windows the callback runs during a C<sleep>, which then goes on.
+
+=item *
+
+The callback may run in the middle of a method of a database handle: do not
+use the same connection in it.
+
+=item *
+
+A callback that dies is a warning, and it is not called again.
+
+=back
+
 It is safe to call C<fb_register_callback> multiple times for the same event
 handle. In this case, the previously registered callback will be automatically
 cancelled.
@@ -1298,6 +1327,13 @@ however, that it can't be called from inside a callback. In many cases, you
 won't need this function, since when an event handle goes out of scope, its
 associated callback(s) will be automatically cancelled before it is cleaned
 up.
+
+The callback is not called again, but the server keeps the registration until
+one of the events is posted or the connection ends: to cancel it there could
+crash the program (a race in the client library). Another registration for the
+same events uses it again.
+
+An event handle belongs to the thread that made it.
 
 
 =back
