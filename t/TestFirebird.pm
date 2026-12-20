@@ -177,7 +177,7 @@ True when the tests run through DBD::FirebirdPP.
 
 =head2 needs
 
-  $T->needs('ARRAY columns');
+  $T->needs('events');
 
 Skip the whole test for a driver that does not have this feature yet.
 

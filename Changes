@@ -1,4 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * DBD::FirebirdPP reads and writes ARRAY columns, as nested array references
+   like the other drivers
+
 1.81 [2026-12-20]
  * perl Makefile.PL --pp (cpanm --configure-args=--pp DBD::Firebird) installs
    only DBD::FirebirdPP, the driver in Perl only, without a C compiler and the
