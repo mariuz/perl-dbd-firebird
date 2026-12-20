@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.83 [2026-12-20]
  * DBD::FirebirdFFI: fix a rare crash ("terminate called after throwing an
    instance of 'Firebird::system_call_failed'") when an event handle with a
    callback ended, or its connection, just as an event came. The driver does
