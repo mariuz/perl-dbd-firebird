@@ -299,7 +299,7 @@ for ( [ 'SELECT * FROM NO_SUCH_TABLE', '42S02' ], [ 'SELECT 1/0 FROM RDB$DATABAS
     is $dbh->state, $_->[1], "the SQLSTATE of $_->[0]";
 }
 is $dbh->selectrow_array('SELECT 1 FROM RDB$DATABASE'), 1, 'the connection works after errors';
-for my $call ( [ fb_scrollable => 1 ], [ fb_blob_stream => 1 ] ) {
+for my $call ( [ fb_scrollable => 1 ] ) {
     ok !eval { $dbh->prepare( 'SELECT 1 FROM RDB$DATABASE', {@$call} ); 1 }, "$call->[0]: not supported";
     like $@, qr/$call->[0] is not supported/, '... says so';
 }

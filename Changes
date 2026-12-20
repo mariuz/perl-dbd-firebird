@@ -1,4 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * DBD::FirebirdPP has streaming BLOBs (fb_blob_stream, fb_blob_create), with
+   objects of the class DBD::FirebirdPP::Blob
+
 1.83 [2026-12-20]
  * DBD::FirebirdFFI: fix a rare crash ("terminate called after throwing an
    instance of 'Firebird::system_call_failed'") when an event handle with a
