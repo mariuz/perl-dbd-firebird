@@ -103,7 +103,9 @@ sub tables_in
     $report = $svc->statistics(
         { database => $db, header_only => 1, verbose => sub { push @lines, $_[0] } } );
     like $report,   qr/Page size/, 'header_only: header';
-    unlike $report, qr/T1/,        'header_only: no tables';
+    # (not qr/T1/: the report has the path, with a random directory name)
+    is tables_in($report), '', 'header_only: no tables';
+    unlike $report, qr/T1_PK|Data pages/, '... and no index';
     is $report, join( '', map {"$_\n"} @lines ), 'verbose gets the lines of the report';
 
     is tables_in( $svc->statistics( { database => $db, tables => 'T2' } ) ), 'T2', 'one table';
