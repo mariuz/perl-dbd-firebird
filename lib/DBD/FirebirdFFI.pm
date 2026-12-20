@@ -3243,10 +3243,10 @@ C<fb_register_callback> works on Linux, and on other Unix systems with a Perl
 built without threads; not on Windows, where it is an error.
 C<< DBD::FirebirdFFI->event_callbacks >> is true where it works.
 
-A callback runs in the thread of the program, between two Perl operations,
-and not in a thread of Firebird as with the XS driver. It comes with the
-signal C<SIGIO>: the driver sets C<$SIG{IO}> (a handler set before is still
-called for other signals) and the program must not change it after that. A
+A callback runs in the thread of the program, between two Perl operations, as
+with the XS driver. It comes with the signal C<SIGIO>: the driver sets
+C<$SIG{IO}> (a handler set before is still called for other signals) and the
+program must not change it after that. A
 long call, such as a query, ends before the callback runs, and C<sleep> ends
 early. A callback may run in the middle of a method of a database handle: do
 not use the same connection in it. If it dies, that is a warning and it is

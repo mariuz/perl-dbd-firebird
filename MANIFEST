@@ -61,6 +61,7 @@ t/70-nested-sth.t
 t/75-utf8.t
 t/80-event-ithreads.t
 t/81-event-fork.t
+t/82-event-callbacks.t
 t/90-dbinfo.t
 t/91-txinfo.t
 t/92-bigdecimal10_read.t

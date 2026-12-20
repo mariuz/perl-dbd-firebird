@@ -322,11 +322,15 @@ typedef enum { ACTIVE, INACTIVE } IB_EVENT_STATE;
 /* data types   */
 /****************/
 
-/* structs for event */
-typedef struct
+/* An event handle. It is the string of the object's SV, and is only used by
+   the thread of the program: see "Event callbacks" in dbdimp.c */
+typedef struct ib_event_st
 {
-    imp_dbh_t       *dbh;               /* pointer to parent dbh */
-    ISC_LONG        id;                 /* event id assigned by IB */
+    imp_dbh_t       *dbh;               /* pointer to parent dbh, NULL once
+                                           the connection has ended */
+    SV              *self;              /* the object; a new thread has a copy
+                                           of the string with another SV */
+    struct ib_event_st *next;           /* event handles of the same dbh */
 #if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
     ISC_UCHAR       *event_buffer;
     ISC_UCHAR       *result_buffer;
@@ -339,7 +343,7 @@ typedef struct
     short           epb_length;         /* length of event parameter buffer */
     SV              *perl_cb;           /* perl callback for this event */
     IB_EVENT_STATE  state;
-    char            exec_cb;
+    char            exec_cb;            /* the callback is running */
 } IB_EVENT;
 
 /* Define driver handle data structure */
@@ -379,6 +383,7 @@ struct imp_dbh_st
     unsigned int    sth_ddl;            /* number of open DDL statments */
     imp_sth_t       *first_sth;         /* pointer to first statement */
     imp_sth_t       *last_sth;          /* pointer to last statement */
+    IB_EVENT        *first_event;       /* event handles */
 
 #if defined(USE_THREADS) || defined(USE_ITHREADS) || defined(MULTIPLICITY)
     void            *context;           /* perl context for threads / multiplicity */
@@ -518,6 +523,13 @@ typedef struct dbd_vary
 #define dbd_bind_ph         ib_bind_ph
 
 void    do_error _((SV *h, int rc, char *what));
+
+void    ib_event_boot(void);
+void    ib_event_link(imp_dbh_t *imp_dbh, IB_EVENT *ev);
+int     ib_event_start(SV *dbh, imp_dbh_t *imp_dbh, IB_EVENT *ev);
+void    ib_event_stop(IB_EVENT *ev);
+void    ib_event_free(IB_EVENT *ev);
+void    ib_events_end(imp_dbh_t *imp_dbh);
 
 void    dbd_init     _((dbistate_t *dbistate));
 void    dbd_preparse _((SV *sth, imp_sth_t *imp_sth, char *statement));

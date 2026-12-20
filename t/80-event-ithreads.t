@@ -124,9 +124,8 @@ SKIP: {
     ok($t, 'thread created');
     ok($t->join, 'thread joined');
 
-    # The callback runs in Firebird's event thread. Wait in sleep() rather
-    # than in a busy Perl loop (which races with the callback for the
-    # interpreter), and give up after a while instead of hanging.
+    # The callback runs between two Perl operations, and an event ends the
+    # sleep. Give up after a while instead of hanging.
     my $deadline = time + 30;
     sleep 0.05
         until ( $::CNT{'foo_inserted'} // 0 ) >= 5

@@ -15,6 +15,15 @@
 #include "Firebird.h"
 #include <stdint.h>
 
+#ifndef WIN32
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#endif
+
 #ifndef _MSC_VER
 #include <inttypes.h>
 #endif
@@ -1880,6 +1889,7 @@ int dbd_db_login6(SV *dbh, imp_dbh_t *imp_dbh, char *dbname, char *uid,
     /* linked list */
     imp_dbh->first_sth = NULL;
     imp_dbh->last_sth  = NULL;
+    imp_dbh->first_event = NULL;
 
     /* save the current context for thread/multiplicy safety */
 #if defined(USE_THREADS) || defined(USE_ITHREADS) || defined(MULTIPLICITY)
@@ -2151,6 +2161,649 @@ int dbd_db_ping(SV *dbh)
 }
 
 
+/*
+ * Event callbacks
+ *
+ * Firebird calls the function given to isc_que_events from a thread of its
+ * own. The Perl interpreter belongs to the thread of the program, so no Perl
+ * code can run there, and nothing of Perl's may be used. That function,
+ * ib_event_ast, only notes the new counts, sets the flag that Perl looks at
+ * between two operations, as a signal does, and wakes the thread of the
+ * program should it sleep. The callback is called by ib_event_deliver, in
+ * the thread of the program.
+ *
+ * isc_cancel_events is never called: Firebird takes a registration off its
+ * list, and only then calls the function. A cancel in between frees what the
+ * thread of Firebird still uses, and the program crashes. Instead the
+ * registration is left without an owner, until its event comes, or the
+ * connection ends, or the same events are registered again, which takes it
+ * back.
+ *
+ * A registration is known to Firebird by a number, not by its address, so
+ * that it can be freed at any time: a call that comes late finds nothing.
+ */
+
+typedef struct ib_reg_st
+{
+    struct ib_reg_st *next;
+    UV              serial;
+    isc_db_handle   db;
+    void            *perl;              /* the interpreter */
+    IB_EVENT        *owner;             /* NULL: nobody waits for it */
+    int             fired;
+    int             length;             /* of the two buffers */
+    unsigned char   *block;             /* the counts it was made with */
+    unsigned char   *result;            /* ... and the new ones */
+    int             got;                /* bytes in result */
+#ifdef WIN32
+    DWORD           thread;
+#elif defined(__linux__)
+    pid_t           thread;
+#else
+    pthread_t       thread;
+#endif
+} IB_REG;
+
+/* all of them, of all interpreters: guarded by the lock, which is never held
+   during a call of Perl or Firebird */
+static IB_REG *ib_regs = NULL;
+static UV      ib_reg_serial = 0;
+
+#ifdef WIN32
+
+static CRITICAL_SECTION ib_reg_mutex;
+static LONG volatile    ib_reg_mutex_state = 0;
+
+void ib_event_boot(void)
+{
+    /* once for the process, whatever threads load the driver */
+    if (InterlockedCompareExchange((LONG *) &ib_reg_mutex_state, 1, 0) == 0)
+    {
+        InitializeCriticalSection(&ib_reg_mutex);
+        InterlockedExchange((LONG *) &ib_reg_mutex_state, 2);
+    }
+    while (InterlockedCompareExchange((LONG *) &ib_reg_mutex_state, 2, 2) != 2)
+        Sleep(0);
+}
+
+#define ib_reg_lock()       EnterCriticalSection(&ib_reg_mutex)
+#define ib_reg_unlock()     LeaveCriticalSection(&ib_reg_mutex)
+#define ib_reg_lock_ast()   EnterCriticalSection(&ib_reg_mutex)
+
+#else
+
+static pthread_mutex_t ib_reg_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t           ib_reg_pid = 0;
+
+void ib_event_boot(void)
+{
+    if (!ib_reg_pid)
+        ib_reg_pid = getpid();
+}
+
+static void ib_reg_lock(void)
+{
+    if (ib_reg_pid != getpid())
+    {
+        /* A forked child: the registrations are the parent's, and its
+           Firebird thread may have held the lock */
+        static const pthread_mutex_t unlocked = PTHREAD_MUTEX_INITIALIZER;
+        ib_reg_mutex = unlocked;
+        ib_regs      = NULL;
+        ib_reg_pid   = getpid();
+    }
+    pthread_mutex_lock(&ib_reg_mutex);
+}
+
+#define ib_reg_unlock()     pthread_mutex_unlock(&ib_reg_mutex)
+#define ib_reg_lock_ast()   pthread_mutex_lock(&ib_reg_mutex)
+
+/*
+ * The signal that ends a sleep() or another system call when an event comes.
+ * SIGURG: without a handler it does nothing. It is not sent when the program
+ * has a handler of its own for it.
+ */
+static void ib_event_signal(int sig)
+{
+    PERL_UNUSED_VAR(sig);
+}
+
+static void ib_event_signal_on(void)
+{
+    struct sigaction sa;
+
+    if (sigaction(SIGURG, NULL, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO)
+        && sa.sa_handler == SIG_DFL)
+    {
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = ib_event_signal;    /* (and no SA_RESTART) */
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGURG, &sa, NULL);
+    }
+}
+
+#endif
+
+#ifdef MULTIPLICITY
+#  define IB_PERL           ((void *) PERL_GET_CONTEXT)
+#  define IB_OF_PERL(p, v)  (((PerlInterpreter *) (p))->I##v)
+#else
+#  define IB_PERL           NULL
+#  define IB_OF_PERL(p, v)  (PL_##v)
+#endif
+
+#ifdef WIN32
+/* a number that is no signal on Windows (NUM05 in Perl, and NUM06 for
+   DBD::FirebirdEmbedded) */
+#  define IB_EVENT_SIGNAL   (sizeof(FB_BLOB_CLASS) > sizeof("DBD::Firebird") + 8 ? 6 : 5)
+#endif
+
+/* Have Perl deliver the event, called with the lock held, so the interpreter
+   is there: see ib_event_perl_ends */
+static void ib_event_wake(IB_REG *reg)
+{
+#ifdef WIN32
+    IB_OF_PERL(reg->perl, psig_pend)[IB_EVENT_SIGNAL] = 1;
+    IB_OF_PERL(reg->perl, sig_pending) = 1;
+    /* Perl's sleep() looks for signals when a message comes. This one, of no
+       timer, has no other effect */
+    PostThreadMessage(reg->thread, WM_TIMER, 0, 0);
+#else
+    struct sigaction sa;
+
+    IB_OF_PERL(reg->perl, sig_pending) = 1;
+    if (sigaction(SIGURG, NULL, &sa) == 0 && !(sa.sa_flags & SA_SIGINFO)
+        && sa.sa_handler == ib_event_signal)
+    {
+#  ifdef __linux__
+        syscall(SYS_tgkill, getpid(), reg->thread, SIGURG);
+#  else
+        pthread_kill(reg->thread, SIGURG);
+#  endif
+    }
+#endif
+}
+
+/* called by Firebird, in its thread */
+static ISC_EVENT_CALLBACK ib_event_ast(void *arg,
+#if defined(INCLUDE_TYPES_PUB_H) || defined(FIREBIRD_IMPL_TYPES_PUB_H)
+ISC_USHORT length, const ISC_UCHAR *updated
+#else
+short length, char ISC_FAR *updated
+#endif
+)
+{
+    IB_REG *reg;
+
+    ib_reg_lock_ast();
+    for (reg = ib_regs; reg; reg = reg->next)
+        if (reg->serial == PTR2UV(arg))
+            break;
+    if (reg && !reg->fired)
+    {
+        reg->got = 0;
+        if (updated && length > 0 && length <= reg->length)
+        {
+            memcpy(reg->result, updated, length);
+            reg->got = length;
+        }
+        reg->fired = 1;
+        if (reg->owner)
+            ib_event_wake(reg);
+    }
+    ib_reg_unlock();
+    return (0);
+}
+
+static void ib_reg_free(IB_REG *reg)
+{
+    while (reg)
+    {
+        IB_REG *next = reg->next;
+        Safefree(reg->block);
+        Safefree(reg->result);
+        Safefree(reg);
+        reg = next;
+    }
+}
+
+/* Take registrations off the list, for ib_reg_free: with the lock held. All
+   of one connection, or those of this interpreter whose event came when
+   nobody waited for it */
+static IB_REG *ib_reg_take(isc_db_handle db)
+{
+    void    *perl = IB_PERL;
+    IB_REG **p = &ib_regs, *taken = NULL;
+
+    while (*p)
+    {
+        IB_REG *reg = *p;
+        if (reg->perl == perl
+            && (db ? reg->db == db : reg->fired && !reg->owner))
+        {
+            *p = reg->next;
+            reg->next = taken;
+            taken = reg;
+        }
+        else
+            p = &reg->next;
+    }
+    return taken;
+}
+
+/* Ask Firebird for the next event, or take back a registration */
+static int ib_event_queue(imp_dbh_t *imp_dbh, IB_EVENT *ev, ISC_STATUS *status)
+{
+    ISC_LONG id = 0;
+    IB_REG  *reg, *old;
+    UV       serial;
+
+#ifndef WIN32
+    ib_event_signal_on();
+#endif
+    Newxz(reg, 1, IB_REG);
+    Newx(reg->block,  ev->epb_length, unsigned char);
+    Newx(reg->result, ev->epb_length, unsigned char);
+    Copy((unsigned char *) ev->event_buffer, reg->block, ev->epb_length, unsigned char);
+    reg->length = ev->epb_length;
+    reg->db     = imp_dbh->db;
+    reg->perl   = IB_PERL;
+    reg->owner  = ev;
+#ifdef WIN32
+    reg->thread = GetCurrentThreadId();
+#elif defined(__linux__)
+    reg->thread = (pid_t) syscall(SYS_gettid);
+#else
+    reg->thread = pthread_self();
+#endif
+
+    status[0] = status[1] = 0;
+    ib_reg_lock();
+    {
+        IB_REG *unused = ib_reg_take(0);
+        for (old = ib_regs; old; old = old->next)
+            if (!old->owner && !old->fired && old->perl == reg->perl
+                && old->db == reg->db && old->length == reg->length
+                && memcmp(old->block, reg->block, reg->length) == 0)
+                break;
+        if (old)
+        {
+            old->owner  = ev;
+            old->thread = reg->thread;
+            reg->next   = unused;
+        }
+        else
+        {
+            if (++ib_reg_serial == 0)
+                ++ib_reg_serial;
+            reg->serial = ib_reg_serial;
+            reg->next   = ib_regs;
+            ib_regs     = reg;
+            reg         = unused;
+        }
+        serial = ib_reg_serial;
+    }
+    ib_reg_unlock();
+    ib_reg_free(reg);
+    if (old)
+        return TRUE;
+
+    isc_que_events(status, &(imp_dbh->db), &id, ev->epb_length, ev->event_buffer,
+                   (ISC_EVENT_CALLBACK) ib_event_ast, INT2PTR(void *, serial));
+    if (status[0] == 1 && status[1])
+    {
+        IB_REG **p;
+        reg = NULL;
+        ib_reg_lock();
+        for (p = &ib_regs; *p; p = &(*p)->next)
+            if ((*p)->serial == serial)
+            {
+                reg = *p;
+                *p = reg->next;
+                reg->next = NULL;
+                break;
+            }
+        ib_reg_unlock();
+        ib_reg_free(reg);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* no more callbacks for this event handle */
+void ib_event_stop(IB_EVENT *ev)
+{
+    IB_REG *reg;
+
+    ev->state = INACTIVE;
+    ib_reg_lock();
+    for (reg = ib_regs; reg; reg = reg->next)
+        if (reg->owner == ev)
+            reg->owner = NULL;
+    reg = ib_reg_take(0);
+    ib_reg_unlock();
+    ib_reg_free(reg);
+}
+
+static void ib_event_lost(IB_EVENT *ev, const char *why)
+{
+    ev->state = INACTIVE;
+    warn("DBD::Firebird: no more event callbacks: %s\n", why);
+}
+
+/* The event of a handle came: call its callback and ask for the next one */
+static void ib_event_call(IB_EVENT *ev, IB_REG *reg)
+{
+    dTHX;
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+    ISC_ULONG  ecount[MAX_EVENTS];
+    HV        *posted;
+    int        i, go_on = 1;
+
+    if (ev->state != ACTIVE || !ev->dbh || !ev->perl_cb)
+        return;
+    if (reg->got != ev->epb_length)
+    {
+        ib_event_lost(ev, "the connection was lost");
+        return;
+    }
+    Copy(reg->result, (unsigned char *) ev->result_buffer, reg->got, unsigned char);
+    isc_event_counts(ecount, ev->epb_length, ev->event_buffer, ev->result_buffer);
+
+    ENTER;
+    SAVETMPS;
+    posted = newHV();
+    sv_2mortal((SV *) posted);
+    for (i = 0; i < ev->num; i++)
+        if (ecount[i])
+            (void) hv_store(posted, ev->names[i], strlen(ev->names[i]),
+                            newSVuv(ecount[i]), 0);
+
+    /* (none: a registration taken back, of events counted before) */
+    if (HvKEYS(posted))
+    {
+        dSP;
+        SV *ret, *err;
+
+        /* the callback may drop the event handle, or disconnect */
+        sv_2mortal(SvREFCNT_inc(ev->self));
+        save_scalar(PL_errgv);          /* local $@ */
+        ev->exec_cb = 1;
+
+        PUSHSTACKi(PERLSI_SIGNAL);
+        PUSHMARK(SP);
+        XPUSHs(sv_2mortal(newRV_inc((SV *) posted)));
+        PUTBACK;
+        i = call_sv(ev->perl_cb, G_SCALAR | G_EVAL);
+        SPAGAIN;
+        ret = i > 0 ? POPs : &PL_sv_undef;
+        go_on = SvTRUE(ret) ? 1 : 0;
+        PUTBACK;
+        POPSTACK;
+
+        ev->exec_cb = 0;
+        err = ERRSV;
+        if (SvTRUE(err))
+        {
+            go_on = 0;
+            warn("DBD::Firebird: the event callback died: %s", SvPV_nolen(err));
+        }
+    }
+
+    if (!go_on)
+        ev->state = INACTIVE;
+    else if (ev->state == ACTIVE && ev->dbh
+             && !ib_event_queue(ev->dbh, ev, status))
+    {
+        char *msg = ib_error_decode(status);
+        ib_event_lost(ev, msg ? msg : "unknown error");
+    }
+    FREETMPS;
+    LEAVE;
+}
+
+/* call the callbacks of the events that came */
+static void ib_event_deliver(void)
+{
+    void *perl = IB_PERL;
+    UV    last = 0;
+    int   saved_errno = errno;
+
+    for (;;)
+    {
+        IB_REG **p, **found = NULL, *reg = NULL;
+
+        ib_reg_lock();
+        if (!last)
+            last = ib_reg_serial;
+        /* The oldest first. Not those made meanwhile, so that the program
+           goes on even when events come all the time */
+        for (p = &ib_regs; *p; p = &(*p)->next)
+            if ((*p)->fired && (*p)->owner && (*p)->perl == perl && (*p)->serial <= last
+                && (!found || (*p)->serial < (*found)->serial))
+                found = p;
+        if (found)
+        {
+            reg = *found;
+            *found = reg->next;
+            reg->next = NULL;
+        }
+        ib_reg_unlock();
+        if (!reg)
+            break;
+        {
+            dTHX;
+            ENTER;
+            SAVEDESTRUCTOR(ib_reg_free, reg);
+            ib_event_call(reg->owner, reg);
+            LEAVE;
+        }
+    }
+    errno = saved_errno;
+}
+
+/*
+ * How Perl gets here: PL_signalhook is called between two operations when
+ * PL_sig_pending is set. On Windows sleep() and others do without the hook,
+ * so there it is the function that handles the signals.
+ */
+
+/* what was there before, for each interpreter. (The key has an address, as
+   DBD::FirebirdEmbedded is another copy of this) */
+static SV *ib_event_previous(pTHX_ int create)
+{
+    char  key[64];
+    SV  **svp;
+
+    sprintf(key, "DBD::Firebird/events/%p", (void *) &ib_regs);
+    svp = hv_fetch(PL_modglobal, key, strlen(key), create);
+    return svp ? *svp : NULL;
+}
+
+#ifdef WIN32
+
+static Signal_t ib_event_hook(int sig)
+{
+    if (sig == IB_EVENT_SIGNAL)
+        ib_event_deliver();
+    else
+    {
+        dTHX;
+        SV *previous = ib_event_previous(aTHX_ 0);
+        if (previous)
+            (*INT2PTR(Sighandler_t, SvIV(previous)))(sig);
+    }
+}
+
+#  define IB_HOOK       PL_sighandlerp
+#  define IB_HOOK_TYPE  Sighandler_t
+
+#else
+
+typedef void (*ib_hook_t)(pTHX);
+
+/* an event that came while signals were handled, which cleared the flag */
+static void ib_event_flag(pTHX_ void *unused)
+{
+    IB_REG *reg;
+    void   *perl = IB_PERL;
+
+    PERL_UNUSED_VAR(unused);
+    ib_reg_lock();
+    for (reg = ib_regs; reg; reg = reg->next)
+        if (reg->fired && reg->owner && reg->perl == perl)
+            PL_sig_pending = 1;
+    ib_reg_unlock();
+}
+
+static void ib_event_hook(pTHX)
+{
+    SV *previous = ib_event_previous(aTHX_ 0);
+
+    if (previous)
+    {
+        ENTER;                          /* (a signal handler may die) */
+        SAVEDESTRUCTOR_X(ib_event_flag, NULL);
+        (*INT2PTR(ib_hook_t, SvIV(previous)))(aTHX);
+        LEAVE;
+    }
+    else
+        PL_sig_pending = 0;
+    ib_event_deliver();
+}
+
+#  define IB_HOOK       PL_signalhook
+#  define IB_HOOK_TYPE  ib_hook_t
+
+#endif
+
+/* the interpreter ends */
+static void ib_event_perl_ends(pTHX_ void *unused)
+{
+    void    *perl = IB_PERL;
+    IB_REG **p, *ended = NULL;
+
+    PERL_UNUSED_VAR(unused);
+    ib_reg_lock();
+    for (p = &ib_regs; *p; )
+    {
+        IB_REG *reg = *p;
+        if (reg->perl == perl)
+        {
+            *p = reg->next;
+            reg->next = ended;
+            ended = reg;
+        }
+        else
+            p = &reg->next;
+    }
+    ib_reg_unlock();
+    ib_reg_free(ended);
+}
+
+static void ib_event_install(void)
+{
+    dTHX;
+    SV *previous = ib_event_previous(aTHX_ 1);
+
+    /* A new thread has a copy of PL_modglobal, the hook, and the list of
+       call_atexit; the hook is missing there in old versions of Perl */
+    if (!SvOK(previous))
+    {
+        sv_setiv(previous, PTR2IV(IB_HOOK));
+        call_atexit(ib_event_perl_ends, NULL);
+    }
+    else if (SvIV(previous) != PTR2IV(IB_HOOK))
+        return;
+    IB_HOOK = (IB_HOOK_TYPE) ib_event_hook;
+}
+
+int ib_event_start(SV *dbh, imp_dbh_t *imp_dbh, IB_EVENT *ev)
+{
+    ISC_STATUS status[ISC_STATUS_LENGTH];
+
+    ib_event_install();
+    ev->state = ACTIVE;
+    if (!ib_event_queue(imp_dbh, ev, status))
+    {
+        ev->state = INACTIVE;
+        ib_error_check(dbh, status);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void ib_event_link(imp_dbh_t *imp_dbh, IB_EVENT *ev)
+{
+    ev->dbh  = imp_dbh;
+    ev->next = imp_dbh->first_event;
+    imp_dbh->first_event = ev;
+}
+
+/* the event handle ends */
+void ib_event_free(IB_EVENT *ev)
+{
+    int i;
+
+    if (ev->dbh)
+    {
+        IB_EVENT **p;
+        for (p = &(ev->dbh->first_event); *p; p = &(*p)->next)
+            if (*p == ev)
+            {
+                *p = ev->next;
+                break;
+            }
+        ev->dbh = NULL;
+    }
+    if (ev->perl_cb)
+    {
+        ib_event_stop(ev);
+        SvREFCNT_dec(ev->perl_cb);
+        ev->perl_cb = NULL;
+    }
+    if (ev->names)
+    {
+        for (i = 0; i < ev->num; i++)
+            Safefree(ev->names[i]);
+        Safefree(ev->names);
+        ev->names = NULL;
+    }
+    if (ev->event_buffer)
+        isc_free((void *) ev->event_buffer);
+    if (ev->result_buffer)
+        isc_free((void *) ev->result_buffer);
+    ev->event_buffer = ev->result_buffer = NULL;
+}
+
+/* The connection ends, and its registrations with it. The event handles stay,
+   but have no connection any more */
+void ib_events_end(imp_dbh_t *imp_dbh)
+{
+    IB_EVENT *ev = imp_dbh->first_event;
+
+    if (!ev && !ib_regs)
+        return;
+    while (ev)
+    {
+        IB_EVENT *next = ev->next;
+        ib_event_stop(ev);
+        ev->dbh  = NULL;
+        ev->next = NULL;
+        ev = next;
+    }
+    imp_dbh->first_event = NULL;
+    if (imp_dbh->db)
+    {
+        IB_REG *reg;
+        ib_reg_lock();
+        reg = ib_reg_take(imp_dbh->db);
+        ib_reg_unlock();
+        ib_reg_free(reg);
+    }
+}
+
+
 int dbd_db_disconnect(SV *dbh, imp_dbh_t *imp_dbh)
 {
     dTHR;
@@ -2197,6 +2850,8 @@ int dbd_db_disconnect(SV *dbh, imp_dbh_t *imp_dbh)
         imp_dbh->last_returning = NULL;
     }
 
+    ib_events_end(imp_dbh);
+
     /* detach database */
     isc_detach_database(status, &(imp_dbh->db));
     if (ib_error_check(dbh, status))
@@ -2212,6 +2867,9 @@ void dbd_db_destroy (SV *dbh, imp_dbh_t *imp_dbh)
 
     if (DBIc_ACTIVE(imp_dbh))
         dbd_db_disconnect(dbh, imp_dbh);
+
+    /* event handles may outlive the database handle */
+    ib_events_end(imp_dbh);
 
     /* Nothing in imp_dbh to be freed   */
     DBIc_IMPSET_off(imp_dbh);

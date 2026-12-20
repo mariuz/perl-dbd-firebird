@@ -4,6 +4,15 @@ Revision history for Perl extension DBD::Firebird.
    instance of 'Firebird::system_call_failed'") when an event handle with a
    callback ended, or its connection, just as an event came. The driver does
    not call isc_cancel_events any more
+ * Fix crashes of programs with event callbacks (fb_register_callback). The
+   callback ran in a thread of the Firebird client library while the program
+   used the same Perl interpreter; now it runs in the program's own thread,
+   between two Perl operations. INCOMPATIBLE: it waits for the end of a long
+   call such as a query, an event ends a sleep early (not on Windows), and a
+   callback that dies is a warning. See "EVENT ALERT SUPPORT" in DBD::Firebird
+ * Fix crashes when an event handle or its connection ended while events came,
+   when the event handle outlived the database handle, and when a callback was
+   registered over another one
 
 1.82 [2026-12-20]
  * DBD::FirebirdPP reads and writes ARRAY columns, as nested array references
