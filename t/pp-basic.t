@@ -362,6 +362,33 @@ SKIP: {
     is $h->selectrow_array('SELECT 1 FROM RDB$DATABASE'), 1, '... the connection goes on';
 }
 
+# ---- arrays: each driver reads what each driver wrote ----
+
+my $arrays = 'TEST_PP_A';
+{
+    # a prepare that failed (above) leaves the transaction open, and its
+    # snapshot would not have the new table: a query ends it
+    $ref->selectrow_array('SELECT 1 FROM RDB$DATABASE');
+    eval { $dbh->do("DROP TABLE $arrays") };
+    $dbh->do("CREATE TABLE $arrays (ID INTEGER, I INTEGER[-1:3], V VARCHAR(10)[2,2],"
+          . ' N NUMERIC(18,2)[2], D DOUBLE PRECISION[2], T TIMESTAMP[2], B BOOLEAN[3])');
+    my @row = ( [ -2147483648, 0, 1, 2, 2147483647 ], [ [ 'żółw', '' ], [ 'a ', 'b' ] ],
+        [ '-0.01', '1234567890123456.78' ], [ 1.5, -1e100 ],
+        [ '1858-11-16 23:59:59', '2026-12-20 10:20:30.1234' ], [ 1, 0, 1 ] );
+    my $insert = "INSERT INTO $arrays VALUES (?, ?, ?, ?, ?, ?, ?)";
+    $dbh->do( $insert, undef, 1, @row );
+    $ref->do( $insert, undef, 2, @row );
+    my ( $mine, $other ) = map {
+        $_->selectall_arrayref( "SELECT * FROM $arrays ORDER BY ID", { ib_time_all => 'ISO' } )
+    } $dbh, $ref;
+    # (how the XS driver writes a NUMERIC may differ)
+    $_ = [ map { $_ + 0 } @$_ ] for map { $_->[3] } @$mine, @$other;
+    is_deeply $mine, $other, 'arrays: the same values as the other driver';
+    is_deeply [ @{ $mine->[0] }[ 1 .. 6 ] ], [ @{ $mine->[1] }[ 1 .. 6 ] ],
+      '... of those that either wrote';
+    is_deeply $mine->[1][1], $row[0], '... and those that were bound';
+}
+
 # ---- the catalog, and the end ----
 
 is_deeply [ map { $_->{COLUMN_NAME} } @{ $dbh->column_info( undef, undef, $table, '%' )
@@ -369,7 +396,7 @@ is_deeply [ map { $_->{COLUMN_NAME} } @{ $dbh->column_info( undef, undef, $table
   [ 'ID', 'W', map { "C$_" } 1 .. @columns ], 'column_info';
 is_deeply [ $dbh->primary_key( undef, undef, $table ) ], ['ID'], 'primary_key';
 $ref->disconnect;
-ok $dbh->do("DROP TABLE $table"), 'DROP TABLE';
+ok $dbh->do("DROP TABLE $_"), "DROP TABLE $_" for $arrays, $table;
 ok $dbh->disconnect, 'disconnect';
 ok !$dbh->ping, 'no ping after it';
 

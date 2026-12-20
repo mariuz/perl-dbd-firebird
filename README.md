@@ -26,8 +26,9 @@ while (my $row = $sth->fetchrow_hashref) {
 
 - Firebird **3, 4, 5 and 6** (tested in CI); older servers back to 2.5 are
   expected to work but are no longer tested
-- All Firebird data types except arrays, including `BOOLEAN`, `INT128`,
-  `NUMERIC/DECIMAL(38)`, `DECFLOAT`, `TIMESTAMP/TIME WITH TIME ZONE` and BLOBs
+- All Firebird data types, including `BOOLEAN`, `INT128`,
+  `NUMERIC/DECIMAL(38)`, `DECFLOAT`, `TIMESTAMP/TIME WITH TIME ZONE`, BLOBs
+  and arrays
 - Transactions with full control of isolation level, lock resolution and
   table reservation (`fb_set_tx_param`), soft commits
 - Database events (`POST_EVENT`): blocking waits and callbacks
@@ -48,7 +49,7 @@ compiler and no Firebird headers; see `perldoc DBD::FirebirdFFI`.
 
 `DBD::FirebirdPP` (`dbi:FirebirdPP:`) is a first prototype of a driver in Perl
 only: it speaks the Firebird wire protocol itself and does not need the client
-library either. ARRAY columns, events, the services API and some other features
+library either. Events, the services API and some other features
 are still missing; see `perldoc DBD::FirebirdPP`.
 
 ## Installation

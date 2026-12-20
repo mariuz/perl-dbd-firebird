@@ -50,8 +50,11 @@ sub info_items {
 #         _info( $dbh, 'database' or 'transaction', $request, $size ): the
 #         items, or nothing with the error set
 #   ::st  _dbh($sth), _columns($sth): the descriptions, _statement($sth): the
-#         type of the statement, false if it is gone, _load_names($sth) and
-#         _sql_info_item( $sth, $item )
+#         type of the statement, false if it is gone, _sql_info_item( $sth,
+#         $item ) and _load_names( $sth, $input ): the names of the columns, or
+#         of the parameters
+# While $dbh->{fbdrv_hold} is true a driver's AutoCommit must not end the
+# transaction: a query of the driver's own runs within a statement.
 sub install {
     my ( $class, $driver ) = @_;
     DBD::Firebird::Common->install_db("${driver}::db");
@@ -62,7 +65,8 @@ sub install {
         fb_set_tx_param ib_set_tx_param set_tx_param _is_format _attr_key _query
         _identity_column _declared_precision _ods);
     *{"${driver}::st::$_"} = \&{"DBD::Firebird::Driver::st::$_"}
-        for qw(fb_plan ib_plan fb_statement_info _keep_returning _date_value);
+        for qw(fb_plan ib_plan fb_statement_info _keep_returning _date_value
+        _array_request _array_text _array_nest _array_param);
     return;
 }
 
@@ -418,6 +422,7 @@ package DBD::Firebird::Driver::st;
 
 use strict;
 use warnings;
+use overload ();
 
 use constant {
     SQL_TEXT         => 452,   SQL_VARYING         => 448,   SQL_SHORT     => 500,
@@ -593,6 +598,258 @@ sub _keep_returning {
     return;
 }
 
+# ---- ARRAY columns: an array goes as a slice, which a slice description (SDL)
+# describes: the type of its elements and the bounds ----
+
+use constant {
+    isc_sdl_version1      => 1,
+    isc_sdl_rid           => 3,
+    isc_sdl_fid           => 5,
+    isc_sdl_struct        => 6,
+    isc_sdl_variable      => 7,
+    isc_sdl_scalar        => 8,
+    isc_sdl_tiny_integer  => 9,
+    isc_sdl_short_integer => 10,
+    isc_sdl_long_integer  => 11,
+    isc_sdl_do2           => 34,
+    isc_sdl_do1           => 35,
+    isc_sdl_element       => 36,
+    isc_sdl_eoc           => 255,
+};
+
+# the blr type codes (also RDB$FIELD_TYPE) that elements are read as:
+# [ bytes, the type of a column that is converted the same way ]
+my %ELEMENT = (
+    7  => [ 2,  SQL_SHORT() ],
+    8  => [ 4,  SQL_LONG() ],
+    16 => [ 8,  SQL_INT64() ],
+    10 => [ 4,  SQL_FLOAT() ],
+    27 => [ 8,  SQL_DOUBLE() ],
+    12 => [ 4,  SQL_TYPE_DATE() ],
+    13 => [ 4,  SQL_TYPE_TIME() ],
+    35 => [ 8,  SQL_TIMESTAMP() ],
+    28 => [ 8,  SQL_TIME_TZ() ],
+    29 => [ 12, SQL_TIMESTAMP_TZ() ],
+    23 => [ 1,  SQL_BOOLEAN() ],
+);
+my %BLR_IS_INT  = map { $_ => 1 } 7, 8, 16;          # (with a scale in the SDL)
+my %BLR_IS_TEXT = map { $_ => 1 } 14, 37, 40;        # CHAR, VARCHAR, CSTRING
+my %BLR_IS_BIG  = map { $_ => 1 } 24, 25, 26;        # DECFLOAT, INT128: as text
+my ( $BLR_TEXT, $BLR_BOOL, $BLR_INT128, $BLR_VARYING ) = ( 14, 23, 26, 37 );
+
+# what an element that the bound value leaves out (or gives as undef) is
+# stored as: what Firebird puts in the elements of a new array; else 0
+my %ELEMENT_ZERO = (
+    14 => '', 37 => '', 40 => '',
+    23 => 'FALSE',
+    12 => '1858-11-17',
+    13 => '00:00:00',
+    35 => '1858-11-17 00:00:00',
+    28 => '00:00:00 +00:00',
+    29 => '1858-11-17 00:00:00 +00:00',
+);
+
+# the type and the bounds of an ARRAY column or parameter, from the system
+# tables, once per statement; nothing when its table or column is not known
+sub _array_desc {
+    my ( $sth, $dbh, $c, $input ) = @_;
+    return $c->{array} if $c->{array};
+
+    # in the transaction of the running statement, which must not end here
+    local $dbh->{fbdrv_hold} = 1;
+    _load_names( $sth, $input );
+    my ( $table, $column, $schema ) = @{$c}{qw(relname name schema)};
+    return unless length $table && length $column;
+
+    my $schemas = DBD::Firebird::Driver::db::_ods($dbh) >= 14;
+    my $and = sub { return $schemas ? " AND $_[0]" : '' };
+    my @bind = ( $table, $column );
+    my $sql = 'SELECT F.RDB$FIELD_TYPE, F.RDB$FIELD_SCALE, F.RDB$FIELD_LENGTH,'
+        . ' F.RDB$CHARACTER_LENGTH, F.RDB$DIMENSIONS, R.RDB$RELATION_ID, RF.RDB$FIELD_ID,'
+        . ' D.RDB$LOWER_BOUND, D.RDB$UPPER_BOUND'
+        . ' FROM RDB$RELATION_FIELDS RF'
+        . ' JOIN RDB$RELATIONS R ON R.RDB$RELATION_NAME = RF.RDB$RELATION_NAME'
+        . $and->('R.RDB$SCHEMA_NAME = RF.RDB$SCHEMA_NAME')
+        . ' JOIN RDB$FIELDS F ON F.RDB$FIELD_NAME = RF.RDB$FIELD_SOURCE'
+        . $and->('F.RDB$SCHEMA_NAME = RF.RDB$FIELD_SOURCE_SCHEMA_NAME')
+        . ' JOIN RDB$FIELD_DIMENSIONS D ON D.RDB$FIELD_NAME = F.RDB$FIELD_NAME'
+        . $and->('D.RDB$SCHEMA_NAME = F.RDB$SCHEMA_NAME')
+        . ' WHERE RF.RDB$RELATION_NAME = ? AND RF.RDB$FIELD_NAME = ?';
+    if ( $schemas && defined $schema && length $schema ) {
+        $sql .= ' AND RF.RDB$SCHEMA_NAME = ?';
+        push @bind, $schema;
+    }
+    elsif ($schemas) {    # the first table of that name on the search path
+        $sql .= ' AND RF.RDB$SCHEMA_NAME = (SELECT FIRST 1 S.NAME'
+            . ' FROM SYSTEM.RDB$SQL.PARSE_UNQUALIFIED_NAMES('
+            . q{RDB$GET_CONTEXT('SYSTEM', 'SEARCH_PATH')) S}
+            . ' JOIN RDB$RELATIONS R2 ON R2.RDB$SCHEMA_NAME = S.NAME'
+            . ' AND R2.RDB$RELATION_NAME = RF.RDB$RELATION_NAME)';
+    }
+    my $rows = DBD::Firebird::Driver::db::_query( $dbh, "$sql ORDER BY D.RDB\$DIMENSION", @bind );
+    return unless @$rows;
+
+    my %d;
+    @d{qw(type scale length chars dims rid fid)} = @{ $rows->[0] };
+    $d{scale} ||= 0;
+    $d{chars} = $d{length} unless defined $d{chars};
+    return unless $d{dims} && $d{dims} == @$rows;
+    $d{bounds} = [ map { [ @{$_}[ 7, 8 ] ] } @$rows ];
+    $d{count}  = 1;
+    $d{count} *= $_->[1] - $_->[0] + 1 for @{ $d{bounds} };
+    return $c->{array} = \%d;
+}
+
+sub _sdl_literal {
+    my ($v) = @_;
+    return $v >= -128 && $v <= 127 ? pack( 'C c', isc_sdl_tiny_integer(), $v )
+        : $v >= -32768 && $v <= 32767
+        ? pack( 'C s<', isc_sdl_short_integer(), $v )
+        : pack( 'C l<', isc_sdl_long_integer(), $v );
+}
+
+# the slice description (SDL) of a whole array, its elements exchanged as
+# $blr (of $len bytes: text). With $ids the column is named by relation and
+# field id, which writing needs; unlike names, ids are never cut and need no
+# schema.
+sub _array_sdl {
+    my ( $d, $blr, $len, $ids ) = @_;
+    my $sdl = pack 'C4', isc_sdl_version1(),
+        isc_sdl_struct(), 1, $blr;
+    $sdl .= $BLR_IS_INT{$blr} ? pack( 'c', $d->{scale} )
+        : $blr == $BLR_VARYING ? pack( 'S<', $len ) : '';
+    $sdl .= pack 'C S< C S<', isc_sdl_rid(), $d->{rid},
+        isc_sdl_fid(), $d->{fid}
+        if $ids;
+    for my $k ( 0 .. $d->{dims} - 1 ) {
+        my ( $lower, $upper ) = @{ $d->{bounds}[$k] };
+        $sdl .= $lower == 1 ? pack( 'C2', isc_sdl_do1(), $k )
+            : pack( 'C2', isc_sdl_do2(), $k ) . _sdl_literal($lower);
+        $sdl .= _sdl_literal($upper);
+    }
+    return $sdl . pack 'C*', isc_sdl_element(), 1,
+        isc_sdl_scalar(), 0, $d->{dims},
+        ( map { ( isc_sdl_variable(), $_ ) } 0 .. $d->{dims} - 1 ),
+        isc_sdl_eoc();
+}
+
+# what to ask for to read the ARRAY column $c: its description, the SDL, the
+# type of a column that is converted like its elements (undef: they come as
+# text) and the bytes of an element (of text: with its length of 2 bytes)
+sub _array_request {
+    my ( $sth, $dbh, $c ) = @_;
+    my $d = _array_desc( $sth, $dbh, $c )
+        or return $sth->set_err( 2,
+            'Cannot read the ARRAY column: its table and column are not known', 'HY000' );
+
+    # text, and what the server converts to text, as VARCHAR (CHAR elements
+    # are padded to their length in characters)
+    my $blr = $d->{type} == 11 ? 27 : $d->{type};    # D_FLOAT as DOUBLE
+    my ( $size, $type ) = @{ $ELEMENT{$blr} || [] };
+    my $len = 0;
+    if ( !$type ) {
+        $blr = $BLR_VARYING;
+        $len = $BLR_IS_TEXT{ $d->{type} } ? 4 * $d->{chars} : 256;
+        $len = 32765 if $len > 32765 || $len <= 0;
+        $size = $len + 2;
+    }
+    return $sth->set_err( 2, 'Cannot read the ARRAY column: it is too large', 'HY000' )
+        if $d->{count} * $size > 2147483647;
+    return ( $d, _array_sdl( $d, $blr, $len ), $type, $size );
+}
+
+# make the values of elements that came as text
+sub _array_text {
+    my ( $sth, $dbh, $d, $flat ) = @_;
+    my $utf8 = $dbh->{ib_enable_utf8};
+    my $chop = $d->{type} == $BLR_TEXT && $sth->FETCH('ChopBlanks');
+    my $big  = !$dbh->{ib_bignum} || !$BLR_IS_BIG{ $d->{type} } ? undef
+        : $d->{type} == $BLR_INT128 && !$d->{scale} ? 'Math::BigInt' : 'Math::BigFloat';
+    for my $v (@$flat) {
+        if ($big) {
+            $v = $big->new($v);
+        }
+        else {
+            $v =~ s/ +\z// if $chop;
+            utf8::decode($v) if $utf8;
+        }
+    }
+    return;
+}
+
+# the elements as nested array references: the last dimension varies fastest
+sub _array_nest {
+    my ( $d, @flat ) = @_;
+    for my $bound ( reverse @{ $d->{bounds} }[ 1 .. $d->{dims} - 1 ] ) {
+        my $n = $bound->[1] - $bound->[0] + 1;
+        my @nested;
+        push @nested, [ splice @flat, 0, $n ] while @flat;
+        @flat = @nested;
+    }
+    return \@flat;
+}
+
+# the elements of dimension $dim (and those below it) of a bound value, as
+# text, to @$flat; returns what is wrong with the value, if anything
+sub _flatten_array {
+    my ( $d, $dim, $value, $flat ) = @_;
+    my $n = $d->{bounds}[$dim][1] - $d->{bounds}[$dim][0] + 1;
+    if ( defined $value ) {
+        return 'dimension ' . ( $dim + 1 ) . ' must be an array reference (or undef)'
+            if ref $value ne 'ARRAY';
+        return scalar(@$value) . ' elements in dimension ' . ( $dim + 1 ) . ", the column has $n"
+            if @$value > $n;
+    }
+    for my $k ( 0 .. $n - 1 ) {
+        my $e = $value && $k < @$value ? $value->[$k] : undef;
+        if ( $dim + 1 < $d->{dims} ) {
+            my $wrong = _flatten_array( $d, $dim + 1, $e, $flat );
+            return $wrong if $wrong;
+            next;
+        }
+        my $s;
+        if ( !defined $e ) {
+            $s = $ELEMENT_ZERO{ $d->{type} };
+            $s = '0' unless defined $s;
+        }
+        elsif ( ref $e && !overload::Overloaded($e) ) {
+            return 'an element of dimension ' . ( $dim + 1 ) . ' is a reference, not a value';
+        }
+        elsif ( $d->{type} == $BLR_BOOL ) {
+            $s = $e ? 'TRUE' : 'FALSE';
+        }
+        else {
+            $s = "$e";
+            utf8::encode($s) if utf8::is_utf8($s);
+            return 'an element contains a NUL character' if $s =~ /\0/;
+            return 'an element is longer than 32000 bytes' if length $s > 32000;
+        }
+        push @$flat, $s;
+    }
+    return;
+}
+
+# what to send to store nested array references for the parameter $v: the SDL,
+# the elements and their bytes, as in _array_request. The elements go as text,
+# which the server converts as it converts a string bound to a column of their
+# type.
+sub _array_param {
+    my ( $sth, $dbh, $v, $value ) = @_;
+    return $sth->set_err( 2, 'An ARRAY parameter takes an array reference', 'HY000' )
+        unless ref $value eq 'ARRAY';
+    my $d = _array_desc( $sth, $dbh, $v, 1 )
+        or return $sth->set_err( 2,
+            'Cannot write the ARRAY parameter: its table and column are not known', 'HY000' );
+
+    my @flat;
+    my $wrong = _flatten_array( $d, 0, $value, \@flat );
+    my $max   = 0;
+    for (@flat) { $max = length if length > $max }
+    $wrong = 'the array is too large' if !$wrong && $d->{count} * ( $max + 2 ) > 2147483647;
+    return $sth->set_err( 2, "ARRAY parameter: $wrong", 'HY000' ) if $wrong;
+    return ( _array_sdl( $d, $BLR_VARYING, $max, 1 ), \@flat, $max + 2 );
+}
+
 # ---- the private methods of the XS driver: $sth->func(..., 'fb_...') ----
 
 # the detailed (explained) plan needs Firebird 3.0
@@ -641,7 +898,7 @@ DBD::Firebird::Driver - what the Firebird drivers written in Perl share
 
 The parts of L<DBD::FirebirdFFI> and L<DBD::FirebirdPP> that do not depend on
 how they talk to the server: transaction parameters, the replies of the
-database, transaction and statement information, and the attributes of the
-columns. They are documented in L<DBD::Firebird>.
+database, transaction and statement information, the attributes of the columns,
+and the descriptions and elements of arrays. They are documented in L<DBD::Firebird>.
 
 =cut

@@ -40,6 +40,9 @@ use constant {
     op_commit_retaining  => 50,
     op_open_blob2        => 56,
     op_create_blob2      => 57,
+    op_get_slice         => 58,
+    op_put_slice         => 59,
+    op_slice             => 60,
     op_allocate_statement => 62,
     op_execute           => 63,
     op_fetch             => 65,
@@ -87,6 +90,8 @@ use constant {
 };
 
 my $READ_SIZE = 65536;
+
+our %TYPES;    # see below: the values of a row
 
 # ---- the connection ----
 
@@ -523,11 +528,47 @@ sub _close_blob {
     return;
 }
 
+# ---- ARRAY columns (an id: 8 bytes), with a slice description (SDL) ----
+
+# the $count elements of an array: those of a column of $type (a key of %TYPES),
+# or text without it. $size: their bytes in the SDL's type.
+sub get_slice {
+    my ( $self, $tr, $id, $sdl, $type, $size, $count ) = @_;
+    $self->_send( pack( 'N2', op_get_slice, $tr ) . $id . pack( 'N', $count * $size )
+            . _str($sdl) . pack 'N2', 0, 0 );    # (no parameters, no slice)
+    $self->_drain;
+    my $op = $self->_op;
+    if ( $op == op_response ) {    # an error
+        $self->_raise( $self->_response );
+        $self->_unexpected($op);
+    }
+    $self->_unexpected($op) unless $op == op_slice;
+    my ( undef, $bytes ) = $self->_ints(2);
+    $self->_unexpected($op) unless $bytes == $count * $size;
+    return [ map { $self->_string } 1 .. $count ] unless $type;
+    my ( undef, $wire_size, $format ) = @{ $TYPES{$type} };
+    my $data = $self->_take( $count * $wire_size );
+    return [ map {
+        my @v = unpack $format, substr $data, $_ * $wire_size, $wire_size;
+        @v > 1 ? \@v : $v[0];
+    } 0 .. $count - 1 ];
+}
+
+# store a new array of text elements; returns its id
+sub put_slice {
+    my ( $self, $tr, $sdl, $elements, $size ) = @_;
+    my $bytes = @$elements * $size;
+    $self->_send( pack( 'N2', op_put_slice, $tr ) . "\0" x 8 . pack( 'N', $bytes ) . _str($sdl)
+            . pack( 'N2', 0, $bytes ) . join '', map { _str($_) } @$elements );
+    return $self->response->{blob_id};
+}
+
 # An exception that is not from here, such as the die of a program's own
 # signal handler (a timeout with alarm), leaves an answer half read. The next
 # request would take the rest for its own answer, so the connection is closed.
 for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
-    prepare statement_info database_info execute fetch set_cursor read_blob write_blob) )
+    prepare statement_info database_info execute fetch set_cursor read_blob write_blob
+    get_slice put_slice) )
 {
     no strict 'refs';
     no warnings 'redefine';
@@ -555,7 +596,7 @@ for my $name ( qw(ping start_transaction end_transaction prepare_transaction tra
 # the types, by their SQL type: the BLR (a string or a function of the
 # column), and the wire format: [ bytes, format of unpack ]
 my $scaled = sub { my ($blr) = @_; return sub { chr($blr) . pack 'c', $_[0]{scale} } };
-our %TYPES = (
+%TYPES = (
     452 => [ sub { pack 'C v2', 15, $_[0]{charset}, $_[0]{bytes} } ],    # CHAR
     448 => [ sub { pack 'C v2', 38, $_[0]{charset}, $_[0]{bytes} } ],    # VARCHAR
     500   => [ $scaled->(7),  4, 'l>' ],                                 # SMALLINT
@@ -862,6 +903,6 @@ DBD::FirebirdPP::Wire - the Firebird wire protocol
 
 Part of L<DBD::FirebirdPP>: a connection to a Firebird server (protocol
 versions 13 to 18, Firebird 3.0 and later) over TCP, with the login,
-encryption, transactions, statements and BLOBs. Its interface is internal.
+encryption, transactions, statements, BLOBs and arrays. Its interface is internal.
 
 =cut

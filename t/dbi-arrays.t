@@ -13,7 +13,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('ARRAY columns');
 
 my ( $dbh, $error_str ) = $T->connect_to_database( { RaiseError => 1, PrintError => 0 } );
 
@@ -155,6 +154,29 @@ is_deeply $dbh->selectrow_arrayref("SELECT S, A FROM $table WHERE ID = 3"),
 {
     my $rows = $dbh->selectall_arrayref("SELECT ID, A FROM $table ORDER BY ID");
     is_deeply $rows, [ [ 1, [ 10, -7, 42 ] ], [ 2, undef ], [ 3, [ 7, 8, 9 ] ] ], 'selectall_arrayref';
+}
+
+# -- large arrays: more than one packet, and elements of different lengths
+SKIP: {
+    my $t = "${table}_BIG";
+    $dbh->do("CREATE TABLE $t (ID INTEGER, I INTEGER[20000], V VARCHAR(200)[4,150])");
+    unshift @drop, "DROP TABLE $t";
+    my @i = map { $_ * 7919 - 50_000_000 } 1 .. 20_000;
+    my @v = map { my $row = $_; [ map { 'x' x ( ( $row * $_ ) % 201 ) } 1 .. 150 ] } 1 .. 4;
+    my $s = $dbh->prepare("INSERT INTO $t VALUES (?, ?, ?)");
+    $s->execute( $_, \@i, \@v ) for 1 .. 3;
+
+    # snapshots of Firebird 6.0 (build 2610, not yet 2561) cannot read an array
+    # of more than some 360 bytes, not even one element of it in SQL
+    skip "this Firebird 6.0 snapshot cannot read large arrays: $@", 3
+        if $major >= 6
+        && !eval { $dbh->selectrow_array("SELECT FIRST 1 I[20000] FROM $t"); 1 }
+        && $@ =~ /null or invalid array/;
+
+    my $rows = $dbh->selectall_arrayref("SELECT I, V FROM $t");
+    is scalar @$rows, 3, 'rows with large arrays';
+    is_deeply $rows->[2][0], \@i, '... 20000 INTEGER elements';
+    is_deeply $rows->[2][1], \@v, '... 600 VARCHAR(200) elements';
 }
 
 # -- RETURNING, under AutoCommit
