@@ -33,10 +33,11 @@ use constant test_mark => 't/tests-setup.tmp.OK';
 
 # the driver to test: DBD::FirebirdFFI when DBD_FIREBIRD_TEST_FFI asks for it
 # or only that one is being installed (perl Makefile.PL --ffi), and
-# DBD::FirebirdPP when DBD_FIREBIRD_TEST_PP asks for it
+# DBD::FirebirdPP likewise with DBD_FIREBIRD_TEST_PP or --pp
 sub dbd {
     my $self = shift;
-    return 'DBD::FirebirdPP' if $ENV{DBD_FIREBIRD_TEST_PP};
+    return 'DBD::FirebirdPP'
+        if $ENV{DBD_FIREBIRD_TEST_PP} || ref $self && $self->{pp};
     return $ENV{DBD_FIREBIRD_TEST_FFI} || ref $self && $self->{ffi}
         ? 'DBD::FirebirdFFI' : 'DBD::Firebird';
 }

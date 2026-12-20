@@ -1140,6 +1140,13 @@ It connects over TCP to a server of Firebird 3.0 or later. A DSN without a
 host means C<localhost>: there is no embedded engine. It needs a Perl with
 64-bit integers.
 
+It is installed together with L<DBD::Firebird>. Where that cannot be built,
+install only this driver:
+
+  cpanm --configure-args=--pp DBD::Firebird
+
+or, in the unpacked distribution, C<perl Makefile.PL --pp>.
+
 =head2 Login and encryption
 
 The login uses the authentication plugin C<Srp256> or C<Srp>: the server must
