@@ -88,12 +88,14 @@ BEGIN {
 
 my $interactive;
 my $ffi;
+my $pp;
 my $help;
 my $os = $^O;
 
 GetOptions(
     interactive => \$interactive,
     ffi         => \$ffi,
+    pp          => \$pp,
     help        => \$help,
 ) unless $EMBEDDED;
 
@@ -163,14 +165,19 @@ my $find_firebird = sub {
     detect_firebird_api_version();
 };
 
-my $found = $EMBEDDED || $ffi || eval { $find_firebird->(); 1 };
+die "Use either --ffi (which installs DBD::FirebirdPP too) or --pp\n" if $ffi && $pp;
+my $driver = $ffi ? 'ffi' : $pp ? 'pp' : undef;    # only this one, in Perl
+
+my $found = $EMBEDDED || $driver || eval { $find_firebird->(); 1 };
 my $not_found = $@;
 
 unless ($EMBEDDED) {
-    # no compiler or no Firebird headers: DBD::FirebirdFFI needs neither
+    # no compiler or no Firebird headers: DBD::FirebirdFFI needs neither, and
+    # DBD::FirebirdPP not even the client library
     my $why = $found ? missing_compiler() : $not_found;
-    if ( $ffi or $why && offer_ffi($why) ) {
-        write_ffi_makefile();
+    $driver ||= offer_perl_driver($why) if $why;
+    if ($driver) {
+        write_perl_makefile($driver);
         exit 0;
     }
     die $not_found unless $found;

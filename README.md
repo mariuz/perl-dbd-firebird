@@ -75,6 +75,17 @@ cpanm --configure-args=--ffi DBD::Firebird
 perl Makefile.PL --ffi
 ```
 
+Without the client library as well, install only the prototype
+`DBD::FirebirdPP` (DSN `dbi:FirebirdPP:`). It needs Perl 5.10 or newer with
+64-bit integers, on Windows also Crypt::URandom, and a server of Firebird 3.0
+or later:
+
+```sh
+cpanm --configure-args=--pp DBD::Firebird
+# or in a source checkout
+perl Makefile.PL --pp
+```
+
 ### Linux
 
 | Distribution | Packages |

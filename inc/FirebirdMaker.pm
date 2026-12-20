@@ -19,7 +19,7 @@ our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl
     save_test_parameters read_test_parameters prompt_for_settings
     prompt_for check_str check_path check_exe check_file help_message
     welcome_msg closing_msg create_embedded_files detect_firebird_api_version
-    missing_compiler offer_ffi write_ffi_makefile
+    missing_compiler missing_for_pp offer_perl_driver write_perl_makefile
     $test_conf $test_mark $use_libfbembed );
 
 our @EXPORT = @EXPORT_OK;
@@ -199,77 +199,123 @@ sub missing_compiler {
     return "the C compiler '$cc' was not found";
 }
 
-=head2 offer_ffi
+=head2 missing_for_pp
 
-The XS driver cannot be built: ask whether to install only DBD::FirebirdFFI,
-if it works here. The default is no: programs that use C<dbi:Firebird:> would
-not find their driver.
+Returns why DBD::FirebirdPP cannot run on this perl, or nothing when it can.
 
 =cut
 
-sub offer_ffi {
+sub missing_for_pp {
+    return 'it needs Perl 5.10 or newer'            if $] < 5.010;
+    return 'it needs a Perl with 64-bit integers'   if $Config{ivsize} < 8;
+    return;
+}
+
+=head2 offer_perl_driver
+
+The XS driver cannot be built: ask whether to install only DBD::FirebirdFFI,
+if it works here, or else only DBD::FirebirdPP. Returns C<ffi>, C<pp> or
+nothing. The default is no: programs that use C<dbi:Firebird:> would not find
+their driver.
+
+=cut
+
+sub offer_perl_driver {
     my ($why) = @_;
     $why =~ s/\s+\z//;
     print "\nDBD::Firebird cannot be built: $why\n";
 
-    my $works = eval {
+    my $ffi_works = eval {
         local @INC = ( 'lib', @INC );
         require DBD::FirebirdFFI;
         DBD::FirebirdFFI::API::load();
     };
-    if ($works) {
-        return 1
-          if prompt( 'Install only DBD::FirebirdFFI (dbi:FirebirdFFI:), which needs no compiler?',
-            'n' ) =~ /^y/i;
-        print "To install only DBD::FirebirdFFI: perl Makefile.PL --ffi\n\n";
-    }
-    else {
-        print "DBD::FirebirdFFI needs no compiler and no headers, only the Firebird client\n"
-          . "library and FFI::Platypus. To install only it: perl Makefile.PL --ffi\n\n";
-    }
-    return 0;
+    my $pp_works = !missing_for_pp();
+
+    return 'ffi'
+      if $ffi_works
+      && prompt( 'Install only DBD::FirebirdFFI (dbi:FirebirdFFI:), which needs no compiler?',
+        'n' ) =~ /^y/i;
+    return 'pp'
+      if $pp_works
+      && prompt( 'Install only DBD::FirebirdPP (dbi:FirebirdPP:), a prototype in Perl only?',
+        'n' ) =~ /^y/i;
+
+    print "Two other drivers need no compiler and no headers:\n"
+      . "  DBD::FirebirdFFI, with the Firebird client library and FFI::Platypus.\n"
+      . "    To install only it: perl Makefile.PL --ffi\n";
+    print "  DBD::FirebirdPP, a prototype in Perl only, without the client library.\n"
+      . "    To install only it: perl Makefile.PL --pp\n"
+      if $pp_works;
+    print "\n";
+    return;
 }
 
-=head2 write_ffi_makefile
+=head2 write_perl_makefile
 
-The Makefile of an installation of DBD::FirebirdFFI only: Perl modules,
-nothing to compile.
+  write_perl_makefile('ffi');    # or 'pp'
+
+The Makefile of an installation of DBD::FirebirdFFI or DBD::FirebirdPP only:
+Perl modules, nothing to compile.
 
 =cut
 
-sub write_ffi_makefile {
-    print "Installing only DBD::FirebirdFFI, the driver through FFI::Platypus\n";
+sub write_perl_makefile {
+    my ($driver) = @_;
+    my $pp = $driver eq 'pp';
 
-    # DBD::FirebirdPP is Perl only, so it can come along
-    my @modules = map { "lib/DBD/$_" } 'FirebirdFFI.pm', 'FirebirdPP.pm',
-      ( map { "FirebirdPP/$_.pm" } qw(Auth Crypt Messages Wire) ),
-      map { "Firebird/$_.pm" } qw(Common Driver GetInfo Service TypeInfo TableInfo
-      TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60);
+    if ( my $why = $pp && missing_for_pp() ) {
+        # no Makefile: for CPAN testers "not applicable", not a failure
+        print "DBD::FirebirdPP cannot be installed: $why\n";
+        exit 0;
+    }
+    print $pp
+      ? "Installing only DBD::FirebirdPP, the driver in Perl only\n"
+      : "Installing only DBD::FirebirdFFI, the driver through FFI::Platypus\n";
+
+    # DBD::FirebirdPP needs nothing else, so it comes along with DBD::FirebirdFFI
+    my @modules = map { "lib/DBD/$_.pm" } 'FirebirdPP',
+      ( map { "FirebirdPP/$_" } qw(Auth Crypt Messages Wire) ),
+      ( map { "Firebird/$_" } qw(Common Driver GetInfo TypeInfo TableInfo
+      TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60) ),
+      $pp ? () : qw(FirebirdFFI Firebird/Service);
 
     # not the tests of the embedded driver and of loading DBD::Firebird
-    my @tests = grep { !m{/(?:embed-|00-base|001-client)} } sort glob('t/*.t');
+    my $others = $pp ? qr{/(?:embed-|ffi-|00-base|001-client)} : qr{/(?:embed-|00-base|001-client)};
+    my @tests = grep { $_ !~ $others } sort glob('t/*.t');
 
-    save_test_parameters( undef, undef, undef, undef, 1 );
+    save_test_parameters( undef, undef, undef, undef, $driver );
     $MY::postamble = '';
 
     WriteMakefile1(
-        NAME         => 'DBD::FirebirdFFI',
-        VERSION_FROM => 'lib/DBD/FirebirdFFI.pm',
-        ABSTRACT     => 'DBI driver for Firebird through FFI::Platypus',
-        AUTHOR       => 'Edwin Pratomo (edpratomo@users.sourceforge.net)',
-        LICENSE      => 'perl',
-        PM           => { map { my $f = $_; s{^lib}{\$(INST_LIB)}; ( $f => $_ ) } @modules },
-        XS           => {},
-        C            => [],
-        H            => [],
-        OBJECT       => '',
-        DIR          => [],
-        test         => { TESTS => "@tests" },
-        realclean    => { FILES => "$test_conf $test_mark" },
-        PREREQ_PM    => {
-            'DBI'           => 1.41,
-            'FFI::CheckLib' => 0,
-            'FFI::Platypus' => '1.00',
+        NAME         => $pp ? 'DBD::FirebirdPP' : 'DBD::FirebirdFFI',
+        VERSION_FROM => $pp ? 'lib/DBD/FirebirdPP.pm' : 'lib/DBD/FirebirdFFI.pm',
+        ABSTRACT     => $pp
+        ? 'DBI driver for Firebird in Perl only'
+        : 'DBI driver for Firebird through FFI::Platypus',
+        AUTHOR    => 'Edwin Pratomo (edpratomo@users.sourceforge.net)',
+        LICENSE   => 'perl',
+        PM        => { map { my $f = $_; s{^lib}{\$(INST_LIB)}; ( $f => $_ ) } @modules },
+        XS        => {},
+        C         => [],
+        H         => [],
+        OBJECT    => '',
+        DIR       => [],
+        test      => { TESTS => "@tests" },
+        realclean => { FILES => "$test_conf $test_mark" },
+        PREREQ_PM => {
+            'DBI' => 1.41,
+            $pp
+            ? (
+                'Digest::SHA'  => 0,
+                'Math::BigInt' => 0,
+                # random numbers for the login, where there is no /dev/urandom
+                ( -e '/dev/urandom' ? () : ( 'Crypt::URandom' => 0 ) ),
+              )
+            : (
+                'FFI::CheckLib' => 0,
+                'FFI::Platypus' => '1.00',
+            ),
         },
         TEST_REQUIRES => {
             'Math::BigFloat'  => 1.55,
@@ -554,7 +600,7 @@ sub read_data {
 }
 
 sub save_test_parameters {
-    my ($db_path, $db_host, $user, $pass, $ffi) = @_;
+    my ($db_path, $db_host, $user, $pass, $driver) = @_;
 
     open my $t_fh, '>', $test_conf or die "Can't write $test_conf: $!";
 
@@ -577,7 +623,7 @@ sub save_test_parameters {
     push @record, qq(user:=$user) if $user;
     push @record, qq(pass:=$pass) if $pass;
     push @record, qq(use_libfbembed:=1) if $use_libfbembed;
-    push @record, q(ffi:=1) if $ffi;    # only DBD::FirebirdFFI
+    push @record, qq($driver:=1) if $driver;    # ffi or pp: only that driver
 
     my $rec = join "\n", @record;
 
@@ -739,6 +785,11 @@ DBD::FirebirdFFI (dbi:FirebirdFFI:), which calls the client library through
 FFI::Platypus:
 
 % perl Makefile.PL --ffi
+
+Without the client library as well, install only DBD::FirebirdPP
+(dbi:FirebirdPP:), a prototype of a driver in Perl only:
+
+% perl Makefile.PL --pp
 
 The tests requires the path to the test database, the user name and
 the password.  All options have defaults: DBI_USER = 'SYSDBA',

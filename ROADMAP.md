@@ -142,8 +142,9 @@ headers. A pure-Perl backend would let it install anywhere Perl runs:
 - [ ] The rest of the features: ARRAY columns, streaming BLOBs, scrollable
       cursors, batches, events, the services API
 - [ ] zlib compression of the connection (`WireCompression`)
-- [ ] `Makefile.PL`: when no compiler or client library is found, offer to
-      install only the pure-Perl backend instead of failing
+- [x] `Makefile.PL`: when no compiler or client library is found, offer to
+      install only the pure-Perl backend instead of failing: 1.81,
+      `perl Makefile.PL --pp`
 - [x] Run the existing test suite against both backends in CI: 1.80
 
 ## 9. FFI backend (optional)

@@ -133,6 +133,22 @@ jobs:
         test ! -e blib/lib/DBD/Firebird.pm
         make test
 
+    # the same with the driver in Perl only, and no path to the client library
+    - name: Install only DBD::FirebirdPP
+      if: matrix.perl == '5.40' && matrix.firebird == '5'
+      env:
+        FIREBIRD_HOME: ''
+        LD_LIBRARY_PATH: ''
+      run: |
+        mkdir "$RUNNER_TEMP/pp"
+        tar -xzf DBD-Firebird-*.tar.gz -C "$RUNNER_TEMP/pp" --strip-components=1
+        cd "$RUNNER_TEMP/pp"
+        perl Makefile.PL --pp CC=no-cc LD=no-ld
+        make
+        test ! -e blib/lib/DBD/Firebird.pm
+        test ! -e blib/lib/DBD/FirebirdFFI.pm
+        make test
+
     - name: Show Firebird log on failure
       if: failure()
       run: |
@@ -222,6 +238,13 @@ jobs:
       run: |
         gmake realclean | Out-Null
         perl Makefile.PL --ffi
+        gmake
+        gmake test
+
+    - name: Install only DBD::FirebirdPP
+      run: |
+        gmake realclean | Out-Null
+        perl Makefile.PL --pp
         gmake
         gmake test
 
@@ -318,6 +341,13 @@ jobs:
       run: |
         make realclean > /dev/null
         perl Makefile.PL --ffi
+        make
+        make test
+
+    - name: Install only DBD::FirebirdPP
+      run: |
+        make realclean > /dev/null
+        perl Makefile.PL --pp
         make
         make test
 

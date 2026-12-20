@@ -1,4 +1,10 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * perl Makefile.PL --pp (cpanm --configure-args=--pp DBD::Firebird) installs
+   only DBD::FirebirdPP, the driver in Perl only, without a C compiler and the
+   Firebird client library. When DBD::Firebird cannot be built, Makefile.PL
+   offers it, after DBD::FirebirdFFI where that works
+
 1.80 [2026-12-20]
  * DBD::FirebirdPP has last_insert_id and fb_auto_returning, fb_timeout,
    fb_dbi_metadata, date values as localtime lists, the methods
