@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.82 [2026-12-20]
  * DBD::FirebirdPP reads and writes ARRAY columns, as nested array references
    like the other drivers
 
