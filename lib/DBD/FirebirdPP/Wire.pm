@@ -47,6 +47,7 @@ use constant {
     op_slice             => 60,
     op_allocate_statement => 62,
     op_execute           => 63,
+    op_exec_immediate    => 64,
     op_fetch             => 65,
     op_fetch_response    => 66,
     op_free_statement    => 67,
@@ -65,6 +66,11 @@ use constant {
     op_crypt             => 96,
     op_crypt_key_callback => 97,
     op_cond_accept       => 98,
+    op_batch_create      => 99,
+    op_batch_msg         => 100,
+    op_batch_exec        => 101,
+    op_batch_rls         => 102,
+    op_batch_cs          => 103,
     op_fetch_scroll      => 112,
 };
 
@@ -484,6 +490,84 @@ sub fetch {
     }
 }
 
+# run a statement without parameters or a result, not prepared
+sub execute_immediate {
+    my ( $self, $tr, $dialect, $sql ) = @_;
+    $self->_send( $self->_immediate( $tr, $dialect, $sql ) );
+    $self->response;
+    return 1;
+}
+
+sub _immediate {
+    my ( $self, $tr, $dialect, $sql ) = @_;
+    return pack( 'N4', op_exec_immediate, $tr, $self->{db}, $dialect ) . _str($sql) . _str('')
+        . pack 'N', 0;
+}
+
+# A batch (Firebird 4.0+) runs a statement for many rows. $blr describes one
+# row, $length is its length in the server's memory, $options are clumplets
+# [ tag, number ]. The server keeps its answer until it has another one to
+# send, so $sql, which sets a savepoint, goes along. False if there is no
+# batch; then only $sql has run.
+sub batch_create {
+    my ( $self, $stmt, $blr, $length, $options, $tr, $dialect, $sql ) = @_;
+    $self->_send( pack( 'N2', op_batch_create, $stmt ) . _str($blr) . pack( 'N', $length )
+            . _str( "\1" . join '', map { pack 'C V V', $_->[0], 4, $_->[1] } @$options )
+            . $self->_immediate( $tr, $dialect, $sql ) );
+    $self->_drain;
+    my @answers;
+    for ( 1, 2 ) {
+        my $op = $self->_op;
+        $self->_unexpected($op) unless $op == op_response;
+        push @answers, $self->_response;
+    }
+    my $created = eval { $self->_raise( $answers[0] ); 1 };
+    if ( !eval { $self->_raise( $answers[1] ); 1 } ) {
+        my $error = $@;
+        $self->_batch_release($stmt) if $created;
+        die $error;
+    }
+    return $created;
+}
+
+# (as free() does it)
+sub _batch_release {
+    my ( $self, $stmt ) = @_;
+    $self->{out} .= pack 'N2', op_batch_rls, $stmt;
+    $self->{pending}++;
+    return;
+}
+
+# Execute the batch with $count rows, in $messages as execute() takes one, and
+# end it. For each row the rows it changed (-1: it failed, -2: not known), and
+# by their numbers the errors of rows that failed; not all of them have one.
+sub batch_execute {
+    my ( $self, $stmt, $tr, $count, $messages ) = @_;
+    $self->_send( pack( 'N3', op_batch_msg, $stmt, $count ) . $messages
+            . pack 'N3', op_batch_exec, $stmt, $tr );
+    $self->_drain;
+    my $op = $self->_op;
+    $self->_unexpected($op) unless $op == op_response;
+    my $rows = $self->_response;
+    $op = $self->_op;
+    my ( $result, @changed, %errors );
+    if ( $op == op_batch_cs ) {
+        my ( undef, undef, $n, $with, $without ) = $self->_ints(5);
+        @changed = $self->_ints($n) if $n;
+        for ( 1 .. $with ) {
+            my ($row) = $self->_ints(1);
+            $errors{$row} = DBD::FirebirdPP::Error->new( @{ $self->_status } );
+        }
+        $self->_ints($without) if $without;    # (the rows whose error is left out)
+    }
+    elsif ( $op == op_response ) { $result = $self->_response }
+    else                         { $self->_unexpected($op) }
+
+    $self->_batch_release($stmt);
+    $self->_raise($_) for $rows, $result || ();
+    return ( \@changed, \%errors );
+}
+
 sub set_cursor {
     my ( $self, $stmt, $name ) = @_;
     $self->_send( pack( 'N2', op_set_cursor, $stmt ) . _str("$name\0") . pack 'N', 0 );
@@ -618,7 +702,8 @@ sub put_slice {
 # signal handler (a timeout with alarm), leaves an answer half read. The next
 # request would take the rest for its own answer, so the connection is closed.
 for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
-    prepare statement_info database_info execute fetch set_cursor read_blob write_blob
+    prepare statement_info database_info execute execute_immediate batch_create
+    batch_execute fetch set_cursor read_blob write_blob
     create_blob open_blob blob_info get_segments put_segment end_blob get_slice put_slice) )
 {
     no strict 'refs';
@@ -814,6 +899,12 @@ sub _response {
     my ($self) = @_;
     my ($object) = $self->_ints(1);
     my %r = ( object => $object, blob_id => $self->_take(8), data => $self->_string );
+    $r{status} = $self->_status;
+    return \%r;
+}
+
+sub _status {
+    my ($self) = @_;
     my @status;
     while (1) {
         my ($arg) = $self->_ints(1);
@@ -821,8 +912,7 @@ sub _response {
         my $text = $arg == arg_string || $arg == arg_interpreted || $arg == arg_sql_state;
         push @status, $arg, $text ? $self->_string : $self->_ints(1);
     }
-    $r{status} = \@status;
-    return \%r;
+    return \@status;
 }
 
 # the answers to what free() and the like sent

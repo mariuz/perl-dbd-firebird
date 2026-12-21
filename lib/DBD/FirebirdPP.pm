@@ -610,7 +610,7 @@ use constant {
     SQL_TYPE_TIME    => 560,   SQL_BLOB            => 520,   SQL_ARRAY     => 540,
     SQL_BOOLEAN      => 32764, SQL_INT128          => 32752, SQL_DEC16     => 32760,
     SQL_DEC34        => 32762, SQL_TIMESTAMP_TZ    => 32754, SQL_TIME_TZ   => 32756,
-    SQL_TIME_TZ_EX   => 32750, SQL_TIMESTAMP_TZ_EX => 32748,
+    SQL_TIME_TZ_EX   => 32750, SQL_TIMESTAMP_TZ_EX => 32748, SQL_NULL => 32766,
 };
 
 # the statement types
@@ -1222,8 +1222,185 @@ sub STORE {
 
 sub cancel { return DBD::FirebirdPP::db::_cancel( _dbh( $_[0] ), $_[0] ) }
 
-# for DBD::Firebird::Common: no batches yet
-sub _batch_usable { return 0 }
+# ---- batches (execute_array), as in DBD::FirebirdFFI: a row is bound as for
+# execute and goes into the batch as text, which the server converts. A batch
+# runs in a savepoint: a server before 6.0 fails the whole batch on a
+# conversion error (after applying the rows before it); then the savepoint is
+# rolled back and the rows are left to the caller, which executes them one by
+# one.
+my $BATCH_TEXT      = 255;                 # bytes of a value converted from text
+my $BATCH_BUFFER    = 16 * 1024 * 1024;    # the server's buffer for a batch
+my $BATCH_FLUSH     = 8 * 1024 * 1024;     # execute when there is this much
+my $BATCH_SAVEPOINT = 'DBD_FB_BATCH';
+my @BATCH_OPTIONS   = (
+    [ 1, 1 ],                # several errors
+    [ 2, 1 ],                # the rows changed
+    [ 3, $BATCH_BUFFER ],
+    [ 5, 256 ],              # errors with a message (the most there can be)
+);
+
+# can execute_array send this statement's rows in batches?
+sub _batch_usable {
+    my ($sth) = @_;
+    my $dbh = _dbh($sth) or return 0;
+    return 0 unless defined $sth->{fbpp_stmt} && $dbh->{fbpp_wire} && $dbh->{fbpp_wire}->protocol >= 16;
+    return 0 if $sth->{fbpp_returning} || $sth->{fbpp_dml_cursor} || $sth->{ib_timeout};
+    return 0 unless $COUNT_ITEM{ $sth->{fbpp_type} } && @{ $sth->{fbpp_params} };
+
+    # BLOBs and arrays are written before the statement runs
+    return 0 if grep { $_->{type} == SQL_BLOB || $_->{type} == SQL_ARRAY } @{ $sth->{fbpp_params} };
+    return 1;
+}
+
+# the layout of the rows, the same for all: the BLR, the length of a row in
+# the server's memory, and the most bytes of each value (undef: a boolean)
+sub _batch_layout {
+    my ($sth) = @_;
+    my ( @blr, @most );
+    my $length = 0;
+    for my $p ( @{ $sth->{fbpp_params} } ) {
+        my $type = $p->{type};
+        if ( $type == SQL_BOOLEAN ) {
+            push @blr,  chr 23;
+            push @most, undef;
+            $length += 1;
+        }
+        else {
+            my $text = $type == SQL_TEXT || $type == SQL_VARYING;
+            my $most = $text ? $p->{len} : $type == SQL_NULL ? 0 : $BATCH_TEXT;
+
+            # not the length of the column: a server before 6.0 checks a value
+            # that it need not convert in the first row of a batch only, and
+            # stores longer or malformed ones of the other rows
+            my $size = $most + ( $type == SQL_VARYING || !$most ? 1 : 0 );
+            push @blr, pack 'C v2', 38, $text ? $p->{subtype} & 0xffff : 0, $size;    # (0: NONE)
+            push @most, $most;
+            $length += $length % 2;
+            $length += 2 + $size;
+        }
+        $length += $length % 2;
+        $length += 2;    # the NULL indicator
+    }
+    return {
+        blr    => DBD::FirebirdPP::Wire::message_blr(@blr),
+        length => $length,
+        size   => 8 * int( ( $length + 7 ) / 8 ),
+        most   => \@most,
+    };
+}
+
+# the row for the batch from the bound values; nothing if one does not fit
+sub _batch_row {
+    my ( $sth, $layout ) = @_;
+    my $most  = $layout->{most};
+    my $nulls = "\0" x ( 4 * int( ( @$most + 31 ) / 32 ) );
+    my $data  = '';
+    for my $i ( 0 .. $#$most ) {
+        my $value = $sth->{fbpp_bind}[$i];
+        if ( !defined $value ) { vec( $nulls, $i, 1 ) = 1 }
+        elsif ( !defined $most->[$i] ) { $data .= $value ? "\1\0\0\0" : "\0\0\0\0" }
+        else {
+            $value = '' if $sth->{fbpp_params}[$i]{type} == SQL_NULL;    # "? IS NULL"
+            return if length $value > $most->[$i];
+            $data .= DBD::FirebirdPP::Wire::_str($value);
+        }
+    }
+    return $nulls . $data;
+}
+
+sub _batch_savepoint {
+    my ( $sth, $dbh, $sql ) = @_;
+    return _batch_call( $sth, $dbh, sub {
+        $dbh->{fbpp_wire}->execute_immediate( $dbh->{fbpp_tr}, $dbh->{fbpp_dialect}, $sql );
+    } );
+}
+
+# an error in $code ends the batches: it is set on the handle
+sub _batch_call {
+    my ( $sth, $dbh, $code ) = @_;
+    my $ok = eval { local $SIG{__DIE__}; $code->() };
+    return 1 if $ok;
+    my $error = $@;
+    DBD::FirebirdPP::db::_auto_commit( $dbh, $sth );
+    return DBD::FirebirdPP::_set_error( $sth, $error );
+}
+
+# run rows (the numbers in @$numbers, the messages in $$messages) and set
+# their results in @$result, or leave them undefined; false on an error that
+# ends it all (set on the handle)
+sub _batch_run {
+    my ( $sth, $dbh, $layout, $numbers, $messages, $result ) = @_;
+    my ( $wire, $stmt, $tr ) = ( $dbh->{fbpp_wire}, $sth->{fbpp_stmt}, $dbh->{fbpp_tr} );
+    my $created;
+    _batch_call( $sth, $dbh, sub {
+        $created = $wire->batch_create( $stmt, @{$layout}{qw(blr length)}, \@BATCH_OPTIONS,
+            $tr, $dbh->{fbpp_dialect}, "SAVEPOINT $BATCH_SAVEPOINT" );
+        1;
+    } ) or return;
+    my ( $changed, $errors ) = $created ? eval {
+        local $SIG{__DIE__};
+        $wire->batch_execute( $stmt, $tr, scalar @$numbers, $$messages );
+    } : ();
+    return _batch_savepoint( $sth, $dbh, "ROLLBACK TO SAVEPOINT $BATCH_SAVEPOINT" ) unless $changed;
+
+    for my $j ( 0 .. $#$numbers ) {
+        my $rows = $changed->[$j] // -1;
+        if ( $rows != -1 ) {    # (-2: it ran, the count is not known)
+            $result->[ $numbers->[$j] ] = $rows < 0 ? -1 : $rows;
+            next;
+        }
+
+        # no message: there are too many errors. The caller executes the row,
+        # which gives its error
+        my $e = $errors->{$j} or next;
+        $result->[ $numbers->[$j] ] = [ @{$e}{qw(sqlcode text state)} ];
+    }
+    return _batch_savepoint( $sth, $dbh, "RELEASE SAVEPOINT $BATCH_SAVEPOINT ONLY" );
+}
+
+# execute the rows (array references) in batches: for each the number of
+# rows it changed, an error [ err, errstr, state ], or undef for a row that
+# the caller must execute itself; nothing on an error that stops it all
+sub _batch_execute {
+    my ( $sth, $tuples ) = @_;
+    my $dbh = _dbh($sth);
+    DBD::FirebirdPP::db::_start_tx( $dbh, $sth ) or return;
+
+    my @result;
+    $#result = $#$tuples;
+    my $np     = @{ $sth->{fbpp_params} };
+    my $layout = $sth->{fbpp_batch_layout} ||= _batch_layout($sth);
+    my $most   = int( $BATCH_FLUSH / $layout->{size} ) || 1;
+    my ( @numbers, $messages );
+    $messages = '';
+    for my $k ( 0 .. $#$tuples ) {
+        my $tuple = $tuples->[$k];
+        next if ref $tuple ne 'ARRAY' || @$tuple != $np;    # execute gives the error
+        my $bound = 1;
+        for my $i ( 0 .. $np - 1 ) {
+            $bound = _bind( $sth, $i, $tuple->[$i] ) or last;
+        }
+        if ( !$bound ) {
+            $result[$k] = [ $sth->err, $sth->errstr, $sth->state ];
+            $sth->set_err( undef, undef );
+            next;
+        }
+        $messages .= _batch_row( $sth, $layout ) // next;
+        push @numbers, $k;
+        next if @numbers < $most;
+        _batch_run( $sth, $dbh, $layout, \@numbers, \$messages, \@result ) or return;
+        @numbers  = ();
+        $messages = '';
+    }
+    if (@numbers) {
+        _batch_run( $sth, $dbh, $layout, \@numbers, \$messages, \@result ) or return;
+    }
+
+    # as after execute
+    $dbh->{ib_last_returning} = undef if $sth->{fbpp_type} == stmt_insert;
+    DBD::FirebirdPP::db::_auto_commit( $dbh, $sth ) or return;
+    return \@result;
+}
 
 # fb_scroll: where the next fetch goes, with the numbers of the protocol:
 # 0 next, 1 prior, 2 first, 3 last, 4 absolute, 5 relative
@@ -1390,7 +1567,8 @@ C<last_insert_id>; C<EXECUTE PROCEDURE>; named cursors (C<FOR UPDATE>); BLOBs,
 also piece by piece (L<DBD::Firebird/STREAMING BLOBS>, with objects of the
 class C<DBD::FirebirdPP::Blob>);
 L<scrollable cursors|DBD::Firebird/SCROLLABLE CURSORS> (C<fb_scrollable>,
-C<fb_scroll>), with Firebird 5.0 or later;
+C<fb_scroll>), with Firebird 5.0 or later; C<execute_array> in
+L<batches|DBD::Firebird/BATCH EXECUTION>, with Firebird 4.0 or later;
 statement timeouts (C<fb_timeout>, with Firebird 4.0 or later); the catalog
 methods and C<fb_dbi_metadata>; the date formats; the errors with the messages,
 codes and SQLSTATEs of the client library; and the methods
@@ -1407,9 +1585,7 @@ whose protocol the driver speaks, as there is no client library.
 
 =head2 Not supported yet
 
-Events, the services API, batches
-(C<execute_array> runs the rows one by one), compression, and
-databases that need a key from the client.
+Events, the services API, compression, and databases that need a key from the client.
 
 =head1 SEE ALSO
 

@@ -1,7 +1,7 @@
 #!perl
 #
 #   execute_array: the rows go to the server in batches (Firebird 4.0+, and
-#   the client library too); otherwise one by one.
+#   the client library too, but for DBD::FirebirdPP); otherwise one by one.
 #   The results are the same either way.
 #
 
@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('batches');
 
 my ( $dbh, $error_str ) =
   $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
@@ -219,10 +218,30 @@ $dbh->do("DROP TABLE $table");
     my @rows = ( [@row], [ (undef) x @row ], [ 0, 1, 2, 3, 4, 5, '', '', @row[ 8 .. 10 ], 0, @row[ 12 .. $#row ] ] );
     $sth->execute( $_, @{ $rows[ $_ - 1 ] } ) for 1 .. 3;
     my @source = map { [ $_ + 3, @{ $rows[ $_ - 1 ] } ] } 1 .. 3;
-    is $sth->execute_for_fetch( sub { shift @source } ), 3, 'every type in a batch';
+    if ( $sth->func('_batch_usable') ) {
+        is_deeply $sth->func( \@source, '_batch_execute' ), [ 1, 1, 1 ], 'every type in a batch';
+    }
+    else {
+        is $sth->execute_for_fetch( sub { shift @source } ), 3, 'every type, one by one';
+    }
     my $got = $dbh->selectall_arrayref("SELECT * FROM $name ORDER BY id");
     shift @$_ for @$got;
     is_deeply [ @$got[ 3 .. 5 ] ], [ @$got[ 0 .. 2 ] ], '... the values are those of execute';
+    undef $sth;
+    $dbh->do("DROP TABLE $name");
+}
+
+# rows that take much more room in the server than on the way to it: all of
+# them would not fit in the buffer of one batch
+{
+    my $name = 'TEST_BATCH_WIDE';
+    eval { $dbh->do("DROP TABLE $name") };
+    $dbh->do("CREATE TABLE $name (id INTEGER, a VARCHAR(4000), b VARCHAR(4000), c VARCHAR(4000))");
+    my $sth = $dbh->prepare("INSERT INTO $name VALUES (?, ?, ?, ?)");
+    is $sth->execute_array( {}, [ 1 .. 1000 ], 'x', undef, 'yz' ), 1000, 'wide rows';
+    is_deeply $dbh->selectrow_arrayref(
+        "SELECT COUNT(*), COUNT(DISTINCT id), SUM(CHAR_LENGTH(a || c)), COUNT(b) FROM $name"),
+      [ 1000, 1000, 3000, 0 ], '... their values';
     undef $sth;
     $dbh->do("DROP TABLE $name");
 }

@@ -1,4 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
+[unreleased]
+ * DBD::FirebirdPP sends the rows of execute_array in batches, to a server of
+   Firebird 4.0 or later
+
 1.85 [2026-12-21]
  * DBD::FirebirdPP has scrollable cursors (fb_scrollable, fb_scroll), with a
    server of Firebird 5.0 or later
