@@ -801,7 +801,8 @@ ends the transaction. Only a C<SELECT> without C<FOR UPDATE> can be
 scrollable.
 
 Needs the driver built with the headers of Firebird 4.0 or later and a
-Firebird 4.0 or later client library; otherwise C<fb_scrollable> makes
+Firebird 4.0 or later client library (L<DBD::FirebirdPP> needs neither);
+otherwise C<fb_scrollable> makes
 C<prepare> fail. The object-oriented API that it uses comes from
 F<firebird/fb_c_api.h>, which the Linux and macOS kits of Firebird 5.0.2
 and later have; with other kits (Windows, Firebird 4.0) the driver uses its
@@ -809,7 +810,9 @@ own copy of it, F<vendor_fb_c_api.h> (since 1.70). A Firebird server before 5.0 
 in the embedded engine (L<DBD::FirebirdEmbedded>): over the network
 C<execute> fails with "feature is not supported". The server reads the
 rows of a scrollable cursor in advance, so a plain cursor is better for
-reading a result once from start to end. (since 1.68)
+reading a result once from start to end. For the same reason an error in one
+of the rows can come before the cursor is at that row; after an error, execute
+the statement again. (since 1.68)
 
 =head1 BATCH EXECUTION
 

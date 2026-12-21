@@ -1,8 +1,8 @@
 #!perl
 #
 #   Scrollable cursors: prepare with fb_scrollable, move with fb_scroll.
-#   They need a driver built with the headers of Firebird 4.0 or later and,
-#   over the network, a Firebird 5.0 or later server.
+#   They need a driver built with the headers of Firebird 4.0 or later (but
+#   DBD::FirebirdPP) and, over the network, a Firebird 5.0 or later server.
 #
 
 use strict;
@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('scrollable cursors');
 
 my ( $dbh, $error_str ) =
   $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
@@ -212,6 +211,43 @@ $dbh->rollback;
           '? IS NULL with ' . ( defined $_->[0] ? 'a value' : 'NULL' );
         $s->finish;
     }
+}
+
+# a long walk: the drivers read rows in advance, some of them in both
+# directions, so any move may start inside or at the end of what was read. The
+# wide rows make that few rows at a time.
+{
+    my $rows = 45;
+    my $s    = $dbh->prepare( "SELECT FIRST $rows (a.id - 1) * 10 + b.id AS n,
+        CAST('x' AS CHAR(6000)) FROM $table a CROSS JOIN $table b ORDER BY 1",
+        { fb_scrollable => 1 } );
+    $s->execute;
+    my ( $at, $seed, @moves, $wrong ) = ( 0, 20261221 );
+    my $random = sub { $seed = ( $seed * 1103515245 + 12345 ) % 2**31; int( $seed / 65536 ) % $_[0] };
+    for ( 1 .. 120 ) {
+        my $kind = $random->(12);
+        my @move = $kind < 3 ? ('next') : $kind < 6 ? ('prior') : $kind == 6 ? ('first')
+            : $kind == 7 ? ('last') : $kind == 8 ? ( 'absolute', $random->(101) - 50 )
+            : $kind == 9 ? ( 'relative', $random->(61) - 30 ) : ( 'relative', $random->(11) - 5 );
+        for ( 1 .. ( $kind < 6 ? 1 + $random->(12) : 1 ) ) {    # (next and prior: a few in a row)
+            my ( $where, $n ) = @move;
+            $at = $where eq 'next' ? $at + 1 : $where eq 'prior' ? $at - 1
+                : $where eq 'first' ? 1 : $where eq 'last' ? $rows
+                : $where eq 'relative' ? $at + $n : $n < 0 ? $rows + 1 + $n : $n;
+            $at = $at < 0 ? 0 : $at > $rows ? $rows + 1 : $at;
+            my $want = $at < 1 || $at > $rows ? undef : $at;
+            my $got  = id_of( $where eq 'next' && $random->(2)
+                ? $s->fetchrow_arrayref : $s->func( @move, 'fb_scroll' ) );
+            push @moves, "@move: " . ( defined $got ? $got : 'none' );
+            next if defined $got ? defined $want && $got == $want : !defined $want;
+            $wrong = "want " . ( defined $want ? $want : 'none' ) . " after " . join ', ',
+                @moves > 12 ? @moves[ -12 .. -1 ] : @moves;
+            last;
+        }
+        last if $wrong;
+    }
+    is $wrong, undef, 'a long walk: always the right row';
+    $s->finish;
 }
 
 # an error of the server when the cursor opens or moves
