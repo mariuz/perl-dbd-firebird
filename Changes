@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.84 [2026-12-21]
  * DBD::FirebirdPP has streaming BLOBs (fb_blob_stream, fb_blob_create), with
    objects of the class DBD::FirebirdPP::Blob
 
