@@ -34,9 +34,11 @@ use constant {
     op_prepare           => 32,
     op_get_segment       => 36,
     op_put_segment       => 37,
+    op_cancel_blob       => 38,
     op_close_blob        => 39,
     op_info_database     => 40,
     op_info_transaction  => 42,
+    op_info_blob         => 43,
     op_commit_retaining  => 50,
     op_open_blob2        => 56,
     op_create_blob2      => 57,
@@ -521,6 +523,47 @@ sub write_blob {
     return $r->{blob_id};
 }
 
+# the same step by step, for streamed BLOBs. create_blob: ( handle, id )
+sub create_blob {
+    my ( $self, $tr ) = @_;
+    $self->_send( pack( 'N', op_create_blob2 ) . _str('') . pack 'N3', $tr, 0, 0 );
+    return @{ $self->response }{qw(object blob_id)};
+}
+
+sub open_blob {
+    my ( $self, $tr, $id ) = @_;
+    $self->_send( pack( 'N', op_open_blob2 ) . _str('') . pack( 'N', $tr ) . $id );
+    return $self->response->{object};
+}
+
+sub blob_info {
+    my ( $self, $blob, $items, $size ) = @_;
+    $self->_send( pack( 'N3', op_info_blob, $blob, 0 ) . _str($items) . pack 'N', $size );
+    return $self->response->{data};
+}
+
+# ( the next bytes, true at the end )
+sub get_segments {
+    my ( $self, $blob ) = @_;
+    $self->_send( pack 'N4', op_get_segment, $blob, 65000, 0 );
+    my $r = $self->response;
+    return ( join( '', unpack '(v/a*)*', $r->{data} ), $r->{object} == 2 );
+}
+
+sub put_segment {
+    my ( $self, $blob, $data ) = @_;
+    $self->_send( pack( 'N3', op_put_segment, $blob, length $data ) . _str($data) );
+    $self->response;
+    return 1;
+}
+
+sub end_blob {
+    my ( $self, $blob, $cancel ) = @_;
+    $self->_send( pack 'N2', $cancel ? op_cancel_blob : op_close_blob, $blob );
+    $self->response;
+    return 1;
+}
+
 sub _close_blob {
     my ( $self, $blob ) = @_;
     $self->{out} .= pack 'N2', op_close_blob, $blob;
@@ -568,7 +611,7 @@ sub put_slice {
 # request would take the rest for its own answer, so the connection is closed.
 for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
     prepare statement_info database_info execute fetch set_cursor read_blob write_blob
-    get_slice put_slice) )
+    create_blob open_blob blob_info get_segments put_segment end_blob get_slice put_slice) )
 {
     no strict 'refs';
     no warnings 'redefine';

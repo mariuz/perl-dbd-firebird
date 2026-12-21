@@ -46,7 +46,8 @@ sub info_items {
 
 # install the methods in a driver's ::db and ::st packages. A driver has these
 # functions of its own:
-#   ::db  _tr_active($dbh), _end_tx( $dbh, $handle, $commit, $hard ) and
+#   ::db  _tr_active($dbh), _start_tx( $dbh, $handle ),
+#         _end_tx( $dbh, $handle, $commit, $hard ) and
 #         _info( $dbh, 'database' or 'transaction', $request, $size ): the
 #         items, or nothing with the error set
 #   ::st  _dbh($sth), _columns($sth): the descriptions, _statement($sth): the
@@ -86,6 +87,7 @@ use warnings;
 # the functions of the driver
 sub _tr_active { goto &{ $_[0]{ImplementorClass}->can('_tr_active') } }
 sub _end_tx    { goto &{ $_[0]{ImplementorClass}->can('_end_tx') } }
+sub _start_tx  { goto &{ $_[0]{ImplementorClass}->can('_start_tx') } }
 sub _info      { goto &{ $_[0]{ImplementorClass}->can('_info') } }
 
 # a date or time format, as the XS driver takes it
@@ -886,6 +888,263 @@ sub fb_statement_info {
     return \%info;
 }
 
+# ----------------------------------------------------------------------
+
+package DBD::Firebird::Driver::Blob;
+
+use strict;
+use warnings;
+use Scalar::Util ();
+
+# A streamed BLOB. Each driver has a class of its own that inherits from this
+# one and has the functions that reach the server; on an error they return
+# nothing, with the error set:
+#   _connected($dbh)               true while the handle is connected
+#   _blob_create($dbh)             set $self->{id}
+#   _blob_open($dbh)               set $self->{length}
+#   _blob_get( $dbh, $max )        the next bytes, at most $max, or an empty
+#                                  string and $self->{eof} true at the end
+#   _blob_put( $dbh, $data )       at most 32768 bytes
+#   _blob_close( $dbh, $h, $cancel )  errors go to $h
+#   _blob_forget                   the server has closed it
+# The driver counts the transactions of $dbh in fbdrv_tr_serial, and sets
+# fbdrv_open_blobs to 0 when one starts.
+
+# (this package has methods named as the functions length, read, write and
+# close: the functions are called with CORE::)
+
+# a connection is not shared with a new thread
+sub CLONE_SKIP { 1 }
+
+sub _new {
+    my ( $class, $dbh, %self ) = @_;
+    my ($outer) = DBI::_handles($dbh);    # which keeps the connection
+    return bless {
+        dbh    => $outer,
+        pid    => $$,
+        state  => 'new',
+        serial => $dbh->{fbdrv_tr_serial},
+        carry  => '',                     # the start of a character split by a read
+        %self,
+    }, $class;
+}
+
+sub _dbh { return tied %{ $_[0]{dbh} } }
+
+# run $code with the error reporting of the handle off: outside a DBI method,
+# set_err itself would raise or print the error
+sub _quiet {
+    my ( $dbh, $code ) = @_;
+    my %was = map { $_ => $dbh->FETCH($_) } qw(RaiseError PrintError);
+    $dbh->STORE( $_ => 0 ) for keys %was;
+    my @r;
+    my $done = eval { @r = $code->($dbh); 1 };
+    my $died = $@;
+    $dbh->STORE( $_ => $was{$_} ) for keys %was;
+    die $died unless $done;
+    return @r;
+}
+
+# a method: clear the error first and report one after, as DBI does for the
+# methods of a handle
+sub _method {
+    my ( $self, $name, $code ) = @_;
+    my $dbh = $self->_dbh;
+    $dbh->set_err( undef, undef );
+    my ( $ok, $value ) = _quiet( $dbh, $code );
+    return $value if $ok;
+    my $msg = ref($self) . "::${name} failed: " . $dbh->errstr;
+    Carp::croak($msg) if $dbh->FETCH('RaiseError');
+    Carp::carp($msg)  if $dbh->FETCH('PrintError');
+    return undef;
+}
+
+sub _fail {
+    my ( $h, $msg ) = @_;
+    $h->set_err( 1, $msg, 'HY000' );
+    return;
+}
+
+# the BLOB's transaction is still the current one
+sub _live {
+    my ( $self, $dbh ) = @_;
+    return $self->_connected($dbh) && DBD::Firebird::Driver::db::_tr_active($dbh)
+        && $self->{serial} == $dbh->{fbdrv_tr_serial};
+}
+
+sub _create {
+    my ( $class, $dbh ) = @_;
+    return _fail( $dbh, 'The database handle is not connected' ) unless $class->_connected($dbh);
+    DBD::Firebird::Driver::db::_start_tx( $dbh, $dbh ) or return;
+
+    my $self = $class->_new( $dbh, writer => 1, subtype => 0, length => 0 );
+    $self->_blob_create($dbh) or return;
+    $self->{state} = 'open';
+    $dbh->{fbdrv_open_blobs}++;
+    return $self;
+}
+
+# open a reader
+sub _open {
+    my ( $self, $dbh ) = @_;
+    return _fail( $dbh, 'The database handle is not connected' ) unless $self->_connected($dbh);
+    if ( !DBD::Firebird::Driver::db::_tr_active($dbh) ) {
+        DBD::Firebird::Driver::db::_start_tx( $dbh, $dbh ) or return;
+        $dbh->{fbdrv_blob_tr} = $dbh->{fbdrv_tr_serial} if $dbh->FETCH('AutoCommit');
+    }
+    $self->_blob_open($dbh) or return;
+    $self->{state}  = 'open';
+    $self->{serial} = $dbh->{fbdrv_tr_serial};
+    $dbh->{fbdrv_open_blobs}++;
+    return 1;
+}
+
+# close, or with $cancel drop, the BLOB handle; errors go to $h
+sub _close {
+    my ( $self, $dbh, $h, $cancel ) = @_;
+    my $was_open = $self->{state} eq 'open';
+    $self->{state} = 'closed';
+    return 1 unless $was_open;
+
+    if ( !$self->_live($dbh) ) {    # it went with its transaction
+        $self->_blob_forget;
+        return $cancel ? 1 : _fail( $h, "The BLOB's transaction has ended" );
+    }
+
+    my $ok = $self->_blob_close( $dbh, $h, $cancel );
+    $dbh->{fbdrv_open_blobs}-- if $dbh->{fbdrv_open_blobs};
+    return unless $ok || $cancel;
+
+    # a reader started this transaction under AutoCommit: end it with the last
+    # of its BLOBs, unless a statement is running in it now
+    if (   !$self->{writer}
+        && !$dbh->{fbdrv_open_blobs}
+        && ( $dbh->{fbdrv_blob_tr} || 0 ) == $dbh->{fbdrv_tr_serial}
+        && $dbh->FETCH('AutoCommit')
+        && !$dbh->FETCH('ActiveKids') )
+    {
+        $dbh->{fbdrv_blob_tr} = 0;
+        DBD::Firebird::Driver::db::_end_tx( $dbh, $h, 1 ) or return $cancel;
+    }
+    return 1;
+}
+
+# bound to a BLOB parameter of $sth: its id
+sub _bind_id {
+    my ( $self, $sth, $sth_dbh ) = @_;
+    my $dbh = $self->_dbh;
+    return $sth->set_err( 2, 'The BLOB belongs to another database handle', 'HY000' )
+        if !$dbh || Scalar::Util::refaddr($dbh) != Scalar::Util::refaddr($sth_dbh);
+    if ( $self->{writer} ) {
+        if ( !$self->_live($dbh) ) {
+            $self->_blob_forget if $self->{state} eq 'open';
+            $self->{state} = 'closed';
+            return $sth->set_err( 2, 'The BLOB was created in a transaction that has ended',
+                'HY000' );
+        }
+        $self->_close( $dbh, $sth ) or return;
+    }
+    return $self->{id};
+}
+
+# bytes of an incomplete UTF-8 character at the end
+sub _utf8_tail {
+    for my $i ( 1 .. 3 ) {
+        last if $i > CORE::length $_[0];
+        my $c = ord substr( $_[0], -$i, 1 );
+        next if ( $c & 0xC0 ) == 0x80;    # a continuation byte
+        my $need = ( $c & 0xE0 ) == 0xC0 ? 2 : ( $c & 0xF0 ) == 0xE0 ? 3
+            : ( $c & 0xF8 ) == 0xF0 ? 4 : 0;
+        return $need > $i ? $i : 0;
+    }
+    return 0;
+}
+
+sub _get {
+    my ( $self, $dbh, $want ) = @_;
+    return _fail( $dbh, 'This BLOB is being written: it cannot be read' ) if $self->{writer};
+    return ( 1, undef ) if $self->{eof};
+    return _fail( $dbh, 'The BLOB is closed' ) if $self->{state} eq 'closed';
+    if ( $self->{state} eq 'new' ) { $self->_open($dbh) or return }
+    return _fail( $dbh, "The BLOB's transaction has ended" ) unless $self->_live($dbh);
+    return ( 1, '' ) unless $want;
+
+    my $utf8 = $self->{subtype} == 1 && $dbh->{ib_enable_utf8};
+    $want = 4 if $utf8 && $want < 4;    # a whole character fits
+
+    my $data = $self->{carry};
+    $self->{carry} = '';
+    while ( !$self->{eof} && CORE::length $data < $want ) {
+        my $part = $self->_blob_get( $dbh, $want - CORE::length $data ) // return;
+        $data .= $part;
+    }
+
+    # keep the start of a character split by this read for the next one
+    if ( $utf8 && !$self->{eof} and my $tail = _utf8_tail($data) ) {
+        $self->{carry} = substr( $data, -$tail, $tail, '' );
+    }
+    if ( $self->{eof} ) { $self->_close( $dbh, $dbh ) or return }
+    return ( 1, undef ) if $self->{eof} && !CORE::length $data;
+    utf8::decode($data) if $utf8;
+    return ( 1, $data );
+}
+
+sub _put {
+    my ( $self, $dbh, $data ) = @_;
+    return _fail( $dbh, 'This BLOB was fetched: it can only be read' ) unless $self->{writer};
+    return _fail( $dbh, 'The BLOB is closed' ) unless $self->{state} eq 'open';
+    return _fail( $dbh, "The BLOB's transaction has ended" ) unless $self->_live($dbh);
+
+    utf8::encode($data) if utf8::is_utf8($data);
+    for ( my $pos = 0; $pos < CORE::length $data; $pos += 32768 ) {
+        my $part = substr( $data, $pos, 32768 );
+        $self->_blob_put( $dbh, $part ) or return;
+        $self->{length} += CORE::length $part;
+    }
+    return ( 1, 1 );
+}
+
+sub read {
+    my ( $self, $len ) = @_;
+    $len = 65536 unless defined $len;
+    Carp::croak('read: the length must not be negative') if $len < 0;
+    return $self->_method( read => sub { $self->_get( $_[0], int $len ) } );
+}
+
+sub write {
+    my ( $self, $data ) = @_;
+    $data = defined $data ? "$data" : '';
+    return $self->_method( write => sub { $self->_put( $_[0], $data ) } );
+}
+
+sub close {
+    my ($self) = @_;
+    return $self->_method( close => sub { $self->_close( $_[0], $_[0] ) ? ( 1, 1 ) : () } );
+}
+
+# of a reader the total length (opens it), of a writer the bytes written
+sub length {
+    my ($self) = @_;
+    return $self->_method( length => sub {
+        if ( $self->{state} eq 'new' ) { $self->_open( $_[0] ) or return }
+        return ( 1, $self->{length} );
+    } );
+}
+
+sub subtype   { return $_[0]{subtype} }
+sub is_writer { return $_[0]{writer} ? 1 : 0 }
+
+# the BLOB of a writer that was never bound is dropped
+sub DESTROY {
+    my ($self) = @_;
+    return if $self->{state} ne 'open' || $self->{pid} != $$;    # (a forked child's copy)
+    return if defined ${^GLOBAL_PHASE} && ${^GLOBAL_PHASE} eq 'DESTRUCT';
+    my $dbh = $self->_dbh or return;
+    local $@;
+    _quiet( $dbh, sub { $self->_close( $dbh, $dbh, 1 ) } );
+    return;
+}
+
 1;
 
 __END__
@@ -899,6 +1158,7 @@ DBD::Firebird::Driver - what the Firebird drivers written in Perl share
 The parts of L<DBD::FirebirdFFI> and L<DBD::FirebirdPP> that do not depend on
 how they talk to the server: transaction parameters, the replies of the
 database, transaction and statement information, the attributes of the columns,
-and the descriptions and elements of arrays. They are documented in L<DBD::Firebird>.
+the descriptions and elements of arrays, and streamed BLOBs. They are documented
+in L<DBD::Firebird>.
 
 =cut

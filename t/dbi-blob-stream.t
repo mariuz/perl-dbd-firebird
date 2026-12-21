@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('streaming BLOBs');
 my $class = $T->dbd . '::Blob';
 
 my ( $dbh, $error_str ) = $T->connect_to_database(
