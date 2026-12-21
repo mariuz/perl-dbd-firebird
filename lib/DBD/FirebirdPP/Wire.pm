@@ -65,6 +65,7 @@ use constant {
     op_crypt             => 96,
     op_crypt_key_callback => 97,
     op_cond_accept       => 98,
+    op_fetch_scroll      => 112,
 };
 
 # the protocol versions: 13 is Firebird 3.0, 16 and 17 are 4.0, 18 is 5.0.
@@ -85,6 +86,7 @@ use constant { arg_end => 0, arg_gds => 1, arg_string => 2, arg_number => 4,
 use constant {
     isc_connect_reject => 335544421,
     isc_login          => 335544472,
+    isc_wish_list      => 335544378,
     isc_network_error  => 335544721,
     isc_net_connect_err => 335544722,
     isc_net_read_err   => 335544726,
@@ -433,14 +435,17 @@ sub database_info {
 
 # run a statement with the message of its parameters (a BLR description and
 # the encoded values, or empty). With columns: the one row it returns, or
-# undef if there is none. The timeout is in milliseconds.
+# undef if there is none. The timeout is in milliseconds. $scrollable: open the
+# cursor as a scrollable one.
 sub execute {
-    my ( $self, $stmt, $tr, $blr, $message, $columns, $timeout ) = @_;
+    my ( $self, $stmt, $tr, $blr, $message, $columns, $timeout, $scrollable ) = @_;
+    DBD::FirebirdPP::Error->throw( arg_gds, isc_wish_list )    # (as the client library)
+        if $scrollable && $self->{protocol} < 18;
     my $out = pack( 'N3', $columns ? op_execute2 : op_execute, $stmt, $tr )
         . _str($blr) . pack( 'N2', 0, length $blr ? 1 : 0 ) . $message;
     $out .= _str( _blr($columns) ) . pack 'N', 0 if $columns;
     $out .= pack 'N', $timeout || 0 if $self->{protocol} >= 16;
-    $out .= pack 'N', 0 if $self->{protocol} >= 18;    # cursor flags
+    $out .= pack 'N', $scrollable ? 1 : 0 if $self->{protocol} >= 18;    # cursor flags
     $self->_send($out);
     my $row;
     if ($columns) {
@@ -457,10 +462,13 @@ sub execute {
     return $row;
 }
 
-# up to $count rows: ( rows, true at the end, error after these rows )
+# up to $count rows: ( rows, true at the end, error after these rows ). For a
+# scrollable cursor $move is where to go: 0 next, 1 prior (these two can have
+# several rows), 2 first, 3 last, 4 absolute or 5 relative, to $n
 sub fetch {
-    my ( $self, $stmt, $columns, $count ) = @_;
-    $self->_send( pack( 'N2', op_fetch, $stmt ) . _str( _blr($columns) ) . pack 'N2', 0, $count );
+    my ( $self, $stmt, $columns, $count, $move, $n ) = @_;
+    $self->_send( pack( 'N2', $move ? op_fetch_scroll : op_fetch, $stmt ) . _str( _blr($columns) )
+            . pack( 'N2', 0, $count ) . ( $move ? pack 'N l>', $move, $n || 0 : '' ) );
     $self->_drain;
     my @rows;
     while (1) {

@@ -141,8 +141,8 @@ headers. A pure-Perl backend would let it install anywhere Perl runs:
       metadata, creating databases: 1.80
 - [x] ARRAY columns: 1.82
 - [x] Streaming BLOBs (`fb_blob_stream`, `fb_blob_create`): 1.84
-- [ ] The rest of the features: scrollable cursors, batches, events, the
-      services API
+- [x] Scrollable cursors (`fb_scrollable`, `fb_scroll`): 1.85
+- [ ] The rest of the features: batches, events, the services API
 - [ ] zlib compression of the connection (`WireCompression`)
 - [x] `Makefile.PL`: when no compiler or client library is found, offer to
       install only the pure-Perl backend instead of failing: 1.81,

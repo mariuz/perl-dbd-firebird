@@ -361,8 +361,6 @@ sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
     return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbpp_wire};
     $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
-    return $dbh->set_err( 2, 'fb_scrollable is not supported by DBD::FirebirdPP yet', 'HYC00' )
-        if $attr->{ib_scrollable};
 
     my $sql = $statement;
     my $auto;
@@ -374,6 +372,7 @@ sub prepare {
     my ( $outer, $sth ) = DBI::_new_sth( $dbh, { Statement => $statement } );
     $sth->{fbpp_auto} = $auto;
     $sth->{ib_blob_stream} = $attr->{ib_blob_stream} ? 1 : 0;
+    $sth->{ib_scrollable}  = $attr->{ib_scrollable}  ? 1 : 0;
     $sth->{fbpp_dbh} = $dbh;
     Scalar::Util::weaken( $sth->{fbpp_dbh} );
     for my $name (qw(ib_dateformat ib_timeformat ib_timestampformat)) {
@@ -723,6 +722,9 @@ sub _prepare {
     } ) or return;
     $sth->{fbpp_type} = $type;
 
+    return $sth->set_err( 2, 'fb_scrollable needs a SELECT statement (without FOR UPDATE)', 'HY000' )
+        if $sth->{ib_scrollable} && $type != stmt_select;
+
     # INSERT/UPDATE/DELETE/MERGE ... RETURNING: of one row (run like a
     # procedure) or of several rows (a cursor, Firebird 5.0+)
     my $dml = $statement =~ /^\s*(?:INSERT|UPDATE|DELETE|MERGE)(?![A-Za-z0-9])/i;
@@ -928,7 +930,7 @@ sub execute {
         my $wire = $dbh->{fbpp_wire};
         my ( $blr, $message ) = _message( $sth, $dbh, $arrays );
         $row = $wire->execute( $sth->{fbpp_stmt}, $dbh->{fbpp_tr}, $blr, $message,
-            !$cursor && @$cols ? $cols : undef, $sth->{ib_timeout} );
+            !$cursor && @$cols ? $cols : undef, $sth->{ib_timeout}, $sth->{ib_scrollable} );
         $rows = $sth->{fbpp_returning} || $sth->{fbpp_dml_cursor} ? _changed( $sth, $dbh )
             : $COUNT_ITEM{$type} ? _changed( $sth, $dbh, $COUNT_ITEM{$type} ) : -1;
         if ( $type == stmt_select_for_upd && !$sth->{CursorName} ) {
@@ -947,6 +949,7 @@ sub execute {
     if ($cursor) {
         $sth->{fbpp_open} = 1;
         @{$sth}{qw(fbpp_buffer fbpp_at_end fbpp_late)} = ( [], 0, undef );
+        @{$sth}{qw(fbpp_way fbpp_scroll_to)} = ( 0, undef );
         $dbh->{fbpp_cursors}++;
         $sth->STORE( Active => 1 );
         return '0E0' unless $sth->{fbpp_dml_cursor};
@@ -1001,7 +1004,14 @@ sub fetch {
     my $dbh = _dbh($sth) or return;
 
     my $row;
-    if ( $sth->{fbpp_open} ) {
+    if ( $sth->{fbpp_open} && $sth->{ib_scrollable} ) {
+
+        # it stays open after its last row, and can move back
+        $row = _scroll_fetch( $sth, $dbh ) or return;
+        _values( $sth, $dbh, $row )        or return;
+        $sth->{fbpp_rows}++;
+    }
+    elsif ( $sth->{fbpp_open} ) {
         if ( !@{ $sth->{fbpp_buffer} } && !$sth->{fbpp_at_end} ) {
             my ( $rows, $end, $error ) = eval {
                 local $SIG{__DIE__};
@@ -1200,8 +1210,8 @@ sub STORE {
     my ( $sth, $attr, $value ) = @_;
     if ( $attr =~ /^(?:fb|ib)_(\w+)/ ) {
         my $name = $1;
-        return $sth->set_err( 2, 'fb_scrollable is not supported by DBD::FirebirdPP yet', 'HYC00' )
-            if $value && $name eq 'scrollable';
+        return $sth->set_err( 2, 'fb_scrollable is an attribute for prepare', 'HY000' )
+            if $name eq 'scrollable';
         $value = $value ? 1 : 0 if $name eq 'blob_stream';
         $value = DBD::FirebirdPP::db::_timeout( _dbh($sth), $value ) if $name eq 'timeout';
         $sth->{"ib_$name"} = $value;
@@ -1212,11 +1222,80 @@ sub STORE {
 
 sub cancel { return DBD::FirebirdPP::db::_cancel( _dbh( $_[0] ), $_[0] ) }
 
-# for DBD::Firebird::Common: no batches and no scrollable cursors yet
+# for DBD::Firebird::Common: no batches yet
 sub _batch_usable { return 0 }
 
+# fb_scroll: where the next fetch goes, with the numbers of the protocol:
+# 0 next, 1 prior, 2 first, 3 last, 4 absolute, 5 relative
 sub _scroll_set {
-    return $_[0]->set_err( 2, 'fb_scroll is not supported by DBD::FirebirdPP yet', 'HYC00' );
+    my ( $sth, $move, $n ) = @_;
+    return $sth->set_err( 2, $sth->{ib_scrollable}
+        ? 'fb_scroll: the statement has no open cursor (execute it first)'
+        : 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' )
+        unless $sth->{fbpp_open} && $sth->{ib_scrollable};
+    my $max = 0x7fffffff;
+    $sth->{fbpp_scroll_to} = [ $move, $n > $max ? $max : $n < -$max ? -$max : int $n ];
+    return 1;
+}
+
+# Move a scrollable cursor: the row there, or nothing (at an end, or with the
+# error set). next and prior read several rows at once, so the server's cursor
+# is ahead of the program's:
+#   fbpp_way     the direction of the rows in fbpp_buffer: 1, -1, or 0
+#   fbpp_at_end  1: after these rows comes the end, or the error fbpp_late;
+#                2: the program has seen that
+sub _scroll_fetch {
+    my ( $sth, $dbh ) = @_;
+    my ( $move, $n ) = @{ delete $sth->{fbpp_scroll_to} || [ 0, 0 ] };
+    my $step = $move == 0 ? 1 : $move == 1 ? -1 : $move == 5 ? $n : undef;
+
+    if ( defined $step ) {
+        my ( $buffer, $way ) = @{$sth}{qw(fbpp_buffer fbpp_way)};
+        if ( $step * $way > 0 ) {
+            if ( abs $step <= @$buffer ) {
+                splice @$buffer, 0, abs($step) - 1;
+                return shift @$buffer;
+            }
+            return _scroll_end($sth) if $sth->{fbpp_at_end};
+        }
+    }
+
+    # an error that has come comes first, as with the client library: where it
+    # leaves the server's cursor is not certain
+    return _scroll_end($sth) if $sth->{fbpp_late};
+
+    if ( defined $step ) {
+        my $ahead = $sth->{fbpp_way} * ( @{ $sth->{fbpp_buffer} } + ( $sth->{fbpp_at_end} == 1 ? 1 : 0 ) );
+        ( $move, $n ) = ( 5, $step - $ahead ) if $ahead || $move == 5;
+    }
+
+    my $many = $move < 2;
+    my ( $rows, $end, $error ) = eval {
+        local $SIG{__DIE__};
+        $dbh->{fbpp_wire}->fetch( @{$sth}{qw(fbpp_stmt fbpp_cols)},
+            $many ? $sth->{fbpp_batch} : 1, $move, $n );
+    };
+    $error = $@ unless $rows;
+    $rows ||= [];
+    @{$sth}{qw(fbpp_buffer fbpp_late)} = ( $rows, $error );
+    if ($many) {
+        $sth->{fbpp_way} = $move ? -1 : 1;
+        $sth->{fbpp_at_end} = $end || $error ? 1 : 0;
+    }
+    else {
+        $sth->{fbpp_way} = @$rows || $move == 2 || $move == 3 ? 0 : $n <=> 0;
+        $sth->{fbpp_at_end} = @$rows ? 0 : 1;
+    }
+    return @$rows ? shift @$rows : _scroll_end($sth);
+}
+
+# the program has come to the end of the rows, or to an error
+sub _scroll_end {
+    my ($sth) = @_;
+    $sth->{fbpp_buffer} = [];
+    $sth->{fbpp_at_end} = 2;
+    my $error = delete $sth->{fbpp_late} or return;
+    return DBD::FirebirdPP::_set_error( $sth, $error );
 }
 
 sub _drop {
@@ -1310,6 +1389,8 @@ nested array references; C<RETURNING>, C<fb_auto_returning> and
 C<last_insert_id>; C<EXECUTE PROCEDURE>; named cursors (C<FOR UPDATE>); BLOBs,
 also piece by piece (L<DBD::Firebird/STREAMING BLOBS>, with objects of the
 class C<DBD::FirebirdPP::Blob>);
+L<scrollable cursors|DBD::Firebird/SCROLLABLE CURSORS> (C<fb_scrollable>,
+C<fb_scroll>), with Firebird 5.0 or later;
 statement timeouts (C<fb_timeout>, with Firebird 4.0 or later); the catalog
 methods and C<fb_dbi_metadata>; the date formats; the errors with the messages,
 codes and SQLSTATEs of the client library; and the methods
@@ -1326,7 +1407,7 @@ whose protocol the driver speaks, as there is no client library.
 
 =head2 Not supported yet
 
-Events, the services API, scrollable cursors, batches
+Events, the services API, batches
 (C<execute_array> runs the rows one by one), compression, and
 databases that need a key from the client.
 
