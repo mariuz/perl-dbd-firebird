@@ -25,6 +25,10 @@ use constant {
     op_reject            => 4,
     op_disconnect        => 6,
     op_response          => 9,
+    op_que_events        => 48,
+    op_cancel_events     => 49,
+    op_event             => 52,
+    op_connect_request   => 53,
     op_attach            => 19,
     op_create            => 20,
     op_detach            => 21,
@@ -112,7 +116,8 @@ our %TYPES;    # see below: the values of a row
 sub connect {
     my ( $class, %arg ) = @_;
     my $self = bless {
-        host => $arg{host}, in => '', pos => 0, out => '', pending => 0, protocol => 0,
+        host => $arg{host}, timeout => $arg{timeout}, in => '', pos => 0, out => '', pending => 0,
+        protocol => 0,
     }, $class;
     $self->{socket} = _socket( @arg{qw(host port timeout)} );
 
@@ -327,6 +332,8 @@ sub detach {
 
 sub close {
     my ($self) = @_;
+    my $events = delete $self->{events};
+    $events->close if $events;
     my $socket = delete $self->{socket} or return;
     CORE::close($socket);
     return;
@@ -568,6 +575,50 @@ sub batch_execute {
     return ( \@changed, \%errors );
 }
 
+# ---- events: the server sends them on a connection of their own, which is
+# made when they are first needed (and is not encrypted)
+sub events {
+    my ($self) = @_;
+    return $self->{events} if $self->{events};
+    $self->_send( pack 'N4', op_connect_request, 1, $self->{db}, 0 );    # (1: asynchronous)
+    my $r = $self->response;
+
+    # the address of the server's end, as a struct sockaddr: of it the port
+    # only, as the client library takes it (the host may be behind NAT)
+    _fail('the server gave no address for the connection of events') if length $r->{data} < 4;
+    my $port = unpack 'n', substr $r->{data}, 2, 2;
+    return $self->{events}
+        = DBD::FirebirdPP::Wire::Events->new( _socket( $self->{host}, $port, $self->{timeout} ) );
+}
+
+# have the server send an event when one of the events in $block is posted
+# more often than it says; $id is what the event will carry
+sub que_events {
+    my ( $self, $block, $id ) = @_;
+    $self->_send( pack( 'N2', op_que_events, $self->{db} ) . _str($block) . pack 'N3', 0, 0, $id );
+    $self->response;
+    return 1;
+}
+
+sub cancel_events {
+    my ( $self, $id ) = @_;
+    $self->_send( pack 'N3', op_cancel_events, $self->{db}, $id );
+    $self->response;
+    return 1;
+}
+
+# Run $code now, or, in the middle of a request (in a signal handler), when
+# it is over. False if it waits.
+sub when_idle {
+    my ( $self, $code ) = @_;
+    if ( $self->{busy} ) {
+        push @{ $self->{later} }, $code;
+        return 0;
+    }
+    $code->();
+    return 1;
+}
+
 sub set_cursor {
     my ( $self, $stmt, $name ) = @_;
     $self->_send( pack( 'N2', op_set_cursor, $stmt ) . _str("$name\0") . pack 'N', 0 );
@@ -703,7 +754,8 @@ sub put_slice {
 # request would take the rest for its own answer, so the connection is closed.
 for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
     prepare statement_info database_info execute execute_immediate batch_create
-    batch_execute fetch set_cursor read_blob write_blob
+    batch_execute fetch set_cursor read_blob write_blob events que_events cancel_events free
+    detach drop_database
     create_blob open_blob blob_info get_segments put_segment end_blob get_slice put_slice) )
 {
     no strict 'refs';
@@ -714,11 +766,15 @@ for my $name ( qw(ping start_transaction end_transaction prepare_transaction tra
         my ( @result, $error );
         {
             local $@;
-            local $self->{busy} = 1;    # for cancel
+            local $self->{busy} = 1;    # for cancel, and for when_idle
             eval { @result = $list ? &$code : scalar &$code; 1 } and last;
             $error = $@;
         }
         delete $self->{cancel};    # too late for it
+        if ( !$self->{busy} && $self->{later} ) {
+            my @later = @{ delete $self->{later} };
+            $_->() for @later;
+        }
         if ( defined $error ) {
             $self->close unless ref $error && eval { $error->isa('DBD::FirebirdPP::Error') };
             die $error;
@@ -965,6 +1021,82 @@ sub _unexpected {
 sub _fail { my ($text) = @_; die DBD::FirebirdPP::Error->new( arg_interpreted, $text ) }
 
 # ----------------------------------------------------------------------
+
+package DBD::FirebirdPP::Wire::Events;
+
+# the connection that the server sends events on: it only reads, and keeps
+# what it has read until a whole event is there, so that a signal handler can
+# take the events that have come without waiting
+
+use strict;
+use warnings;
+
+sub new {
+    my ( $class, $socket ) = @_;
+    $socket->blocking(0);
+    return bless { socket => $socket, in => '' }, $class;
+}
+
+sub socket { return $_[0]{socket} }
+sub alive  { return $_[0]{socket} ? 1 : 0 }
+
+sub close {
+    my ($self) = @_;
+    my $socket = delete $self->{socket} or return;
+    CORE::close($socket);
+    return;
+}
+
+# read what has come, waiting at most $timeout seconds (undef: until
+# something comes); false if the connection is gone
+sub read {
+    my ( $self, $timeout ) = @_;
+    my $socket = $self->{socket} or return 0;
+    my $in = '';
+    vec( $in, fileno $socket, 1 ) = 1;
+    my $n = select( my $ready = $in, undef, undef, $timeout );
+    return 1 if $n == 0 || ( $n < 0 && $!{EINTR} );
+    while (1) {
+        my $got = sysread $socket, my $data, 65536;
+        if ( !defined $got ) {
+            return 1 if $!{EAGAIN} || $!{EWOULDBLOCK};
+            next if $!{EINTR};
+            $self->close;
+            return 0;
+        }
+        if ( !$got ) {
+            $self->close;
+            return 0;
+        }
+        $self->{in} .= $data;
+    }
+}
+
+# the next whole event of what was read: [ id, block ], or nothing
+sub take {
+    my ($self) = @_;
+    while ( length $self->{in} >= 4 ) {
+        my $op = unpack 'N', $self->{in};
+        if ( $op == DBD::FirebirdPP::Wire::op_dummy() ) {
+            substr $self->{in}, 0, 4, '';
+            next;
+        }
+        if ( $op != DBD::FirebirdPP::Wire::op_event() ) {    # the server has gone
+            $self->{in} = '';
+            $self->close;
+            return;
+        }
+        return if length $self->{in} < 12;
+        my $n    = unpack 'x8 N', $self->{in};
+        my $size = 12 + ( ( $n + 3 ) & ~3 ) + 12;
+        return if length $self->{in} < $size;
+        my $block = substr $self->{in}, 12, $n;
+        my $id = unpack 'N', substr $self->{in}, $size - 4, 4;
+        substr $self->{in}, 0, $size, '';
+        return [ $id, $block ];
+    }
+    return;
+}
 
 package DBD::FirebirdPP::Error;
 

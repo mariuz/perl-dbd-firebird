@@ -22,7 +22,6 @@ use Time::HiRes qw(sleep);
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('events');
 
 my ($dbh, $error_str) = $T->connect_to_database;
 
