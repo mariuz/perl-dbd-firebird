@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.86 [2026-12-22]
  * DBD::FirebirdPP sends the rows of execute_array in batches, to a server of
    Firebird 4.0 or later
 
