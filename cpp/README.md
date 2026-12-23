@@ -1,7 +1,8 @@
 # DBD::FirebirdCpp: a prototype on fb-cpp
 
-The first item of section 10 of the [road map](../ROADMAP.md): attachments,
-transactions, statements and BLOBs through
+The first two items of section 10 of the [road map](../ROADMAP.md):
+attachments, transactions, statements and BLOBs, then what the OO API adds
+(the types of Firebird 4.0, scrollable cursors, batches), through
 [fb-cpp](https://github.com/asfernandes/fb-cpp), a C++20 wrapper of the OO API
 of Firebird. It is measured here against the XS driver (the ISC API) for speed
 and code size.
@@ -34,11 +35,21 @@ well: for a 3.0 client add `FIREBIRD_INCLUDE=/path/to/firebird-5/include`.
   attributes of DBD::Firebird, AutoCommit, commit and rollback, `prepare`,
   `execute` with parameters, `fetch`, `rows`, ChopBlanks, `ib_enable_utf8`, the
   BLOBs (read whole, and written from a parameter).
-- `t/01-basic.t`: 38 tests. They pass on Firebird 3.0, 4.0, 5.0 and 6.0
-  (snapshot), with the client library of the same version.
+- The types of Firebird 4.0: INT128, NUMERIC up to 38 digits, DECFLOAT(16)
+  and (34), TIME and TIMESTAMP WITH TIME ZONE, as text both ways: fb-cpp
+  converts them with the client's own utilities, and the driver has no code
+  for them.
+- Scrollable cursors: `prepare(..., { fb_scrollable => 1 })` and
+  `$sth->func($where, $n, 'fb_scroll')`, as the other drivers.
+- `execute_array` in batches (IBatch) on Firebird 4.0 and later, one row at a
+  time before: the shared code of DBD::Firebird::Common, with the two calls
+  of the driver that it needs.
+- `t/01-basic.t` and `t/02-oo.t`: 74 tests. They pass on Firebird 3.0, 4.0,
+  5.0 and 6.0 (snapshot), with the client library of the same version; each
+  skips what its version does not have.
 
 Not there: the catalog methods, the info and `fb_*` methods, events, services,
-arrays, scrollable cursors, batches, the date formats (dates are ISO 8601).
+arrays, BLOBs in batches, the date formats (dates are ISO 8601).
 
 ## Speed
 
@@ -66,6 +77,15 @@ rounds, in seconds:
 - The packets on the wire are the same for the three drivers: 4 per insert
   (the execute and the row count), 18 for 2000 fetched rows.
 
+The types of Firebird 4.0 come as from the XS driver, except the times with
+a time zone: XS converts them to the session's time zone and formats them
+with `strftime` (the zone is lost), fb-cpp gives the text of Firebird, as
+isql shows it: `12:34:56.7890 Europe/Bucharest`.
+
+`execute_array` of 20000 rows of 5 columns, in batches (best of 5 rounds):
+XS 0.169 s, fb-cpp 0.197 s, FFI 0.415 s; one `execute` for each row takes
+2.9 s.
+
 ## Code size
 
 |                                   | XS (ISC API) | fb-cpp prototype |
@@ -76,8 +96,11 @@ rounds, in seconds:
 | library to build                  | none          | fb-cpp: 10033 lines, built in 8 s |
 | shared object (stripped)          | 204 kB        | 502 kB (fb-cpp linked in, and libstdc++) |
 
-The XS driver does much more, so only the last three rows compare like with
-like. The row of conversions is where fb-cpp saves code: its parameter setters
+| batches and scrollable cursors    | 453 lines of C | 184 lines (147 of C++, 37 of Perl) |
+
+The XS driver does much more, so only the rows below the second compare like
+with like (and the XS batches flush by size and take savepoints, which the
+prototype does not). The row of conversions is where fb-cpp saves code: its parameter setters
 parse text into every type (`setString`), and the types of Firebird 4.0
 (INT128, DECFLOAT, time zones) come as text through it without code of the
 driver's.
@@ -97,3 +120,12 @@ driver's.
   with none.
 - The SQLSTATE: fb-cpp reads only the one the server sends;
   `fb_sqlstate` of the client gives it for every error, as the ISC API does.
+- fb-cpp's `BatchCompletionState::getStatus` copies the status vector of an
+  `IStatus` that it then disposes of: the strings of the error (a table or
+  constraint name) are freed memory. The prototype reads the completion
+  state through `IBatchCompletionState` while the status is there.
+- fb-cpp's `fetchAbsolute` takes an unsigned position, so not one from the
+  end (-1 is the last row); the prototype calls the result set for it.
+- The Perl side could take the batches and `fb_scroll` from
+  DBD::Firebird::Common as they are: a backend on fb-cpp fits the code the
+  drivers share.

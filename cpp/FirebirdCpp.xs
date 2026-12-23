@@ -102,11 +102,8 @@ static void throw_error(pTHX_ long code, const std::string &state, const std::st
 
 /* an error of Firebird as the XS driver gives it: the SQLCODE, its text
    and the lines of the status vector, and the SQLSTATE */
-static void database_error(const DatabaseException &e, long &code, std::string &state, std::string &message)
+static void status_error(const ISC_STATUS *status, long &code, std::string &state, std::string &message)
 {
-    std::vector<ISC_STATUS> v(e.getErrors().begin(), e.getErrors().end());
-    v.push_back(isc_arg_end);
-    const ISC_STATUS *status = v.data();
     char msg[1024];
     message.clear();
     code = isc_sqlcode(status);
@@ -120,13 +117,36 @@ static void database_error(const DatabaseException &e, long &code, std::string &
             message += "\n-";
         message += msg;
     }
-    if (message.empty())
-        message = e.what();
     char st[8] = "";
     fb_sqlstate(st, status);
     state = *st ? st : "HY000";
+}
+
+static void database_error(const DatabaseException &e, long &code, std::string &state, std::string &message)
+{
+    std::vector<ISC_STATUS> v(e.getErrors().begin(), e.getErrors().end());
+    v.push_back(isc_arg_end);
+    status_error(v.data(), code, state, message);
+    if (message.empty())
+        message = e.what();
     if (!code)
         code = e.getErrorCode() ? (long) e.getErrorCode() : -1;
+}
+
+/* an exception of fb-cpp as code, state and message */
+static void exception_error(long &code, std::string &state, std::string &message)
+{
+    try {
+        throw;
+    }
+    catch (const DatabaseException &e) {
+        database_error(e, code, state, message);
+    }
+    catch (const std::exception &e) {
+        code = -1;
+        state = "HY000";
+        message = e.what();
+    }
 }
 
 /* run a call of fb-cpp; its exceptions become Perl errors. (The croak is
@@ -134,16 +154,9 @@ static void database_error(const DatabaseException &e, long &code, std::string &
 #define TRY try {
 #define CATCH                                                                  \
     }                                                                          \
-    catch (const DatabaseException &e)                                         \
+    catch (...)                                                                \
     {                                                                          \
-        database_error(e, code, state, message);                               \
-        failed = true;                                                         \
-    }                                                                          \
-    catch (const std::exception &e)                                            \
-    {                                                                          \
-        code = -1;                                                             \
-        state = "HY000";                                                       \
-        message = e.what();                                                    \
+        exception_error(code, state, message);                                 \
         failed = true;                                                         \
     }                                                                          \
     if (failed)                                                                \
@@ -348,6 +361,154 @@ static SV *column_sv(pTHX_ St *s, Tr *t, unsigned i, const Descriptor &d, bool u
     }
     }
     return newSV(0);
+}
+
+/* the values of a row of parameters, as bytes: read before any call of
+   fb-cpp, so that no Perl call is inside a try */
+typedef std::vector<std::optional<std::string>> Values;
+
+static Values values_of(pTHX_ AV *av, size_t n)
+{
+    Values v(n);
+    for (size_t i = 0; i < n; i++) {
+        SV **svp = av_fetch(av, i, 0);
+        if (svp && SvOK(*svp)) {
+            /* the bytes: UTF-8 for a string of characters */
+            STRLEN len;
+            const char *p = SvPV(*svp, len);
+            v[i] = std::string(p, len);
+        }
+    }
+    return v;
+}
+
+/* the parameters into the statement's input message; fb-cpp converts the
+   text to each type (it throws on a value it cannot convert) */
+static void set_params(St *s, Tr *t, const Values &v)
+{
+    Statement &st = *s->st;
+    const auto &in = st.getInputDescriptors();
+    for (unsigned i = 0; i < in.size(); i++) {
+        if (!v[i]) {
+            st.setNull(i);
+            continue;
+        }
+        switch (in[i].adjustedType) {
+        case DescriptorAdjustedType::BLOB: {
+            Blob blob{*s->att->att, *t->tr};
+            blob.write(std::span<const std::byte>(reinterpret_cast<const std::byte *>(v[i]->data()), v[i]->size()));
+            blob.close();
+            st.setBlobId(i, blob.getId());
+            break;
+        }
+        case DescriptorAdjustedType::BOOLEAN: {
+            const std::string &b = *v[i];
+            st.setBool(i, !(b.empty() || b == "0" || b == "false" || b == "FALSE"));
+            break;
+        }
+        default:
+            st.setString(i, *v[i]);
+        }
+    }
+}
+
+/* the current row as a reference to an array, or the error */
+static SV *row_rv(pTHX_ St *s, Tr *t, bool utf8)
+{
+    DECLARE_ERROR
+    const auto &out = s->st->getOutputDescriptors();
+    AV *av = newAV();
+    av_extend(av, out.size());
+    try {
+        for (unsigned i = 0; i < out.size(); i++)
+            av_push(av, column_sv(aTHX_ s, t, i, out[i], utf8));
+    }
+    catch (...) {
+        exception_error(code, state, message);
+        failed = true;
+    }
+    if (failed) {
+        SvREFCNT_dec((SV *) av);
+        throw_error(aTHX_ code, state, message);
+    }
+    return newRV_noinc((SV *) av);
+}
+
+static bool is_select(Statement &st)
+{
+    return st.getType() == StatementType::SELECT || st.getType() == StatementType::SELECT_FOR_UPDATE;
+}
+
+/* a batch: IBatch directly, for its completion state. (fb-cpp's
+   BatchCompletionState::getStatus copies the status vector of an IStatus
+   that it then disposes of: the strings of the errors are freed.) */
+struct RowResult
+{
+    long count = 0;
+    bool done = false;  /* false: the row is not in the batch (run it alone) */
+    bool failed = false;
+    long code = 0;
+    std::string state, message;
+};
+
+static void run_batch(St *s, Tr *t, const std::vector<Values> &rows, std::vector<RowResult> &result)
+{
+    Statement &st = *s->st;
+    fb::IUtil *util = client().getUtil();
+    impl::StatusWrapper status{client()};
+
+    fb::IXpbBuilder *xpb = util->getXpbBuilder(&status, fb::IXpbBuilder::BATCH, nullptr, 0);
+    xpb->insertInt(&status, fb::IBatch::TAG_MULTIERROR, 1);
+    xpb->insertInt(&status, fb::IBatch::TAG_RECORD_COUNTS, 1);
+    fb::IBatch *batch = st.getStatementHandle()->createBatch(
+        &status, st.getInputMetadata().get(), xpb->getBufferLength(&status), xpb->getBuffer(&status));
+    xpb->dispose();
+
+    std::vector<size_t> added;  /* the rows in the batch, in order */
+    fb::IBatchCompletionState *cs = nullptr;
+    try {
+        for (size_t k = 0; k < rows.size(); k++) {
+            RowResult &r = result[k];
+            try {
+                set_params(s, t, rows[k]);
+            }
+            catch (...) {
+                /* a value that does not convert: the error of this row only */
+                exception_error(r.code, r.state, r.message);
+                r.done = r.failed = true;
+                continue;
+            }
+            batch->add(&status, 1, st.getInputMessage().data());
+            added.push_back(k);
+        }
+        if (!added.empty()) {
+            cs = batch->execute(&status, t->tr->getHandle().get());
+            auto row_status = client().newStatus();
+            for (size_t j = 0; j < added.size(); j++) {
+                RowResult &r = result[added[j]];
+                int state = cs->getState(&status, (unsigned) j);
+                r.done = true;
+                if (state == fb::IBatchCompletionState::EXECUTE_FAILED) {
+                    r.failed = true;
+                    row_status->init();
+                    cs->getStatus(&status, row_status.get(), (unsigned) j);
+                    /* read while the strings of the status are there */
+                    status_error(row_status->getErrors(), r.code, r.state, r.message);
+                }
+                else
+                    r.count = state == fb::IBatchCompletionState::SUCCESS_NO_INFO ? -1 : state;
+            }
+            cs->dispose();
+            cs = nullptr;
+        }
+    }
+    catch (...) {
+        if (cs)
+            cs->dispose();
+        batch->release();
+        throw;
+    }
+    batch->release();
 }
 
 MODULE = DBD::FirebirdCpp    PACKAGE = DBD::FirebirdCpp::API
@@ -637,44 +798,11 @@ execute(self, tr, values)
     DECLARE_ERROR
     St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
     Tr *t = unwrap<Tr>(aTHX_ tr, "DBD::FirebirdCpp::API::Tr");
-    const auto &in = s->st->getInputDescriptors();
-    /* the values as bytes first: no Perl call inside the try */
-    std::vector<std::optional<std::string>> v(in.size());
-    for (unsigned i = 0; i < in.size(); i++) {
-        SV **svp = av_fetch(values, i, 0);
-        if (svp && SvOK(*svp)) {
-            /* the bytes: UTF-8 for a string of characters */
-            STRLEN len;
-            const char *p = SvPV(*svp, len);
-            v[i] = std::string(p, len);
-        }
-    }
+    Values v = values_of(aTHX_ values, s->st->getInputDescriptors().size());
     RETVAL = 0;
     TRY
         Statement &st = *s->st;
-        for (unsigned i = 0; i < in.size(); i++) {
-            if (!v[i]) {
-                st.setNull(i);
-                continue;
-            }
-            switch (in[i].adjustedType) {
-            case DescriptorAdjustedType::BLOB: {
-                Blob blob{*s->att->att, *t->tr};
-                blob.write(std::span<const std::byte>(
-                    reinterpret_cast<const std::byte *>(v[i]->data()), v[i]->size()));
-                blob.close();
-                st.setBlobId(i, blob.getId());
-                break;
-            }
-            case DescriptorAdjustedType::BOOLEAN: {
-                const std::string &b = *v[i];
-                st.setBool(i, !(b.empty() || b == "0" || b == "false" || b == "FALSE"));
-                break;
-            }
-            default:
-                st.setString(i, *v[i]);
-            }
-        }
+        set_params(s, t, v);
         if (st.getOutputDescriptors().empty()
             && st.getType() != StatementType::SELECT && st.getType() != StatementType::SELECT_FOR_UPDATE) {
             /* no output message: so the remote client can defer the execute
@@ -714,28 +842,95 @@ fetch(self, tr, utf8)
     CATCH
     if (!row)
         XSRETURN_UNDEF;
-    const auto &out = s->st->getOutputDescriptors();
-    AV *av = newAV();
-    av_extend(av, out.size());
-    try {
-        for (unsigned i = 0; i < out.size(); i++)
-            av_push(av, column_sv(aTHX_ s, t, i, out[i], utf8 != 0));
+    RETVAL = row_rv(aTHX_ s, t, utf8 != 0);
+  OUTPUT:
+    RETVAL
+
+SV *
+scroll(self, tr, op, n, utf8)
+    SV *self
+    SV *tr
+    int op
+    int n
+    int utf8
+  CODE:
+    /* a scrollable cursor: next 0, prior 1, first 2, last 3, absolute 4,
+       relative 5 (as fb_scroll). fb-cpp's execute has fetched the first
+       row: the cursor is on it, where the program sees it before the first. */
+    DECLARE_ERROR
+    St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
+    Tr *t = unwrap<Tr>(aTHX_ tr, "DBD::FirebirdCpp::API::Tr");
+    bool row = false;
+    TRY
+        Statement &st = *s->st;
+        bool before = s->pending;
+        s->pending = false;
+        switch (op) {
+        case 0: row = before || st.fetchNext(); break;
+        case 1: row = !before && st.fetchPrior(); break;
+        case 2: row = st.fetchFirst(); break;
+        case 3: row = st.fetchLast(); break;
+        case 4: {
+            /* fb-cpp takes no negative position (from the end): the result set itself */
+            auto rs = st.getResultSetHandle();
+            impl::StatusWrapper status{client()};
+            row = rs && rs->fetchAbsolute(&status, n, st.getOutputMessage().data()) == fb::IStatus::RESULT_OK;
+            break;
+        }
+        case 5: row = st.fetchRelative(before ? n - 1 : n); break;
+        default: throw FbCppException("fb_scroll: unknown direction");
+        }
+    CATCH
+    if (!row)
+        XSRETURN_UNDEF;
+    RETVAL = row_rv(aTHX_ s, t, utf8 != 0);
+  OUTPUT:
+    RETVAL
+
+SV *
+batch(self, tr, rows)
+    SV *self
+    SV *tr
+    AV *rows
+  CODE:
+    /* the rows through IBatch: for each, the count of rows it changed, an
+       array [ code, message, state ], or undef: not done, to run alone */
+    DECLARE_ERROR
+    St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
+    Tr *t = unwrap<Tr>(aTHX_ tr, "DBD::FirebirdCpp::API::Tr");
+    size_t np = s->st->getInputDescriptors().size();
+    std::vector<Values> v;
+    std::vector<size_t> index;  /* the rows of the right size */
+    for (SSize_t k = 0; k <= av_len(rows); k++) {
+        SV **svp = av_fetch(rows, k, 0);
+        if (svp && SvROK(*svp) && SvTYPE(SvRV(*svp)) == SVt_PVAV && (size_t) (av_len((AV *) SvRV(*svp)) + 1) == np) {
+            v.push_back(values_of(aTHX_ (AV *) SvRV(*svp), np));
+            index.push_back(k);
+        }
     }
-    catch (const DatabaseException &e) {
-        database_error(e, code, state, message);
-        failed = true;
+    std::vector<RowResult> result(v.size());
+    TRY
+        run_batch(s, t, v, result);
+    CATCH
+    AV *out = newAV();
+    av_fill(out, av_len(rows));
+    for (size_t j = 0; j < index.size(); j++) {
+        const RowResult &r = result[j];
+        SV *sv;
+        if (!r.done)
+            continue;
+        if (r.failed) {
+            AV *e = newAV();
+            av_push(e, newSViv(r.code));
+            av_push(e, newSVpvn(r.message.data(), r.message.size()));
+            av_push(e, newSVpvn(r.state.data(), r.state.size()));
+            sv = newRV_noinc((SV *) e);
+        }
+        else
+            sv = newSViv(r.count);
+        av_store(out, index[j], sv);
     }
-    catch (const std::exception &e) {
-        code = -1;
-        state = "HY000";
-        message = e.what();
-        failed = true;
-    }
-    if (failed) {
-        SvREFCNT_dec((SV *) av);
-        throw_error(aTHX_ code, state, message);
-    }
-    RETVAL = newRV_noinc((SV *) av);
+    RETVAL = newRV_noinc((SV *) out);
   OUTPUT:
     RETVAL
 

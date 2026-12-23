@@ -20,6 +20,8 @@ like( DBD::FirebirdCpp::client_version(), qr/^fb-cpp, Firebird client \d+\.\d+/,
 ok $dbh->ping, 'ping';
 
 my $t = 'FBCPP_T' . $$;
+# a table that a run stopped halfway left (the process ids repeat in a container)
+eval { local $dbh->{RaiseError} = 1; $dbh->do("DROP TABLE $t") };
 $dbh->do("CREATE TABLE $t (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR(40), PRICE NUMERIC(9,2),
     BIG NUMERIC(18,4), R DOUBLE PRECISION, D DATE, TM TIME, TS TIMESTAMP, B BOOLEAN,
     TXT BLOB SUB_TYPE TEXT, BIN BLOB SUB_TYPE BINARY, C CHAR(5))");
