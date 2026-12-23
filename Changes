@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdPP compresses the connection with zlib when fb_config has
+   WireCompression=true
  * DBD::FirebirdPP has the services API (DBD::FirebirdPP->service): backup,
    restore, users, statistics, repair, limbo transactions, trace sessions
  * DBD::FirebirdPP has events: fb_init_event, fb_wait_event, and callbacks

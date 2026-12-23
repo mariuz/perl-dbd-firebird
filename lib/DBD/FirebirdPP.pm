@@ -249,6 +249,7 @@ sub connect {
             timeout            => $p->{timeout},
             dpb                => \@dpb,
             wire_crypt         => $config{wirecrypt},
+            compress           => ( $config{wirecompression} // q{} ) =~ /^(?:true|yes|y|1|on)\z/i ? 1 : 0,
             wire_crypt_plugins => $list->('wirecryptplugin'),
             auth_plugins       => $list->('authclient'),
         );
@@ -1925,9 +1926,16 @@ a user who has only a password for it gets the error of a wrong password.
 
 The connection is encrypted if the server offers it, which is its default, with
 the plugin C<ChaCha64>, C<ChaCha> (Firebird 4.0 and later) or C<Arc4>. The
-attribute C<fb_config> takes the entries C<WireCrypt>, C<WireCryptPlugin> and
-C<AuthClient> of F<firebird.conf>: with C<fb_config =E<gt> 'WireCrypt=Required'>
-the connection fails if it would not be encrypted.
+attribute C<fb_config> takes the entries C<WireCrypt>, C<WireCryptPlugin>,
+C<WireCompression> and C<AuthClient> of F<firebird.conf>: with
+C<fb_config =E<gt> 'WireCrypt=Required'> the connection fails if it would not be
+encrypted.
+
+With C<fb_config =E<gt> 'WireCompression=true'> the connection is compressed
+with zlib (by L<Compress::Raw::Zlib>, which comes with Perl), if the server
+agrees; it is then compressed before it is encrypted. That pays off over a slow
+network, for large rows and BLOBs; on a fast one it costs time. The connection
+of the events is not compressed.
 
 The ciphers in Perl take about half a second for a megabyte. With
 L<CryptX|https://metacpan.org/dist/CryptX> installed they are much faster; it is
@@ -2019,7 +2027,8 @@ whose protocol the driver speaks, as there is no client library.
 
 =head2 Not supported yet
 
-Compression, and databases that need a key from the client.
+Databases that need a key from the client, and the compression of the
+connection to the services manager.
 
 =head1 SEE ALSO
 
