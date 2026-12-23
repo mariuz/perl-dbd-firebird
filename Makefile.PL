@@ -233,7 +233,6 @@ my %MakeParams = (
         ? 'FirebirdEmbedded.pm'
         : 'Firebird.pm',    # finds $VERSION
     C            => ['dbdimp.c'],
-    DIR          => [],    # cpp/ (the fb-cpp prototype) is built on its own
     H => [ 'dbdimp.h', $EMBEDDED ? 'FirebirdEmbedded.h' : 'Firebird.h' ],
     CCFLAGS      => $cflags,
     ( $EMBEDDED ? ( DEFINE => '-DEMBEDDED' ) : () ),
@@ -367,6 +366,10 @@ unless ($EMBEDDED) {
         unlink $mfpl if -e $mfpl;
     }
 }
+
+# the subdirectories: embed/ when it has a Makefile.PL, not cpp/ (the fb-cpp
+# prototype, built on its own)
+$MakeParams{DIR} = [ grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ];
 
 # And last but not least write the Makefile
 WriteMakefile1(%MakeParams);
