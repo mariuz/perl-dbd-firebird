@@ -233,6 +233,7 @@ my %MakeParams = (
         ? 'FirebirdEmbedded.pm'
         : 'Firebird.pm',    # finds $VERSION
     C            => ['dbdimp.c'],
+    DIR          => [],    # cpp/ (the fb-cpp prototype) is built on its own
     H => [ 'dbdimp.h', $EMBEDDED ? 'FirebirdEmbedded.h' : 'Firebird.h' ],
     CCFLAGS      => $cflags,
     ( $EMBEDDED ? ( DEFINE => '-DEMBEDDED' ) : () ),

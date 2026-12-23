@@ -1,5 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * cpp/: a prototype of a driver on fb-cpp, the C++ wrapper of the OO API of
+   Firebird (DBD::FirebirdCpp); it is not built or installed, and its
+   README.md compares its speed and size with the XS driver
  * DBD::FirebirdPP compresses the connection with zlib when fb_config has
    WireCompression=true
  * DBD::FirebirdPP has the services API (DBD::FirebirdPP->service): backup,

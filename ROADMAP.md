@@ -189,8 +189,9 @@ Build the driver on [fb-cpp](https://github.com/asfernandes/fb-cpp), a
 modern C++ wrapper over the Firebird OO API, instead of the legacy ISC API
 (Firebird 3.0+ only):
 
-- [ ] Prototype attach, transactions, statements and BLOBs through fb-cpp
-      in C++ XS and compare speed and code size with the ISC code
+- [x] Prototype attach, transactions, statements and BLOBs through fb-cpp
+      in C++ XS and compare speed and code size with the ISC code: in
+      `cpp/` (not installed); the results are in `cpp/README.md`
 - [ ] Get the OO API features of section 7 (scrollable cursors, IBatch) and
       the newer types (INT128, DECFLOAT, time zones) with less hand-written
       conversion code
