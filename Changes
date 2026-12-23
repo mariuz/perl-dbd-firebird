@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdPP has the services API (DBD::FirebirdPP->service): backup,
+   restore, users, statistics, repair, limbo transactions, trace sessions
  * DBD::FirebirdPP has events: fb_init_event, fb_wait_event, and callbacks
    (fb_register_callback), which run in Perl's own thread by the signal SIGIO
  * Fix memory corruption after a prepare that failed (seen with the client

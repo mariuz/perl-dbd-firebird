@@ -15,8 +15,12 @@ use warnings;
 
 my @dirs = @ARGV or die "Usage: $0 <directories of jrd.h, dsql.h ...>\n";
 
-# the facilities whose messages a server sends (firebird/impl/msg_helper.h)
-my %FACILITY = ( jrd => 0, gfix => 3, dsql => 7, dyn => 8, sqlerr => 13, sqlwarn => 14, gsec => 18 );
+# the facilities whose messages a server sends (firebird/impl/msg_helper.h),
+# also those of the services: gbak, gstat, fbsvcmgr, utl, nbackup, fbtracemgr
+my %FACILITY = (
+    jrd => 0, gfix => 3, dsql => 7, dyn => 8, gbak => 12, sqlerr => 13, sqlwarn => 14, gsec => 18,
+    gstat => 21, fbsvcmgr => 22, utl => 23, nbackup => 24, fbtracemgr => 25,
+);
 
 my %row;
 for my $dir (@dirs) {

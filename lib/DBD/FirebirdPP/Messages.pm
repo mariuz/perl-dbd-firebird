@@ -1244,6 +1244,7 @@ __DATA__
 336003116|-104|42000|Named and positional parameters cannot be mixed
 336003117|-804|HY004|Cannot determine the data type of parameter @1
 336003118|-104|42000|Named parameter @1 cannot be used more than once as CALL output argument or also as input
+336003119|-104|42000|Unreachable WHEN @1 clause specified after unconditional WHEN @1 clause in MERGE
 336068609|||ODS version not supported by DYN
 336068610|||unsupported DYN verb
 336068611|||STORE RDB$FIELD_DIMENSIONS failed
@@ -1572,6 +1573,446 @@ __DATA__
 336068942|-901|42000|Cannot set tablespace for temporary index @1
 336068943|-901|42000|Tablespace @1 already exists
 336068944|-901|42000|Cannot ALTER or DROP system tablespace @1
+336330752|||could not locate appropriate error message
+336330753|-901|00000|found unknown switch
+336330754|-901|00000|page size parameter missing
+336330755|-901|00000|Page size specified (@1) greater than limit (32768 bytes)
+336330756|-901|00000|redirect location for output is not specified
+336330757|-901|00000|conflicting switches for backup/restore
+336330758|-901|00000|device type @1 not known
+336330759|-901|00000|protection is not there yet
+336330760|-901|00000|page size is allowed only on restore or create
+336330761|-901|00000|multiple sources or destinations specified
+336330762|-901|00000|requires both input and output filenames
+336330763|-901|00000|input and output have the same name.  Disallowed.
+336330764|-901|00000|expected page size, encountered "@1"
+336330765|-901|00000|REPLACE specified, but the first file @1 is a database
+336330766|-901|00000|database @1 already exists.  To replace it, use the -REP switch
+336330767|-901|00000|device type not specified
+336330768|||cannot create APOLLO tape descriptor file @1
+336330769|||cannot set APOLLO tape descriptor attribute for @1
+336330770|||cannot create APOLLO cartridge descriptor file @1
+336330771|||cannot close APOLLO tape descriptor file @1
+336330772|-901|00000|gds_$blob_info failed
+336330773|-901|00000|do not understand BLOB INFO item @1
+336330774|-901|00000|gds_$get_segment failed
+336330775|-901|00000|gds_$close_blob failed
+336330776|-901|00000|gds_$open_blob failed
+336330777|-901|00000|Failed in put_blr_gen_id
+336330778|-901|00000|data type @1 not understood
+336330779|-901|00000|gds_$compile_request failed
+336330780|-901|00000|gds_$start_request failed
+336330781|-901|00000|gds_$receive failed
+336330782|-901|00000|gds_$release_request failed
+336330783|-901|00000|gds_$database_info failed
+336330784|-901|00000|Expected database description record
+336330785|-901|00000|failed to create database @1
+336330786|-901|00000|RESTORE: decompression length error
+336330787|-901|00000|cannot find table @1
+336330788|-901|00000|Cannot find column for BLOB
+336330789|-901|00000|gds_$create_blob failed
+336330790|-901|00000|gds_$put_segment failed
+336330791|-901|00000|expected record length
+336330792|-901|00000|wrong length record, expected @1 encountered @2
+336330793|-901|00000|expected data attribute
+336330794|-901|00000|Failed in store_blr_gen_id
+336330795|-901|00000|do not recognize record type @1
+336330796|-901|00000|Expected backup version 1..10.  Found @1
+336330797|-901|00000|expected backup description record
+336330798|-901|00000|string truncated
+336330799|-901|00000|warning -- record could not be restored
+336330800|-901|00000|gds_$send failed
+336330801|-901|00000|no table name for data
+336330802|-901|00000|unexpected end of file on backup file
+336330803|-901|00000|database format @1 is too old to restore to
+336330804|-901|00000|array dimension for column @1 is invalid
+336330805|||expected array version number @1 but instead found @2
+336330806|||expected array dimension @1 but instead found @2
+336330807|-901|00000|Expected XDR record length
+336330808|||Unexpected I/O error while @1 backup file
+336330809|||adding file @1, starting at page @2
+336330810|||array
+336330811|||backup
+336330812|||    @1B(ACKUP_DATABASE)    backup database to file
+336330813|||		backup file is compressed
+336330814|||    @1D(EVICE)             backup file device type on APOLLO (CT or MT)
+336330815|||    @1M(ETA_DATA)          backup or restore metadata only
+336330816|||blob
+336330817|-901|00000|cannot open backup file @1
+336330818|-901|00000|cannot open status and error output file @1
+336330819|||closing file, committing, and finishing
+336330820|||committing metadata
+336330821|||commit failed on table @1
+336330822|||committing secondary files
+336330823|||creating index @1
+336330824|||committing data for table @1
+336330825|||    @1C(REATE_DATABASE)    create database from backup file (restore)
+336330826|||created database @1, page_size @2 bytes
+336330827|||creating file @1
+336330828|||creating indexes
+336330829|||database @1 has a page size of @2 bytes.
+336330830|||    @1I(NACTIVE)           deactivate indexes during restore
+336330831|||do not understand BLOB INFO item @1
+336330832|||do not recognize @1 attribute @2 -- continuing
+336330833|||error accessing BLOB column @1 -- continuing
+336330834|||Exiting before completion due to errors
+336330835|||Exiting before completion due to errors
+336330836|||column
+336330837|||file
+336330838|||file length
+336330839|||filter
+336330840|||finishing, closing, and going home
+336330841|||function
+336330842|||function argument
+336330843|||gbak version @1
+336330844|||domain
+336330845|||index
+336330846|||trigger @1 is invalid
+336330847|||legal switches are:
+336330848|||length given for initial file (@1) is less than minimum (@2)
+336330849|||    @1E(XPAND)             no data compression
+336330850|||    @1L(IMBO)              ignore transactions in limbo
+336330851|||    @1O(NE_AT_A_TIME)      restore one table at a time
+336330852|||opened file @1
+336330853|||    @1P(AGE_SIZE)          override default page size
+336330854|||page size
+336330855|||page size specified (@1 bytes) rounded up to @2 bytes
+336330856|||    @1Z                    print version number
+336330857|||privilege
+336330858|||     @1 records ignored
+336330859|||   @1 records restored
+336330860|||@1 records written
+336330861|||    @1Y  <path>            redirect/suppress status message output
+336330862|||Reducing the database page size from @1 bytes to @2 bytes
+336330863|||table
+336330864|||    @1REP(LACE_DATABASE)   replace database from backup file (restore)
+336330865|||    @1V(ERIFY)             report each action taken
+336330866|||restore failed for record in table @1
+336330867|||    restoring column @1
+336330868|||    restoring file @1
+336330869|||    restoring filter @1
+336330870|||restoring function @1
+336330871|||    restoring argument for function @1
+336330872|||     restoring gen id value of: @1
+336330873|||restoring domain @1
+336330874|||    restoring index @1
+336330875|||    restoring privilege for user @1
+336330876|||restoring data for table @1
+336330877|||restoring security class @1
+336330878|||    restoring trigger @1
+336330879|||    restoring trigger message for @1
+336330880|||    restoring type @1 for column @2
+336330881|||started transaction
+336330882|||starting transaction
+336330883|||security class
+336330884|||switches can be abbreviated to the unparenthesized characters
+336330885|||transportable backup -- data in XDR format
+336330886|||trigger
+336330887|||trigger message
+336330888|||trigger type
+336330889|||unknown switch "@1"
+336330890|||validation error on column in table @1
+336330891|||    Version(s) for database "@1"
+336330892|||view
+336330893|||    writing argument for function @1
+336330894|||    writing data for table @1
+336330895|||     writing gen id of: @1
+336330896|||         writing column @1
+336330897|||    writing filter @1
+336330898|||writing filters
+336330899|||    writing function @1
+336330900|||writing functions
+336330901|||    writing domain @1
+336330902|||writing domains
+336330903|||    writing index @1
+336330904|||    writing privilege for user @1
+336330905|||    writing table @1
+336330906|||writing tables
+336330907|||    writing security class @1
+336330908|||    writing trigger @1
+336330909|||    writing trigger message for @1
+336330910|||writing trigger messages
+336330911|||writing triggers
+336330912|||    writing type @1 for column @2
+336330913|||writing types
+336330914|||writing shadow files
+336330915|||    writing shadow file @1
+336330916|||writing id generators
+336330917|||    writing generator @1 value @2
+336330918|||readied database @1 for backup
+336330919|||restoring table @1
+336330920|||type
+336330921|||gbak:
+336330922|||committing metadata for table @1
+336330923|||error committing metadata for table @1
+336330924|||    @1K(ILL)               restore without creating shadows
+336330925|||cannot commit index @1
+336330926|||cannot commit files
+336330927|||    @1T(RANSPORTABLE)      transportable backup -- data in XDR format
+336330928|||closing file, committing, and finishing. @1 bytes written
+336330929|||    @1G(ARBAGE_COLLECT)    inhibit garbage collection
+336330930|||    @1IG(NORE)             ignore bad checksums
+336330931|||	column @1 used in index @2 seems to have vanished
+336330932|||index @1 omitted because @2 of the expected @3 keys were found
+336330933|||    @1FA(CTOR)             blocking factor
+336330934|-901|00000|blocking factor parameter missing
+336330935|-901|00000|expected blocking factor, encountered "@1"
+336330936|-901|00000|a blocking factor may not be used in conjunction with device CT
+336330937|||restoring generator @1 value: @2
+336330938|||    @1OL(D_DESCRIPTIONS)   save old style metadata descriptions
+336330939|||    @1N(O_VALIDITY)        do not restore database validity conditions
+336330940|-901|00000|user name parameter missing
+336330941|-901|00000|password parameter missing
+336330942|||    @1PAS(SWORD)           Firebird password
+336330943|||    @1USER                 Firebird user name
+336330944|||writing stored procedures
+336330945|||writing stored procedure @1
+336330946|||writing parameter @1 for stored procedure
+336330947|||restoring stored procedure @1
+336330948|||    restoring parameter @1 for stored procedure
+336330949|||writing exceptions
+336330950|||writing exception @1
+336330951|||restoring exception @1
+336330952|-901|00000| missing parameter for the number of bytes to be skipped
+336330953|-901|00000|expected number of bytes to be skipped, encountered "@1"
+336330954|||adjusting an invalid decompression length from @1 to @2
+336330955|||skipped @1 bytes after reading a bad attribute @2
+336330956|||    @1S(KIP_BAD_DATA)      skip number of bytes after reading bad data
+336330957|||skipped @1 bytes looking for next valid attribute, encountered attribute @2
+336330958|||writing table constraints
+336330959|||writing constraint @1
+336330960|||table constraint
+336330961|||writing referential constraints
+336330962|||writing check constraints
+336330963|||writing character sets
+336330964|||writing collations
+336330965|-901|00000|character set
+336330966|||writing character set @1
+336330967|-901|00000|collation
+336330968|||writing collation @1
+336330972|-901|00000|Unexpected I/O error while reading from backup file
+336330973|-901|00000|Unexpected I/O error while writing to backup file
+336330974|||  Could not open file name "@1"
+336330975|||  Could not write to file "@1"
+336330976|||  Could not read from file "@1"
+336330977|||Done with volume #@1, "@2"
+336330978|||	Press return to reopen that file, or type a new 	name followed by return to open a different file.
+336330979|||Type a file name to open and hit return
+336330980|||  Name: 
+336330981|||  ERROR: Backup incomplete
+336330982|||Expected backup start time @1, found @2
+336330983|||Expected backup database @1, found @2
+336330984|||Expected volume number @1, found volume @2
+336330985|-901|00000|could not drop database @1 (no privilege or database might be in use)
+336330986|||Skipped bad security class entry: @1
+336330987|||Unknown V3 SUB_TYPE: @1 in FIELD: @2.
+336330988|||Converted V3 sub_type: @1 to character_set_id: @2 and collate_id: @3.
+336330989|||Converted V3 scale: @1 to character_set_id: @2 and callate_id: @3.
+336330990|-901|00000|System memory exhausted
+336330991|||    @1NT                   Non-Transportable backup file format
+336330992|||Index "@1" failed to activate because:
+336330993|||  The unique index has duplicate values or NULLs.
+336330994|||  Delete or Update duplicate values or NULLs, and activate index with
+336330995|||  ALTER INDEX "@1" ACTIVE;
+336330996|||  Not enough disk space to create the sort file for an index.
+336330997|||  Set the TMP environment variable to a directory on a filesystem that does have enough space, and activate index with
+336330998|||Database is not online due to failure to activate one or more indices.
+336330999|||Run gfix -online to bring database online without active indices.
+336331000|||writing SQL roles
+336331001|||    writing SQL role: @1
+336331002|-901|00000|SQL role
+336331003|||    restoring SQL role: @1
+336331004|||    @1RO(LE)               Firebird SQL role
+336331005|-901|00000|SQL role parameter missing
+336331006|||    @1CO(NVERT)            backup external files as tables
+336331007|||gbak: WARNING:
+336331008|||gbak: ERROR:
+336331009|||    @1BU(FFERS)            override page buffers default
+336331010|-901|00000|page buffers parameter missing
+336331011|-901|00000|expected page buffers, encountered "@1"
+336331012|-901|00000|page buffers is allowed only on restore or create
+336331013|||Starting with volume #@1, "@2"
+336331014|-901|00000|size specification either missing or incorrect for file @1
+336331015|-901|00000|file @1 out of sequence
+336331016|-901|00000|can't join -- one of the files missing
+336331017|-901|00000| standard input is not supported when using join operation
+336331018|-901|00000|standard output is not supported when using split operation or in verbose mode
+336331019|-901|00000|backup file @1 might be corrupt
+336331020|-901|00000|database file specification missing
+336331021|-901|00000|can't write a header record to file @1
+336331022|-901|00000|free disk space exhausted
+336331023|-901|00000|file size given (@1) is less than minimum allowed (@2)
+336331024|||Warning -- free disk space exhausted for file @1, the rest of the bytes (@2) will be written to file @3
+336331025|-901|00000|service name parameter missing
+336331026|-901|00000|Cannot restore over current database, must be SYSDBA or owner of the existing database.
+336331028|||    @1USE_(ALL_SPACE)      do not reserve space for record versions
+336331029|||    @1SE(RVICE)            use services manager
+336331030|||    @1MO(DE) <access>      "read_only" or "read_write" access
+336331031|-901|00000|"read_only" or "read_write" required
+336331032|||setting database to read-only access
+336331033|-901|00000|just data ignore all constraints etc.
+336331034|-901|00000|restoring data only ignoring foreign key, unique, not null & other constraints
+336331035|||closing file, committing, and finishing. @1 bytes written
+336331036|||    @1R(ECREATE_DATABASE) [O(VERWRITE)] create (or replace if OVERWRITE used)\n				database from backup file (restore)
+336331037|||    activating and creating deferred index @1
+336331038|||check constraint
+336331039|||exception
+336331040|||array dimensions
+336331041|||generator
+336331042|||procedure
+336331043|||procedure parameter
+336331044|||referential constraint
+336331045|||type (in RDB$TYPES)
+336331046|||    @1NOD(BTRIGGERS)       do not run database triggers
+336331047|||    @1TRU(STED)            use trusted authentication
+336331048|||writing names mapping
+336331049|||    writing map for @1
+336331050|||    restoring map for @1
+336331051|||name mapping
+336331052|||cannot restore arbitrary mapping
+336331053|||restoring names mapping
+336331054|||    @1FIX_FSS_D(ATA)       fix malformed UNICODE_FSS data
+336331055|||    @1FIX_FSS_M(ETADATA)   fix malformed UNICODE_FSS metadata
+336331056|||Character set parameter missing
+336331057|||Character set @1 not found
+336331058|||    @1FE(TCH_PASSWORD)     fetch password from file
+336331059|||too many passwords provided
+336331060|||could not open password file @1, errno @2
+336331061|||could not read password file @1, errno @2
+336331062|||empty password file @1
+336331063|||Attribute @1 was already processed for exception @2
+336331064|||Skipping attribute @1 because the message already exists for exception @2
+336331065|||Trying to recover from unexpected attribute @1 due to wrong message length for exception @2
+336331066|||Attribute not specified for storing text bigger than 255 bytes
+336331067|||Unable to store text bigger than 65536 bytes
+336331068|||Failed while adjusting the security class name
+336331069|||Usage:
+336331070|||     gbak -b <db set> <backup set> [backup options] [general options]
+336331071|||     gbak -c <backup set> <db set> [restore options] [general options]
+336331072|||     <db set> = <database> | <db1 size1>...<dbN> (size in db pages)
+336331073|||     <backup set> = <backup> | <bk1 size1>...<bkN> (size in bytes = n[K|M|G])
+336331074|||     -recreate overwrite and -replace can be used instead of -c
+336331075|||backup options are:
+336331076|||restore options are:
+336331077|||general options are:
+336331078|-901|00000|verbose interval value parameter missing
+336331079|-901|00000|verbose interval value cannot be smaller than @1
+336331080|||    @1VERBI(NT) <n>        verbose information with explicit interval
+336331081|-901|00000|verify (verbose) and verbint options are mutually exclusive
+336331082|-901|00000|option -@1 is allowed only on restore or create
+336331083|-901|00000|option -@1 is allowed only on backup
+336331084|-901|00000|options -@1 and -@2 are mutually exclusive
+336331085|-901|00000|parameter for option -@1 was already specified with value "@2"
+336331086|-901|00000|option -@1 was already specified
+336331087|||writing package @1
+336331088|||writing packages
+336331089|||restoring package @1
+336331090|||package
+336331091|-901|00000|dependency depth greater than @1 for view @2
+336331092|-901|00000|value greater than @1 when calculating length of rdb$db_key for view @2
+336331093|-901|00000|Invalid metadata detected. Use -FIX_FSS_METADATA option.
+336331094|-901|00000|Invalid data detected. Use -FIX_FSS_DATA option.
+336331095|||text for attribute @1 is too large in @2, truncating to @3 bytes
+336331096|-901|00000|Expected backup version @2..@3.  Found @1
+336331097|||    writing view @1
+336331098|||    table @1 is a view
+336331099|||writing security classes
+336331100|-901|00000|database format @1 is too old to backup
+336331101|||backup version is @1
+336331102|||adjusting system generators
+336331103|||Error closing database, but backup file is OK
+336331104|||database
+336331105|||required mapping attributes are missing in backup file
+336331106|||missing regular expression to skip tables
+336331107|||    @1SKIP_D(ATA)          skip data for table
+336331108|||regular expression to skip tables was already set
+336331109|||adjusting views dbkey length
+336331110|||updating ownership of packages, procedures and tables
+336331111|||adding missing privileges
+336331112|||adjusting the ONLINE and FORCED WRITES flags
+336331113|||    @1ST(ATISTICS) TDRW    show statistics:
+336331114|||        T                 time from start
+336331115|||        D                 delta time
+336331116|||        R                 page reads
+336331117|||        W                 page writes
+336331118|||statistics parameter missing
+336331119|||wrong char "@1" at statistics parameter
+336331120|||too many chars at statistics parameter
+336331121|||total statistics
+336331122|||could not append BLOB data to batch
+336331123|||could not start batch when restoring table @1, trying old way
+336331124|||    @1KEYNAME              name of a key to be used for encryption
+336331125|||    @1CRYPT                crypt plugin name
+336331126|||    @1ZIP                  backup file is in zip compressed format
+336331127|||Keyname parameter missing
+336331128|||Key holder parameter missing but backup file is encrypted
+336331129|||CryptPlugin parameter missing
+336331130|||Unknown crypt plugin name - use -CRYPT switch
+336331131|||Inflate error @1
+336331132|||Deflate error @1
+336331133|||Key holder parameter missing
+336331134|||    @1KEYHOLDER            name of a key holder plugin
+336331135|||Decompression stream init error @1
+336331136|||Compression stream init error @1
+336331137|||Invalid reply from getInfo() when waiting for DB encryption
+336331138|||Problems with just created database encryption
+336331139|||Skipped trigger @1 on system table @2
+336331140|||    @1INCLUDE(_DATA)       backup data of table(s)
+336331141|||missing regular expression to include tables
+336331142|||regular expression to include tables was already set
+336331143|||writing database create grants
+336331144|||    database create grant for @1
+336331145|||    restoring database create grant for @1
+336331146|||restoring database create grants
+336331147|||database create grant
+336331148|||writing publications
+336331149|||    writing publication @1
+336331150|||    writing publication for table @1
+336331151|||restoring publication @1
+336331152|||publication
+336331153|||restoring publication for table @1
+336331154|||publication for table
+336331155|||    @1REPLICA <mode>      "none", "read_only" or "read_write" replica mode
+336331156|||"none", "read_only" or "read_write" required
+336331157|||could not access batch parameters
+336331158|||    @1PAR(ALLEL)           parallel workers
+336331159|||parallel workers parameter missing
+336331160|||expected parallel workers, encountered "@1"
+336331161|||    @1D(IRECT_IO)          direct IO for backup file(s)
+336331162|||use up to @1 parallel workers
+336331163|||writing schema @1
+336331164|||writing schemas
+336331165|||restoring schema @1
+336331166|||schema
+336331167|||    @1SKIP_SCHEMA_D(ATA)    skip data for schema
+336331168|||    @1INCLUDE_SCHEMA_D(ATA) backup data of schema(s)
+336331169|||missing regular expression to skip schemas
+336331170|||missing regular expression to include schemas
+336331171|||regular expression to skip schemas was already set
+336331172|||regular expression to include schemas was already set
+336331173|||migrating @1 plugin objects to schema @2
+336331174|||error migrating @1 plugin objects to schema @2. Plugin objects will be in inconsistent state:
+336331175|-901|00000|writing constants
+336331176|-901|00000|writing constant %s
+336331177|-901|00000|constant (in RDB$CONSTANTS)
+336331178|-901|00000|restoring constant %s
+336331179|||skipping data for table @1
+336331180|-901|00000|invalid column @1 in table @2: @3
+336331181|-901|00000|invalid record length for table @1
+336331182|-901|00000|FAST_PATH requires the -service option
+336331183|||    @1FAST(_PATH)          fast-path data transfer (requires -service)
+336331184|-901|00000|cannot obtain transaction snapshot number for FAST_PATH backup
+336331185|||writing tablespaces
+336331186|||writing tablespace @1
+336331187|||restoring tablespace @1
+336331188|||tablespace
+336331189|||    @1TS_MAP(PING_FILE) <mapping file>         mapping file for tablespaces
+336331190|||path to tablespace @1 is not specified (original path: "@2")
+336331191|||    @1TS_ORIG(INAL_PATHS)        restore tablespaces to their original paths
+336331192|||    @1TS <tablespace> <path>     set a path for a tablespace
+336331193|||parameter for option -@1 is missing
+336331194|||cannot open mapping file "@1"
+336331195|||Relation @1 was unexpectedly dropped and will be skipped
 336396289|||Firebird error
 336396362|||Rollback not performed
 336396364|||Connection error
@@ -1979,3 +2420,269 @@ __DATA__
 336724070|||-admin {yes|no}
 336724071|||invalid parameter for -ADMIN, only YES or NO is accepted
 336724072|||not enough privileges to complete operation
+336920577|-901|00000|found unknown switch
+336920578|-901|00000|please retry, giving a database name
+336920579|-901|00000|Wrong ODS version, expected @1, encountered @2
+336920580|-901|00000|Unexpected end of database file.
+336920581|||gstat version @1
+336920582||| Database "@1"
+336920583|||  Database file sequence:
+336920584|||File @1 continues as file @2
+336920585|||File @1 is the @2 file
+336920586||| Analyzing database pages ...
+336920587|||    Primary pointer page: @1, Index root page: @2
+336920588|||    Data pages: @1, data page slots: @2, average fill: @3
+336920589|||    Fill distribution:
+336920590|||    Index @1 (@2)
+336920591|||	Depth: @1, leaf buckets: @2, nodes: @3
+336920592|||	Average data length: @1, total dup: @2, max dup: @3
+336920593|||	Fill distribution:
+336920594|||    Expected data on page @1
+336920595|||    Expected b-tree bucket on page @1 from @2
+336920596|||unknown switch "@1"
+336920597|||Available switches:
+336920598|||    -a      analyze data and index pages
+336920599|||    -d      analyze data pages
+336920600|||    -h      analyze header page ONLY
+336920601|||    -i      analyze index leaf pages
+336920602|||    -l      analyze log page
+336920603|||    -s      analyze system relations in addition to user tables
+336920604|||    -z      display version number
+336920605|-901|00000|Can't open database file @1
+336920606|-901|00000|Can't read a database page
+336920607|-901|00000|System memory exhausted
+336920608|||    -u      username
+336920609|||    -p      password
+336920610|||    -r      analyze average record and version length
+336920611|||    -t      tablename <tablename2...> (case sensitive)
+336920612|||    -tr     use trusted authentication
+336920613|||    -fetch  fetch password from file
+336920614|||option -h is incompatible with options -a, -d, -i, -r, -s and -t
+336920615|||usage:   gstat [options] <database> or gstat <database> [options]
+336920616|||database name was already specified
+336920617|||option -t needs a table name
+336920618|||option -t got a too long table name @1
+336920619|||option -t accepts several table names only if used after <database>
+336920620|||table "@1" not found
+336920621|||use gstat -? to get help
+336920622|||    Primary pages: @1, secondary pages: @2, swept pages: @3
+336920623|||    Big record pages: @1
+336920624|||    Blobs: @1, total length: @2, blob pages: @3
+336920625|||        Level 0: @1, Level 1: @2, Level 2: @3
+336920626|||option -e is incompatible with options -a, -d, -h, -i, -r, -s and -t
+336920627|||    -e      analyze database encryption
+336920628|||Data pages: total @1, encrypted @2, non-crypted @3
+336920629|||Index pages: total @1, encrypted @2, non-crypted @3
+336920630|||Blob pages: total @1, encrypted @2, non-crypted @3
+336920631|||no encrypted database support, only -e and -h can be used
+336920632|||    Empty pages: @1, full pages: @2
+336920633|||    -role   SQL role name
+336920634|||Other pages: total @1, ENCRYPTED @2 (DB problem!), non-crypted @3
+336920635|||Gstat execution time @1
+336920636|||Gstat completion time @1
+336920637|||    Expected page inventory page @1
+336920638|||Generator pages: total @1, encrypted @2, non-crypted @3
+336920639|||    Table size: @1 bytes
+336920640|||        Level @1: @2, total length: @3, blob pages: @4
+336920641|||    -sch    schemaname <schemaname2...> (case sensitive)
+336920642|||option -sch needs a schema name
+336920643|||option -sch got a too long schema name @1
+336920644|||    -ts     tablespacename <tablespacename2...> (case sensitive)
+336920645|||option -ts accepts several tablespace names only if used after <database>
+336920646|||tablespace @1 not found
+336920647|||option -ts got a too long tablespace name @1
+336920648|||found ambiguity between the object name and the database name for option -@1
+336986113|-901|00000|Wrong value for access mode
+336986114|-901|00000|Wrong value for write mode
+336986115|-901|00000|Wrong value for reserve space
+336986116|-901|00000|Unknown tag (@1) in info_svr_db_info block after isc_svc_query()
+336986117|-901|00000|Unknown tag (@1) in isc_svc_query() results
+336986118|-901|00000|Unknown switch "@1"
+336986119|||Service Manager Version
+336986120|||Server version
+336986121|||Server implementation
+336986122|||Path to firebird.msg
+336986123|||Server root
+336986124|||Path to lock files
+336986125|||Security database
+336986126|||Databases
+336986127|||   Database in use
+336986128|||   Number of attachments
+336986129|||   Number of databases
+336986130|||Information truncated
+336986131|||Usage: fbsvcmgr manager-name switches...
+336986132|||Manager-name should be service_mgr, may be prefixed with host name
+336986133|||according to common rules (host:service_mgr, \\host\service_mgr).
+336986134|||Switches exactly match SPB tags, used in abbreviated form.
+336986135|||Remove isc_, spb_ and svc_ parts of tag and you will get the switch.
+336986136|||For example: isc_action_svc_backup is specified as action_backup,
+336986137|||             isc_spb_dbname => dbname,
+336986138|||             isc_info_svc_implementation => info_implementation,
+336986139|||             isc_spb_prp_db_online => prp_db_online and so on.
+336986140|||You may specify single action or multiple info items when calling fbsvcmgr once.
+336986141|||Full command line samples:
+336986142|||fbsvcmgr service_mgr user sysdba password masterkey action_db_stats dbname employee sts_hdr_pages
+336986143|||  (will list header info in database employee on local machine)
+336986144|||fbsvcmgr yourserver:service_mgr user sysdba password masterkey info_server_version info_svr_db_info
+336986145|||  (will show firebird version and databases usage on yourserver)
+336986146|||Transaction in limbo
+336986147|||Multidatabase transaction in limbo
+336986148|||Host Site
+336986149|||Transaction
+336986150|||has been prepared
+336986151|||has been committed
+336986152|||has been rolled back
+336986153|||is not available
+336986154|||Remote Site
+336986155|||Database Path
+336986156|||Automated recovery would commit this transaction
+336986157|||Automated recovery would rollback this transaction
+336986158|||No idea should it be commited or rolled back
+336986159|-901|00000|Wrong value for shutdown mode
+336986160|-901|00000|could not open file @1
+336986161|-901|00000|could not read file @1
+336986162|-901|00000|empty file @1
+336986163|||Firebird Services Manager version @1
+336986164|-901|00000|Invalid or missing parameter for switch @1
+336986165|||To get full list of known services run with -? switch
+336986166|||Attaching to services manager:
+336986167|||Information requests:
+336986168|||Actions:
+336986169|||Server capabilities:
+336986170|-901|00000|Unknown tag (@1) in isc_info_svc_limbo_trans block after isc_svc_query()
+336986171|-901|00000|Unknown tag (@1) in isc_spb_tra_state block after isc_svc_query()
+336986172|-901|00000|Unknown tag (@1) in isc_spb_tra_advise block after isc_svc_query()
+336986173|-901|00000|Wrong value for replica mode
+337051649|-901|00000|Switches trusted_user and trusted_role are not supported from command line
+337117185|||ERROR: 
+337117186|||Physical Backup Manager    Copyright (C) 2004 Firebird development team
+337117187|||  Original idea is of Sean Leyne <sean@@broadviewsoftware.com>
+337117188|||  Designed and implemented by Nickolay Samofatov <skidder@@bssys.com>
+337117189|||  This work was funded through a grant from BroadView Software, Inc.\n
+337117190|||Usage: nbackup <options>
+337117191|||exclusive options are:
+337117192|||  -L(OCK) <database>                     Lock database for filesystem copy
+337117193|||  -UN(LOCK) <database>                   Unlock previously locked database
+337117194|||  -F(IXUP) <database>                    Fixup database after filesystem copy
+337117195|||  -B(ACKUP) <level>|<GUID> <db> [<file>] Create incremental backup
+337117196|||  -R(ESTORE) <db> [<file0> [<file1>...]] Restore incremental backup
+337117197|||  -U(SER) <user>                         User name
+337117198|||  -P(ASSWORD) <password>                 Password
+337117199|||  -FETCH_PASSWORD <file>                 Fetch password from file
+337117200|||  -NOD(BTRIGGERS)                        Do not run database triggers
+337117201|||  -S(IZE)                                Print database size in pages after lock
+337117202|||  -Z                                     Print program version
+337117203|||Notes:
+337117204|||  <database> may specify database alias.
+337117205|||  Incremental backups of multi-file databases are not supported yet.
+337117206|||  "stdout" may be used as a value of <filename> for -B option.
+337117207|||PROBLEM ON "@1".
+337117208|||general options are:
+337117209|||switches can be abbreviated to the unparenthesized characters
+337117210|||  Option -S(IZE) only is valid together with -L(OCK).
+337117211|||  For historical reasons, -N is equivalent to -UN(LOCK)
+337117212|||  and -T is equivalent to -NOD(BTRIGGERS).
+337117213|-901|00000|Missing parameter for switch @1
+337117214|-901|00000|Only one of -LOCK, -UNLOCK, -FIXUP, -BACKUP or -RESTORE should be specified
+337117215|-901|00000|Unrecognized parameter @1
+337117216|-901|00000|Unknown switch @1
+337117217|-901|00000|Fetch password can't be used in service mode
+337117218|-901|00000|Error working with password file "@1"
+337117219|-901|00000|Switch -SIZE can be used only with -LOCK
+337117220|-901|00000|None of -LOCK, -UNLOCK, -FIXUP, -BACKUP or -RESTORE specified
+337117221|||Failure: 
+337117222|||Enter name of the backup file of level @1 ("." - do not restore further):
+337117223|-901|00000|IO error reading file: @1
+337117224|-901|00000|IO error writing file: @1
+337117225|-901|00000|IO error seeking file: @1
+337117226|-901|00000|Error opening database file: @1
+337117227|-901|00000|Error in posix_fadvise(@1) for database @2
+337117228|-901|00000|Error creating database file: @1
+337117229|-901|00000|Error opening backup file: @1
+337117230|-901|00000|Error creating backup file: @1
+337117231|-901|00000|Unexpected end of database file @1
+337117232|-901|00000|Database @1 is not in state (@2) to be safely fixed up
+337117233|-901|00000|Database error
+337117234|-901|00000|Username or password is too long
+337117235|-901|00000|Cannot find record for database "@1" backup level @2 in the backup history
+337117236|-901|00000|Internal error. History query returned null SCN or GUID
+337117237|-901|00000|Unexpected end of file when reading header of database file "@1" (stage @2)
+337117238|-901|00000|Internal error. Database file is not locked. Flags are @1
+337117239|-901|00000|Internal error. Cannot get backup guid clumplet
+337117240|-901|00000|Internal error. Database page @1 had been changed during backup (page SCN=@2, backup SCN=@3)
+337117241|-901|00000|Database file size is not a multiple of page size
+337117242|-901|00000|Level 0 backup is not restored
+337117243|-901|00000|Unexpected end of file when reading header of backup file: @1
+337117244|-901|00000|Invalid incremental backup file: @1
+337117245|-901|00000|Unsupported version @1 of incremental backup file: @2
+337117246|-901|00000|Invalid level @1 of incremental backup file: @2, expected @3
+337117247|-901|00000|Wrong order of backup files or invalid incremental backup file detected, file: @1
+337117248|-901|00000|Unexpected end of backup file: @1
+337117249|-901|00000|Error creating database file: @1 via copying from: @2
+337117250|-901|00000|Unexpected end of file when reading header of restored database file (stage @1)
+337117251|-901|00000|Cannot get backup guid clumplet from L0 backup
+337117252|||Physical Backup Manager version @1
+337117253|||Enter name of the backup file of level @1 ("." - do not restore further):
+337117254|||  -D(IRECT) <ON | OFF>                   Use or not direct I/O when backing up database
+337117255|-901|00000|Wrong parameter @1 for switch -D, need ON or OFF
+337117256|||special options are:
+337117257|-901|08006|Terminated due to user request
+337117258|||  -DE(COMPRESS) <command>                Command to extract archives during restore
+337117259|-901|54023|Too complex decompress command (> @1 arguments)
+337117260|||  -RO(LE) <role>                         SQL role name
+337117261|-901|00000|Cannot find record for database "@1" backup GUID @2 in the backup history
+337117262|||  -I(NPLACE)                             Restore incremental backup(s) to existing database
+337117263|||  -INPLACE option could corrupt the database that has changed since previous restore.
+337117264|||  -SEQ(UENCE)                            Preserve original replication sequence
+337117265|-901|00000|Switch -SEQ(UENCE) can be used only with -FIXUP or -RESTORE
+337117266|||  -CLEAN_HIST(ORY)                       Clean old records from backup history
+337117267|||  -K(EEP) <N> <(R)OWS | (D)AYS>          How many recent rows (or days back from today) should be kept in the history
+337117268|-901|00000|Wrong parameter value for switch @1
+337117269|-901|00000|Switch -CLEAN_HISTORY can be used only with -BACKUP
+337117270|-901|00000|-KEEP can be used only with -CLEAN_HISTORY
+337117271|-901|00000|-KEEP is required with -CLEAN_HISTORY
+337117272|-901|00000|-KEEP can be used one time only
+337117273|||Enter name of the incremental backup file ("." - do not restore further):
+337117274|-901|00000|No backup file provided for incremental restore
+337182721|||Firebird Trace Manager version @1
+337182722|||ERROR: 
+337182723|||Firebird Trace Manager.
+337182724|||Usage: fbtracemgr <action> [<parameters>]
+337182725|||Actions:
+337182726|||  -STA[RT]                              Start trace session
+337182727|||  -STO[P]                               Stop trace session
+337182728|||  -SU[SPEND]                            Suspend trace session
+337182729|||  -R[ESUME]                             Resume trace session
+337182730|||  -L[IST]                               List existing trace sessions
+337182731|||  -Z                                    Show program version
+337182732|||Action parameters:
+337182733|||  -N[AME]    <string>                   Session name
+337182734|||  -I[D]      <number>                   Session ID
+337182735|||  -C[ONFIG]  <string>                   Trace configuration file name
+337182736|||Connection parameters:
+337182737|||  -SE[RVICE]  <string>                  Service name
+337182738|||  -U[SER]     <string>                  User name
+337182739|||  -P[ASSWORD] <string>                  Password
+337182740|||  -FE[TCH]    <string>                  Fetch password from file
+337182741|||  -T[RUSTED]  <string>                  Force trusted authentication
+337182742|||Examples:
+337182743|||  fbtracemgr -SE remote_host:service_mgr -USER SYSDBA -PASS masterkey -LIST
+337182744|||  fbtracemgr -SE service_mgr -START -NAME my_trace -CONFIG my_cfg.txt
+337182745|||  fbtracemgr -SE service_mgr -SUSPEND -ID 2
+337182746|||  fbtracemgr -SE service_mgr -RESUME -ID 2
+337182747|||  fbtracemgr -SE service_mgr -STOP -ID 4
+337182748|||Notes:
+337182749|||  Press CTRL+C to stop interactive trace session
+337182750|-901|00000|conflicting actions "@1" and "@2" found
+337182751|-901|00000|action switch not found
+337182752|-901|00000|switch "@1" must be set only once
+337182753|-901|00000|value for switch "@1" is missing
+337182754|-901|00000|invalid value ("@1") for switch "@2"
+337182755|-901|00000|unknown switch "@1" encountered
+337182756|-901|00000|switch "@1" can be used by service only
+337182757|-901|00000|switch "@1" can be used by interactive user only
+337182758|-901|00000|mandatory parameter "@1" for switch "@2" is missing
+337182759|-901|00000|parameter "@1" is incompatible with action "@2"
+337182760|-901|00000|mandatory switch "@1" is missing
+337182761|||  -P[LUGINS]  <string list>             Plugins list for use with trace session; valid list separators: <tab>, <comma>, <semicolon>
+337182762|||  fbtracemgr -SE service_mgr -START -NAME my_trace -CONFIG my_cfg.txt -PLUGINS fbtrace,custom_plugin

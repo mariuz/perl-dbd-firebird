@@ -78,6 +78,58 @@ sub gfix {
     return;
 }
 
+# the services API: DBD::Firebird::Service, with these functions
+sub service {
+    my ( $class, $params ) = @_;
+    require DBD::Firebird::Service;
+    return DBD::Firebird::Service->new( $class, $params );
+}
+
+# the connection to the service manager. The SPB comes from
+# DBD::Firebird::Service, as for a client library: the password goes to the
+# login instead. The handle is the connection; errors are thrown.
+sub _service_attach {
+    my ( $name, $spb ) = @_;
+    my ( $host, $port, $service ) = DBD::FirebirdPP::dr::_parse_database($name);
+    my ( %value, @items );
+    my $pos = 2;    # isc_spb_version, isc_spb_current_version
+    while ( $pos + 2 <= length $spb ) {
+        my ( $tag, $value ) = unpack "x$pos C C/a*", $spb;
+        $pos += 2 + length $value;
+        $value{$tag} = $value;
+        push @items, [ $tag, $value ] unless $tag == 29;    # isc_spb_password
+    }
+    return _service_call(
+        sub {
+            DBD::FirebirdPP::Wire->connect(
+                host => $host, port => $port, database => $service, service => 1,
+                user => $value{28}, password => $value{29}, dpb => \@items,
+            );
+        } );
+}
+
+sub _service_detach { my ($wire) = @_; return _service_call( sub { $wire->service_detach } ) }
+sub _service_start  { my ( $wire, $spb ) = @_; return _service_call( sub { $wire->service_start($spb) } ) }
+
+sub _service_query {
+    my ( $wire, $send, $items, $size ) = @_;
+    return _service_call( sub { $wire->service_info( $send, $items, $size ) } );
+}
+
+# the error as the message of a croak, as the other drivers give it
+sub _service_call {
+    my ($code) = @_;
+    my $result;
+    my $ok = eval { local $SIG{__DIE__}; $result = $code->(); 1 };
+    return $result if $ok;
+    my $error = $@;
+
+    # anything else, such as the die of a signal handler, is passed on as it is
+    die $error unless ref $error && eval { $error->isa('DBD::FirebirdPP::Error') };
+    ( my $text = "$error" ) =~ s/\s+\z//;
+    Carp::croak($text);
+}
+
 # connect with these DPB items, which do the work, and disconnect
 sub _attached {
     my ( $prefix, $params, $create, @dpb ) = @_;
@@ -1900,6 +1952,10 @@ L<scrollable cursors|DBD::Firebird/SCROLLABLE CURSORS> (C<fb_scrollable>,
 C<fb_scroll>), with Firebird 5.0 or later; C<execute_array> in
 L<batches|DBD::Firebird/BATCH EXECUTION>, with Firebird 4.0 or later;
 L<events|DBD::Firebird/EVENT ALERT SUPPORT> (see L</Events>);
+the L<services API|DBD::Firebird::Service> (C<< DBD::FirebirdPP->service >>:
+backup and restore, also streamed, users, statistics, validation, repair, limbo
+transactions, shutdown and trace sessions), whose connection is encrypted and
+logs in as that of a database;
 statement timeouts (C<fb_timeout>, with Firebird 4.0 or later); the catalog
 methods and C<fb_dbi_metadata>; the date formats; the errors with the messages,
 codes and SQLSTATEs of the client library; and the methods
@@ -1963,7 +2019,7 @@ whose protocol the driver speaks, as there is no client library.
 
 =head2 Not supported yet
 
-The services API, compression, and databases that need a key from the client.
+Compression, and databases that need a key from the client.
 
 =head1 SEE ALSO
 
