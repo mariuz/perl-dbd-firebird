@@ -367,6 +367,10 @@ unless ($EMBEDDED) {
     }
 }
 
+# the subdirectories: embed/ when it has a Makefile.PL, not cpp/ (the fb-cpp
+# prototype, built on its own)
+$MakeParams{DIR} = [ grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ];
+
 # And last but not least write the Makefile
 WriteMakefile1(%MakeParams);
 
