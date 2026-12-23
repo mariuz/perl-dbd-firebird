@@ -88,6 +88,7 @@ my @VERSIONS = ( 13 .. 18 );
 
 use constant {
     ptype_lazy_send => 5,
+    pflag_compress  => 0x100,
     INVALID_OBJECT  => 0xffff,    # the statement that was just allocated
     DSQL_close      => 1,
     DSQL_drop       => 2,
@@ -116,8 +117,9 @@ our %TYPES;    # see below: the values of a row
 # host, port, database, user, password, dpb (clumplets: [ item, value ]),
 # timeout (of the TCP connect, in seconds), wire_crypt (Disabled, Enabled or
 # Required), wire_crypt_plugins and auth_plugins (the preferred first), create
-# (true to create the database); or service (true: database is the name of
-# the service, and dpb the items of its SPB)
+# (true to create the database), compress (true to ask for zlib compression);
+# or service (true: database is the name of the service, and dpb the items of
+# its SPB)
 sub connect {
     my ( $class, %arg ) = @_;
     my $self = bless {
@@ -202,8 +204,10 @@ sub _login {
     }
     $self->_send( pack( 'N4', op_connect, op_attach, 3, 1 ) . _str( $arg->{database} )
             . pack( 'N', scalar @VERSIONS ) . _str($id)
-            . join '', map { pack 'N5', 0xffff8000 | $_, 1, 0, ptype_lazy_send, 2 * ( $_ - 9 ) }
-            @VERSIONS );
+            . join '', map {
+                pack 'N5', 0xffff8000 | $_, 1, 0,
+                    ptype_lazy_send | ( $arg->{compress} ? pflag_compress : 0 ), 2 * ( $_ - 9 )
+            } @VERSIONS );
 
     my $op = $self->_op;
     $self->_raise( $self->_response ) if $op == op_response;
@@ -214,11 +218,14 @@ sub _login {
     $self->{protocol} &= 0x7fff;
     $self->{lazy} = ( $type & 0xff ) == ptype_lazy_send;
 
+    $self->_compress if $op == op_accept && $type & pflag_compress;
+
     my @dpb;
     if ( $op != op_accept ) {
         my ( $data, $name ) = ( $self->_string, $self->_string );
         my ($authenticated) = $self->_ints(1);
         $self->{login}{keys} = $self->_string;
+        $self->_compress if $type & pflag_compress;
 
         if ( $op == op_cond_accept ) {
 
@@ -321,7 +328,38 @@ sub _encrypt {
     return;
 }
 
-sub protocol { return $_[0]{protocol} }
+# From the packet after the accept on, each direction is a zlib stream: what
+# is sent is compressed and then encrypted, what comes is decrypted and then
+# inflated.
+sub _compress {
+    my ($self) = @_;
+    require Compress::Raw::Zlib;
+    my ( $deflate, $status ) = Compress::Raw::Zlib::Deflate->new( -AppendOutput => 1 );
+    _fail("zlib: $status") unless $deflate;
+    ( my $inflate, $status ) = Compress::Raw::Zlib::Inflate->new(
+        -AppendOutput => 1, -ConsumeInput => 1, -LimitOutput => 0 );
+    _fail("zlib: $status") unless $inflate;
+    @{$self}{qw(deflate inflate compressed)} = ( $deflate, $inflate, 1 );
+
+    # what came after the accept (nothing, as the server waits for the client)
+    my $rest = substr $self->{in}, $self->{pos};
+    $self->{in}  = '';
+    $self->{pos} = 0;
+    $self->{in}  = $self->_inflate($rest) if length $rest;
+    return;
+}
+
+sub _inflate {
+    my ( $self, $data ) = @_;
+    my $out = '';
+    my $status = $self->{inflate}->inflate( $data, $out );
+    $self->_lost( isc_net_read_err, "zlib: $status" )
+        unless $status == Compress::Raw::Zlib::Z_OK() || $status == Compress::Raw::Zlib::Z_BUF_ERROR();
+    return $out;
+}
+
+sub protocol   { return $_[0]{protocol} }
+sub compressed { return $_[0]{compressed} }
 sub cipher   { return $_[0]{cipher} }
 
 sub detach {
@@ -404,6 +442,7 @@ sub cancel {
 sub _flush_cancel {
     my ($self) = @_;
     return unless delete $self->{cancel};
+    local $self->{flushing} = 1;    # no other cancel in the middle of this one
     $self->_write( pack 'N2', op_cancel, 3 );    # fb_cancel_raise
     return;
 }
@@ -933,6 +972,14 @@ sub _flush {
 
 sub _write {
     my ( $self, $data ) = @_;
+    if ( my $deflate = $self->{deflate} ) {
+        my $out = '';
+        my $status = $deflate->deflate( $data, $out );
+        $status = $deflate->flush( $out, Compress::Raw::Zlib::Z_SYNC_FLUSH() )
+            if $status == Compress::Raw::Zlib::Z_OK();
+        $self->_lost( isc_net_write_err, "zlib: $status" ) unless $status == Compress::Raw::Zlib::Z_OK();
+        $data = $out;
+    }
     $data = $self->{enc}->crypt($data) if $self->{enc};
 
     # an error, not a signal, if the server closed the connection
@@ -962,7 +1009,8 @@ sub _need {
             $self->_lost( isc_net_read_err, "$!" );
         }
         $self->_lost(isc_net_read_err) unless $got;
-        $self->{in} .= $self->{dec} ? $self->{dec}->crypt($data) : $data;
+        $data = $self->{dec}->crypt($data) if $self->{dec};
+        $self->{in} .= $self->{inflate} ? $self->_inflate($data) : $data;
     }
     return;
 }
