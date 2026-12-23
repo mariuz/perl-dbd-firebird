@@ -96,6 +96,7 @@ t/dbi-tables.t
 t/ffi-basic.t
 t/ffi-events.t
 t/pp-basic.t
+t/pp-events.t
 t/pp-crypt.t
 t/rt101393.t
 t/services-backup.t

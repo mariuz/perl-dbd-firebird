@@ -161,6 +161,10 @@ False when the driver under test has no event callbacks on this platform.
 
 sub event_callbacks {
     my $self = shift;
+    if ( $self->is_pp ) {
+        require DBD::FirebirdPP;
+        return DBD::FirebirdPP->event_callbacks;
+    }
     return 1 unless $self->is_ffi;
     require DBD::FirebirdFFI;
     return DBD::FirebirdFFI->event_callbacks;

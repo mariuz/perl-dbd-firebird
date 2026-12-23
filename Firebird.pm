@@ -1338,6 +1338,9 @@ same events uses it again.
 
 An event handle belongs to the thread that made it.
 
+L<DBD::FirebirdFFI> and L<DBD::FirebirdPP> have events too, with
+differences that their own documentation describes.
+
 
 =back
 
