@@ -62,6 +62,10 @@ use constant {
     op_execute2          => 76,
     op_sql_response      => 78,
     op_drop_database     => 81,
+    op_service_attach    => 82,
+    op_service_detach    => 83,
+    op_service_info      => 84,
+    op_service_start     => 85,
     op_rollback_retaining => 86,
     op_cancel            => 91,
     op_cont_auth         => 92,
@@ -112,7 +116,8 @@ our %TYPES;    # see below: the values of a row
 # host, port, database, user, password, dpb (clumplets: [ item, value ]),
 # timeout (of the TCP connect, in seconds), wire_crypt (Disabled, Enabled or
 # Required), wire_crypt_plugins and auth_plugins (the preferred first), create
-# (true to create the database)
+# (true to create the database); or service (true: database is the name of
+# the service, and dpb the items of its SPB)
 sub connect {
     my ( $class, %arg ) = @_;
     my $self = bless {
@@ -123,8 +128,10 @@ sub connect {
 
     my $ok = eval {
         my $dpb = $self->_login( \%arg );
-        $self->_send( pack( 'N2', $arg{create} ? op_create : op_attach, 0 ) . _str( $arg{database} )
-                . _str( _dpb( @{ $arg{dpb} || [] }, @$dpb ) ) );
+        my @items = ( @{ $arg{dpb} || [] }, @$dpb );
+        $self->_send(
+            pack( 'N2', $arg{service} ? op_service_attach : $arg{create} ? op_create : op_attach, 0 )
+                . _str( $arg{database} ) . _str( $arg{service} ? _spb(@items) : _dpb(@items) ) );
         $self->{db} = $self->_authenticate( $self->_op )->{object};
         delete $self->{login};
         1;
@@ -223,9 +230,11 @@ sub _login {
         }
         elsif ( !$authenticated ) {
 
-            # without encryption it goes with op_attach
-            push @dpb, [ 84, $self->_proof( $data, $name ) ], [ 86, $self->{login}{plugin} ],
-                [ 85, $list ];
+            # without encryption it goes with op_attach: isc_dpb_specific_auth_data,
+            # _auth_plugin_name, _auth_plugin_list, or those of the SPB
+            my @tags = $arg->{service} ? ( 111, 116, 117 ) : ( 84, 86, 85 );
+            push @dpb, [ $tags[0], $self->_proof( $data, $name ) ],
+                [ $tags[1], $self->{login}{plugin} ], [ $tags[2], $list ];
         }
     }
     _fail('the server does not offer wire encryption, which WireCrypt=Required asks for')
@@ -337,6 +346,39 @@ sub close {
     my $socket = delete $self->{socket} or return;
     CORE::close($socket);
     return;
+}
+
+# ---- services ----
+
+sub service_detach {
+    my ($self) = @_;
+    my $ok = eval {
+        $self->_send( pack 'N2', op_service_detach, $self->{db} );
+        $self->response;
+        $self->_send( pack 'N', op_disconnect );
+        $self->_flush;
+        1;
+    };
+    my $error = $@;
+    $self->close;
+    die $error unless $ok;
+    return 1;
+}
+
+# start an action: $spb is the action and its items
+sub service_start {
+    my ( $self, $spb ) = @_;
+    $self->_send( pack( 'N3', op_service_start, $self->{db}, 0 ) . _str($spb) );
+    $self->response;
+    return 1;
+}
+
+# the reply to the items asked for ($items), with the items sent ($send)
+sub service_info {
+    my ( $self, $send, $items, $size ) = @_;
+    $self->_send( pack( 'N3', op_service_info, $self->{db}, 0 ) . _str($send) . _str($items)
+            . pack( 'N', $size ) );
+    return $self->response->{data};
 }
 
 # the database is gone, and the connection with it
@@ -755,7 +797,7 @@ sub put_slice {
 for my $name ( qw(ping start_transaction end_transaction prepare_transaction transaction_info
     prepare statement_info database_info execute execute_immediate batch_create
     batch_execute fetch set_cursor read_blob write_blob events que_events cancel_events free
-    detach drop_database
+    detach drop_database service_detach service_start service_info
     create_blob open_blob blob_info get_segments put_segment end_blob get_slice put_slice) )
 {
     no strict 'refs';
@@ -868,6 +910,11 @@ sub _dpb {
     my @items = grep { defined $_->[1] } @_;
     my $long = grep { length $_->[1] > 255 } @items;
     return chr( $long ? 2 : 1 ) . join '', map { pack $long ? 'C V/a*' : 'C C/a*', @$_ } @items;
+}
+
+# the SPB of a service attach: version 3, whose values have 4-byte lengths
+sub _spb {
+    return chr(3) . join '', map { pack 'C V/a*', @$_ } grep { defined $_->[1] } @_;
 }
 
 sub _send { $_[0]{out} .= $_[1]; return }

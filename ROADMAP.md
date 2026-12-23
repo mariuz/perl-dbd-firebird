@@ -144,7 +144,7 @@ headers. A pure-Perl backend would let it install anywhere Perl runs:
 - [x] Scrollable cursors (`fb_scrollable`, `fb_scroll`): 1.85
 - [x] `execute_array` in batches: 1.86
 - [x] Events (`fb_init_event`, `fb_wait_event`, callbacks by `SIGIO`): 1.87
-- [ ] The rest of the features: the services API
+- [x] The services API (`DBD::FirebirdPP->service`): 1.87
 - [ ] zlib compression of the connection (`WireCompression`)
 - [x] `Makefile.PL`: when no compiler or client library is found, offer to
       install only the pure-Perl backend instead of failing: 1.81,

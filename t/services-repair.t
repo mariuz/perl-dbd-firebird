@@ -15,7 +15,6 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
-$T->needs('the services API');
 
 my ( $dbh, $error_str ) = $T->connect_to_database( { RaiseError => 1, PrintError => 0 } );
 

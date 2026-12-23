@@ -276,9 +276,9 @@ sub write_perl_makefile {
     # DBD::FirebirdPP needs nothing else, so it comes along with DBD::FirebirdFFI
     my @modules = map { "lib/DBD/$_.pm" } 'FirebirdPP',
       ( map { "FirebirdPP/$_" } qw(Auth Crypt Messages Wire) ),
-      ( map { "Firebird/$_" } qw(Common Driver GetInfo TypeInfo TableInfo
+      ( map { "Firebird/$_" } qw(Common Driver GetInfo Service TypeInfo TableInfo
       TableInfo/Basic TableInfo/Firebird21 TableInfo/Firebird60) ),
-      $pp ? () : qw(FirebirdFFI Firebird/Service);
+      $pp ? () : 'FirebirdFFI';
 
     # not the tests of the embedded driver and of loading DBD::Firebird
     my $others = $pp ? qr{/(?:embed-|ffi-|00-base|001-client)} : qr{/(?:embed-|00-base|001-client)};

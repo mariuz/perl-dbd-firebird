@@ -923,7 +923,8 @@ Connects and returns the service object. Parameters, all optional:
 =item host, port
 
 The server; C<port> is a number or service name. Without a host the client
-library connects locally, or uses the embedded engine.
+library connects locally, or uses the embedded engine (L<DBD::FirebirdPP>,
+which has no client library, connects to C<localhost>).
 
 =item user, password, role
 
@@ -937,7 +938,8 @@ The database to be worked on, when it has its own security database
 
 =back
 
-L<DBD::FirebirdEmbedded> has the same method.
+L<DBD::FirebirdEmbedded>, L<DBD::FirebirdFFI> and L<DBD::FirebirdPP> have the
+same method.
 
 =head2 $service->backup( { params } )
 
