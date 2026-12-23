@@ -160,8 +160,18 @@ static void ib_make_bignum(SV *sv, const char *cls)
 }
 
 
+/* undo a prepare that failed. DBI does not call dbd_st_destroy for the
+   handle, so the statement must be dropped here: the client library keeps
+   the address of imp_sth->stmt, and would write to it at the detach, after
+   DBI has freed the imp_sth (memory corruption, seen with Firebird 3) */
 void ib_cleanup_st_prepare (imp_sth_t *imp_sth)
 {
+    if (imp_sth->stmt)
+    {
+        ISC_STATUS status[ISC_STATUS_LENGTH];
+        isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
+        imp_sth->stmt = 0;
+    }
     FREE_SETNULL(imp_sth->in_sqlda);
     FREE_SETNULL(imp_sth->out_sqlda);
     FREE_SETNULL(imp_sth->out_desc);
@@ -3371,6 +3381,7 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
         case isc_info_sql_stmt_put_segment:
         default:
             do_error(sth, 10, "Statement type is not implemented in this version of DBD::Firebird");
+            ib_cleanup_st_prepare(imp_sth);
             return FALSE;
             break;
     }
@@ -3384,15 +3395,11 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
                 ? "fb_scrollable needs a SELECT statement (without FOR UPDATE)"
                 : "fb_scrollable needs a Firebird 4.0 or later client library");
             /* a prepared statement keeps its tables in use: drop it */
-            isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
-            imp_sth->stmt = 0;
             ib_cleanup_st_prepare(imp_sth);
             return FALSE;
         }
 #else
         do_error(sth, 2, "fb_scrollable: " IB_NO_SCROLL_MSG);
-        isc_dsql_free_statement(status, &(imp_sth->stmt), DSQL_drop);
-        imp_sth->stmt = 0;
         ib_cleanup_st_prepare(imp_sth);
         return FALSE;
 #endif
@@ -3418,6 +3425,8 @@ int dbd_st_prepare(SV *sth, imp_sth_t *imp_sth, char *statement, SV *attribs)
     /* scan statement for '?', ':1' and/or ':foo' style placeholders    */
     /* realloc in_sqlda where needed */
     dbd_preparse(sth, imp_sth, statement);
+    if (!imp_sth->in_sqlda)     /* it failed, and cleaned up */
+        return FALSE;
 
     DBI_TRACE_imp_xxh(imp_sth, 3, (DBIc_LOGPIO(imp_sth), "dbd_st_prepare: dbd_describe passed.\n"
                             "out_sqlda: sqld: %d, sqln: %d.\n",

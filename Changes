@@ -2,6 +2,10 @@ Revision history for Perl extension DBD::Firebird.
 [unreleased]
  * DBD::FirebirdPP has events: fb_init_event, fb_wait_event, and callbacks
    (fb_register_callback), which run in Perl's own thread by the signal SIGIO
+ * Fix memory corruption after a prepare that failed (seen with the client
+   library of Firebird 3): the statement it had allocated is now dropped
+ * A prepare that fails while describing its parameters no longer goes on
+   with freed memory
 
 1.86 [2026-12-22]
  * DBD::FirebirdPP sends the rows of execute_array in batches, to a server of

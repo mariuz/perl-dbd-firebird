@@ -39,6 +39,7 @@ t/03-dbh-attr.t
 t/20-createdrop.t
 t/30-insertfetch.t
 t/31-prepare_cached.t
+t/32-prepare-errors.t
 t/40-alltypes.t
 t/41-bindparam.t
 t/42-blobs.t
