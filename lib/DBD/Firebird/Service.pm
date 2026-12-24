@@ -803,7 +803,13 @@ sub trace
           or $@ =~ /not found/
           or die "trace: cannot stop the session: $@";
     };
-    return $trace->_run( $spb, \%cb );
+    my $r;
+    return $r if eval { $r = $trace->_run( $spb, \%cb ); 1 };
+    # a callback or a signal handler died: stop the session now, rather
+    # than leave it to the server to notice that its connection is gone
+    my $err = $@;
+    eval { $self->trace_stop($id) } if defined $id;
+    die $err;
 }
 
 sub trace_list
