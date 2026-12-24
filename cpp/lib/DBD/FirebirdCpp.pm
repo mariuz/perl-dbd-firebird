@@ -164,12 +164,16 @@ sub rollback {
 
 sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
+    my $ib = DBD::Firebird::Common::_ib_names( $attr || {} );    # fb_scrollable is ib_scrollable
+    my $scrollable = $ib->{ib_scrollable} ? 1 : 0;
     my $tr = _tr($dbh) or return;
     my $sql = $statement;
     utf8::encode($sql) if utf8::is_utf8($sql);
     my $st = DBD::FirebirdCpp::_call( $dbh,
-        sub { DBD::FirebirdCpp::API::St->prepare( $dbh->{fbcpp_att}, $tr, $sql, $dbh->{fbcpp_dialect}, 0 ) } )
+        sub { DBD::FirebirdCpp::API::St->prepare( $dbh->{fbcpp_att}, $tr, $sql, $dbh->{fbcpp_dialect}, $scrollable ) } )
         or return;
+    return $dbh->set_err( 2, 'fb_scrollable needs a SELECT statement (without FOR UPDATE)', 'HY000' )
+        if $scrollable && $st->type != 1;
 
     my ( $outer, $sth ) = DBI::_new_sth( $dbh, { Statement => $statement } );
     my $cols = $st->columns;
@@ -178,6 +182,8 @@ sub prepare {
     $sth->{fbcpp_cols}   = $cols;
     $sth->{fbcpp_params} = [];
     $sth->{fbcpp_nparams} = @{ $st->params };
+    $sth->{fbcpp_ptypes}  = [ map { $_->{type} } @{ $st->params } ];
+    $sth->{ib_scrollable} = $scrollable;
     $sth->STORE( NUM_OF_PARAMS => $sth->{fbcpp_nparams} );
     $sth->STORE( NUM_OF_FIELDS => scalar @$cols );
     $sth->{NAME}     = [ map { length $_->{alias} ? $_->{alias} : $_->{name} } @$cols ];
@@ -252,6 +258,10 @@ use warnings;
 
 our $imp_data_size = 0;
 
+# fb_scroll and execute_array (in batches), from DBD::Firebird::Common: they
+# call _scroll_set, _batch_usable and _batch_execute
+DBD::Firebird::Common->install_st(__PACKAGE__);
+
 sub bind_param {
     my ( $sth, $n, $value, $attr ) = @_;
     return $sth->set_err( -1, "Illegal parameter number $n", 'HY000' )
@@ -311,7 +321,22 @@ sub _is_select { my $t = $_[0]->type; return $t == 1 || $t == 12 }
 sub fetch {
     my ($sth) = @_;
     return unless $sth->{fbcpp_open};
-    my $row = eval { $sth->{fbcpp_st}->fetch( $sth->{fbcpp_tr}, $sth->{fbcpp_utf8} ) };
+    my $row;
+    if ( $sth->{ib_scrollable} ) {
+
+        # where fb_scroll moves the cursor, or the next row; at the end the
+        # cursor stays open, and can move back
+        my ( $op, $n ) = @{ delete $sth->{fbcpp_scroll_to} || [ 0, 0 ] };
+        $row = eval { $sth->{fbcpp_st}->scroll( $sth->{fbcpp_tr}, $op, $n, $sth->{fbcpp_utf8} ) };
+        unless ($row) {
+            my $e = $@;
+            DBD::FirebirdCpp::_call( $sth, sub { die $e } ) if $e;
+            return;
+        }
+    }
+    else {
+        $row = eval { $sth->{fbcpp_st}->fetch( $sth->{fbcpp_tr}, $sth->{fbcpp_utf8} ) };
+    }
     unless ($row) {
         my $e = $@;
         DBD::FirebirdCpp::_call( $sth, sub { die $e } ) if $e;
@@ -327,6 +352,51 @@ sub fetch {
 *fetchrow_arrayref = \&fetch;
 
 sub rows { return $_[0]{fbcpp_rows} // -1 }
+
+# fb_scroll: where the next fetch goes (an operation of Common's %SCROLL)
+sub _scroll_set {
+    my ( $sth, $op, $n ) = @_;
+    return $sth->set_err( 2, $sth->{ib_scrollable}
+        ? 'fb_scroll: the statement has no open cursor (execute it first)'
+        : 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' )
+        unless $sth->{ib_scrollable} && $sth->{fbcpp_open};
+    $sth->{fbcpp_scroll_to} = [ $op, $op >= 4 ? $n : 0 ];
+    return 1;
+}
+
+# INSERT, UPDATE and DELETE (types 2, 3 and 4) with parameters and without
+# BLOBs (520) or arrays (540) among them, nor RETURNING
+sub _batch_usable {
+    my ($sth) = @_;
+    my $dbh = $sth->{fbcpp_dbh};
+    return 0 if $dbh->{fbcpp_no_batch} || @{ $sth->{fbcpp_cols} } || !$sth->{fbcpp_nparams};
+    my $type = $sth->{fbcpp_st}->type;
+    return 0 unless $type == 2 || $type == 3 || $type == 4;
+    return 0 if grep { $_ == 520 || $_ == 540 } @{ $sth->{fbcpp_ptypes} };
+    return 1;
+}
+
+# the rows through IBatch: for each, its count, [ err, errstr, state ], or
+# undef for a row to run alone. A server older than 4.0 has no batches: all
+# rows run alone, from then on.
+sub _batch_execute {
+    my ( $sth, $tuples ) = @_;
+    my $dbh = $sth->{fbcpp_dbh};
+    my $tr  = $dbh->{fbcpp_tr} || DBD::FirebirdCpp::db::_tr($dbh) or return;
+    my @rows = map {
+        ref eq 'ARRAY'
+            ? [ map { defined && utf8::is_utf8($_) ? do { my $c = $_; utf8::encode($c); $c } : $_ } @$_ ]
+            : $_
+    } @$tuples;
+    my $result = eval { $sth->{fbcpp_st}->batch( $tr, \@rows ) };
+    unless ($result) {
+        $dbh->{fbcpp_no_batch} = 1;
+        return [ (undef) x @$tuples ];
+    }
+    $#$result = $#$tuples;
+    DBD::FirebirdCpp::db::_end( $dbh, 1 ) or return if $dbh->{fbcpp_autocommit};
+    return $result;
+}
 
 sub finish {
     my ($sth) = @_;
@@ -347,7 +417,8 @@ sub fb_plan { my ($sth) = @_; return DBD::FirebirdCpp::_call( $sth, sub { $sth->
 
 sub FETCH {
     my ( $sth, $attr ) = @_;
-    return $sth->{$attr} if $attr =~ /^fbcpp_/ || $attr eq 'NAME' || $attr eq 'NULLABLE';
+    return $sth->{$attr} if $attr =~ /^(?:fbcpp_|ib_)/ || $attr eq 'NAME' || $attr eq 'NULLABLE';
+    return $sth->{ib_scrollable} if $attr eq 'fb_scrollable';
     return $sth->SUPER::FETCH($attr);
 }
 
