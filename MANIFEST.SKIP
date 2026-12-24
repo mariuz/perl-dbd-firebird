@@ -23,4 +23,7 @@ t/embed-*
 ^DBD-Firebird-*
 ^fb_init$
 ^fb_sem$
-^cpp/
+^cpp/Makefile$
+^cpp/Makefile.old$
+^cpp/FirebirdCpp.c$
+^cpp/pm_to_blib$

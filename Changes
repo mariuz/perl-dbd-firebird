@@ -1,9 +1,15 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
- * cpp/: a prototype of a driver on fb-cpp, the C++ wrapper of the OO API of
-   Firebird (DBD::FirebirdCpp); it is not built or installed, and its
-   README.md compares its speed and size with the XS driver; it has the
-   types of Firebird 4.0, scrollable cursors and execute_array in batches
+ * New driver DBD::FirebirdCpp (dbi:FirebirdCpp:), on fb-cpp, the C++ wrapper
+   of the OO API of Firebird, which comes with the distribution (cpp/fb-cpp,
+   MIT license). It is built when a compiler of C++20 and the headers of
+   Firebird 4.0 or later are found (on Linux, the BSDs and macOS), and left
+   out otherwise or with "perl Makefile.PL --no-cpp". It shares the Perl
+   side of the other drivers: the DSN, the attributes, the catalog, info and
+   fb_* methods, the date formats; it has the types of Firebird 4.0,
+   scrollable cursors and execute_array in batches. Not yet: events, the
+   services API, arrays, streaming BLOBs. DBD_FIREBIRD_TEST_CPP=1 runs the
+   tests through it. cpp/README.md compares it with the XS driver
  * DBD::FirebirdPP compresses the connection with zlib when fb_config has
    WireCompression=true
  * DBD::FirebirdPP has the services API (DBD::FirebirdPP->service): backup,

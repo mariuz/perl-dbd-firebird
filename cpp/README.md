@@ -1,131 +1,121 @@
-# DBD::FirebirdCpp: a prototype on fb-cpp
+# DBD::FirebirdCpp: a driver on fb-cpp
 
-The first two items of section 10 of the [road map](../ROADMAP.md):
-attachments, transactions, statements and BLOBs, then what the OO API adds
-(the types of Firebird 4.0, scrollable cursors, batches), through
-[fb-cpp](https://github.com/asfernandes/fb-cpp), a C++20 wrapper of the OO API
-of Firebird. It is measured here against the XS driver (the ISC API) for speed
-and code size.
-
-It is a prototype: it is not built or installed with DBD::Firebird (the main
-`Makefile.PL` does not go into this directory, and `MANIFEST.SKIP` leaves it
-out of the distribution).
+Section 10 of the [road map](../ROADMAP.md): a backend of DBD::Firebird on
+[fb-cpp](https://github.com/asfernandes/fb-cpp), a C++20 wrapper of the OO
+API of Firebird, by Adriano dos Santos Fernandes. fb-cpp comes with the
+distribution, in `fb-cpp/` (see `fb-cpp/VENDORED.md`, MIT license).
 
 ## Building
 
-fb-cpp is built without CMake, vcpkg or Boost, into a static library:
+The main `Makefile.PL` builds this driver too, when it finds
 
-    git clone https://github.com/asfernandes/fb-cpp
-    sh build-fb-cpp.sh fb-cpp $FIREBIRD_HOME/include
-    perl Makefile.PL FBCPP_DIR=fb-cpp FIREBIRD_HOME=$FIREBIRD_HOME
-    make
-    FIREBIRD_DATABASE=localhost:/path/test.fdb make test
+- a compiler of C++20 (GCC 12 or Clang 15 and later): `$CXX`, or the C++
+  compiler of Perl's C compiler (`gcc` gives `g++`, `clang` gives `clang++`);
+- the headers of Firebird 4.0 or later (`FIREBIRD_INCLUDE`, or those of
+  `FIREBIRD_HOME`);
+- Linux, a BSD or macOS (not Windows yet).
 
-The compiler must know C++20 (GCC 12 or Clang 15 and later). fb-cpp needs the
-headers of Firebird 4.0 or later, but runs on the client library of 3.0 as
-well: for a 3.0 client add `FIREBIRD_INCLUDE=/path/to/firebird-5/include`.
+It tries to compile one file of fb-cpp first, and says which it does:
 
-## What it does
+    Will build DBD::FirebirdCpp too (with g++).
+    DBD::FirebirdCpp will not be built: no C++20 compiler (g++).
 
-- `cpp/FirebirdCpp.xs` (C++): the attachment, the transaction and the statement
-  as Perl objects, the values of a row converted in C++. Errors of Firebird
-  give the same `err` (the SQLCODE) and `errstr` as the XS driver, and the
-  SQLSTATE of `fb_sqlstate`, as DBD::FirebirdFFI.
-- `cpp/lib/DBD/FirebirdCpp.pm`: the DBI driver, in Perl: the DSN and connection
-  attributes of DBD::Firebird, AutoCommit, commit and rollback, `prepare`,
-  `execute` with parameters, `fetch`, `rows`, ChopBlanks, `ib_enable_utf8`, the
-  BLOBs (read whole, and written from a parameter).
-- The types of Firebird 4.0: INT128, NUMERIC up to 38 digits, DECFLOAT(16)
-  and (34), TIME and TIMESTAMP WITH TIME ZONE, as text both ways: fb-cpp
-  converts them with the client's own utilities, and the driver has no code
-  for them.
-- Scrollable cursors: `prepare(..., { fb_scrollable => 1 })` and
-  `$sth->func($where, $n, 'fb_scroll')`, as the other drivers.
-- `execute_array` in batches (IBatch) on Firebird 4.0 and later, one row at a
-  time before: the shared code of DBD::Firebird::Common, with the two calls
-  of the driver that it needs.
-- `t/01-basic.t` and `t/02-oo.t`: 74 tests. They pass on Firebird 3.0, 4.0,
-  5.0 and 6.0 (snapshot), with the client library of the same version; each
-  skips what its version does not have.
+`perl Makefile.PL --no-cpp` (or `DBD_FIREBIRD_NO_CPP=1`) leaves it out.
+fb-cpp is compiled without CMake, vcpkg or Boost, from its 11 source files
+(not those of the services API), into the driver's shared object. The
+driver runs on the client library of Firebird 3.0 and later; with the
+headers of 4.0 or later, a client of 3.0 has what fb-cpp asks of it.
 
-Not there: the catalog methods, the info and `fb_*` methods, events, services,
-arrays, BLOBs in batches, the date formats (dates are ISO 8601).
+## Testing
+
+    DBD_FIREBIRD_TEST_CPP=1 make test
+
+runs the tests of DBD::Firebird through `dbi:FirebirdCpp:`; each test skips
+what the driver does not have yet (see `%MISSING` in `t/TestFirebird.pm`).
+`t/cpp-basic.t` and `t/cpp-oo.t` are its own tests, which run in every
+`make test` when it is built. The whole suite passes on Firebird 4.0, 5.0
+and 6.0 (snapshot); CI runs it in each job but those of Firebird 3.0.
+
+## How it is made
+
+- `FirebirdCpp.xs` (C++): the attachment, the transaction and the statement
+  as Perl objects. The parameters go in a message of the driver's own, as
+  text (VARCHAR) that the server converts, so they take what the other
+  drivers take; BLOBs and BOOLEANs are written as they are. A row is read
+  from fb-cpp's message buffer and converted in C++: numbers, text, BLOBs
+  (up to `LongReadLen`), the dates as days and ticks for the Perl side to
+  format, and the types of Firebird 4.0 (INT128, DECFLOAT, NUMERIC up to 38
+  digits) as fb-cpp gives them, as text.
+- `execute_array` uses the batches of Firebird 4.0 (`IBatch`), in chunks of
+  8 MB, under a savepoint; rows with an error, and those the server gave no
+  message for, run alone, as in the other drivers.
+- `lib/DBD/FirebirdCpp.pm`: the DBI driver, in Perl. The DSN, the connection
+  attributes, transactions, the statement attributes, the catalog, the info
+  and the `fb_*` methods are those that DBD::FirebirdFFI and DBD::FirebirdPP
+  share (`DBD::Firebird::Driver` and `DBD::Firebird::Common`): it gives the
+  same values and errors, with the date formats of DBD::Firebird.
+
+Not there yet: events, the services API, ARRAY columns, BLOBs read or
+written piece by piece (`fb_blob_stream`, `fb_blob_create`), the schemas of
+the columns (Firebird 6.0), and the embedded engine.
 
 ## Speed
 
-The same work through the three drivers, on Firebird 5.0 over TCP on one
-machine: Perl 5.40, the drivers taking turns in each round, the best of 5
-rounds, in seconds:
+The same work through three drivers, on Firebird 5.0 over TCP on one
+machine (Perl 5.40). The drivers take turns in each round, and the table
+shows the best of 5 rounds, in seconds:
 
-|                       | XS    | fb-cpp | FFI   |
-|-----------------------|-------|--------|-------|
-| 50 connects           | 0.340 | 0.342  | 0.336 |
-| 20000 inserts (5 columns, prepared) | 2.532 | 2.912 | 5.119 |
-| fetch 20000 rows (5 columns)        | 0.167 | 0.117 | 0.587 |
-| 1000 prepare + execute              | 0.423 | 0.521 | 0.814 |
-| 100 BLOBs of 100 kB, written and read | 0.240 | 0.148 | 0.162 |
+|                                       | XS    | Cpp   | FFI   |
+|---------------------------------------|-------|-------|-------|
+| 50 connects                           | 0.382 | 0.381 | 0.370 |
+| 20000 inserts (5 columns, prepared)   | 3.286 | 4.119 | 6.454 |
+| fetch 20000 rows (5 columns)          | 0.157 | 0.406 | 0.584 |
+| 1000 prepare + execute                | 0.676 | 1.025 | 0.987 |
+| 100 BLOBs of 100 kB, written and read | 0.324 | 0.229 | 0.227 |
 
-- Fetching is faster than XS by about a third: the values are converted in
-  C++ from the message buffer, without the SQLDA. (XS also formats the dates
-  through `strftime`, for `ib_timestampformat`.)
-- BLOBs are faster by a third to a half: fb-cpp reads and writes them in
-  segments of 64 kB; XS asks for the BLOB's length first, then reads it.
-- An insert is slower by 15 %: about 30 µs a row is the Perl side, because
-  DBI calls a driver written in Perl through its dispatcher; the C++ calls
-  alone take 139 µs a row, XS takes 121 µs with DBI. An `execute` in XS, as
-  DBI's `Driver.xst` gives it, would remove most of the difference.
-- The packets on the wire are the same for the three drivers: 4 per insert
-  (the execute and the row count), 18 for 2000 fetched rows.
-
-The types of Firebird 4.0 come as from the XS driver, except the times with
-a time zone: XS converts them to the session's time zone and formats them
-with `strftime` (the zone is lost), fb-cpp gives the text of Firebird, as
-isql shows it: `12:34:56.7890 Europe/Bucharest`.
-
-`execute_array` of 20000 rows of 5 columns, in batches (best of 5 rounds):
-XS 0.169 s, fb-cpp 0.197 s, FFI 0.415 s; one `execute` for each row takes
-2.9 s.
+- BLOBs are faster than XS by about a third. fb-cpp reads and writes them
+  in segments of 64 kB, while XS asks for the BLOB's length before reading
+  it.
+- The rest is slower than XS, because DBI calls a driver written in Perl
+  through its dispatcher, and the Perl side does the work of the other
+  drivers.
+  - An insert takes about 40 µs more a row than in XS.
+  - A fetched TIMESTAMP is formatted in Perl (`ib_timestampformat`), as in
+    DBD::FirebirdFFI and DBD::FirebirdPP. A row without dates goes from C++
+    to DBI as it is.
+- The prototype read rows faster than XS (0.117 s), but it gave ISO dates
+  only, and none of the shared attributes. Keeping the statement methods in
+  C++, with DBI's `Driver.xst` as DBD::Firebird does, would bring that
+  speed back.
 
 ## Code size
 
-|                                   | XS (ISC API) | fb-cpp prototype |
+|                                   | XS (ISC API) | DBD::FirebirdCpp |
 |-----------------------------------|--------------|------------------|
-| C or C++ of the driver            | 7676 lines (`dbdimp.c`, `dbdimp.h`, `Firebird.xs`) | 722 lines (`FirebirdCpp.xs`) |
-| Perl of the driver                | 1218 lines (`Firebird.pm`) | 292 lines |
-| parameters and rows to and from text | 644 lines (`ib_fill_isqlda`, `dbd_st_fetch`) | 195 lines |
-| library to build                  | none          | fb-cpp: 10033 lines, built in 8 s |
-| shared object (stripped)          | 204 kB        | 502 kB (fb-cpp linked in, and libstdc++) |
-
-| batches and scrollable cursors    | 453 lines of C | 184 lines (147 of C++, 37 of Perl) |
-
-The XS driver does much more, so only the rows below the second compare like
-with like (and the XS batches flush by size and take savepoints, which the
-prototype does not). The row of conversions is where fb-cpp saves code: its parameter setters
-parse text into every type (`setString`), and the types of Firebird 4.0
-(INT128, DECFLOAT, time zones) come as text through it without code of the
-driver's.
+| C or C++ of the driver            | 9992 lines (`dbdimp.c`, `dbdimp.h`, `Firebird.xs`) | 1234 lines (`FirebirdCpp.xs`) |
+| Perl of the driver                | 1717 lines (`Firebird.pm`) | 1067 lines, with the POD (and the 2018 lines shared with the other drivers) |
+| library                           | none          | fb-cpp: 2662 lines of C++ compiled, 12233 of headers |
+| shared object (stripped)          | 204 kB        | 414 kB (fb-cpp linked in) |
 
 ## What it shows
 
-- fb-cpp builds without its CMake and vcpkg setup: 14 files of C++20, no
-  Boost, in seconds; a `Makefile.PL` can do it.
-- The speed is that of XS or better, except where the driver is in Perl: the
-  backend should keep the statement methods in C++ (DBI's `Driver.xst`), as
-  DBD::Firebird does, and share the Perl side (attributes, catalog, info)
-  with the other drivers through DBD::Firebird::Driver.
-- What MakeMaker defines on the command line (`VERSION`, `XS_VERSION`) must
-  be hidden from fb-cpp's headers, and `class` cannot name an XS parameter.
-- fb-cpp's `Statement::execute` always passes the output metadata; for a
-  statement without columns the prototype calls `IStatement::execute` itself,
-  with none.
-- The SQLSTATE: fb-cpp reads only the one the server sends;
-  `fb_sqlstate` of the client gives it for every error, as the ISC API does.
+- fb-cpp builds without its CMake and vcpkg setup, from a `Makefile.PL`:
+  what MakeMaker defines on the command line (`VERSION`, `XS_VERSION`) must
+  be kept from fb-cpp's sources, and `class` cannot name an XS parameter.
+- fb-cpp's own parameter setters parse text themselves and refuse some of
+  what Firebird takes (`' 4'`, `'17:14'`); a message of text parameters that
+  the server converts gives the behaviour of the other drivers, with less
+  code.
+- fb-cpp's `Statement::execute` always passes the output metadata, and its
+  `fetchAbsolute` takes an unsigned position (not one from the end): the
+  driver calls the OO API for those, through `getStatementHandle`.
 - fb-cpp's `BatchCompletionState::getStatus` copies the status vector of an
-  `IStatus` that it then disposes of: the strings of the error (a table or
-  constraint name) are freed memory. The prototype reads the completion
-  state through `IBatchCompletionState` while the status is there.
-- fb-cpp's `fetchAbsolute` takes an unsigned position, so not one from the
-  end (-1 is the last row); the prototype calls the result set for it.
-- The Perl side could take the batches and `fb_scroll` from
-  DBD::Firebird::Common as they are: a backend on fb-cpp fits the code the
-  drivers share.
+  `IStatus` that it then disposes of: the strings of the error are freed
+  memory. The driver reads `IBatchCompletionState` itself.
+- The server keeps the messages of the first errors of a batch only
+  (`DETAILED_ERRORS`, 256 at most): the rows after those run alone.
+- A server before 6.0 checks the length of a text parameter it need not
+  convert in the first row of a batch only: VARCHAR parameters are declared
+  one byte longer, so the server checks each value.
+- The objects of a connection belong to the process that made it: a forked
+  child leaves them alone when it ends, not to end the parent's connection.

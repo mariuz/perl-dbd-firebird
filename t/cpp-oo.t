@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!perl
 #
 #   DBD::FirebirdCpp: what the OO API adds: the types of Firebird 4.0,
 #   scrollable cursors (fb_scroll) and execute_array in batches (IBatch)
@@ -8,11 +8,21 @@ use warnings;
 use Test::More;
 use DBI;
 
-my $dsn = $ENV{DBI_DSN} && $ENV{DBI_DSN} =~ /^dbi:FirebirdCpp:/ ? $ENV{DBI_DSN}
-    : $ENV{FIREBIRD_DATABASE} ? "dbi:FirebirdCpp:db=$ENV{FIREBIRD_DATABASE}"
-    :                           undef;
-plan skip_all => 'set FIREBIRD_DATABASE or DBI_DSN' unless $dsn;
-my ( $user, $pass ) = ( $ENV{ISC_USER} // 'SYSDBA', $ENV{ISC_PASSWORD} // 'masterkey' );
+use lib 't', '.';
+use TestFirebird;
+
+# the test database, with DBD::FirebirdCpp when it was built (with a C++20
+# compiler and the headers of Firebird 4.0 or later)
+my $T = TestFirebird->new;
+my ( $ref, $error_str ) = $T->connect_to_database( { RaiseError => 1, PrintError => 0 } );
+plan skip_all => "no connection: $error_str" if $error_str;
+plan skip_all => 'DBD::FirebirdCpp has no embedded engine' if $T->{tdsn} =~ /^dbi:FirebirdEmbedded:/i;
+$ref->disconnect;
+plan skip_all => "DBD::FirebirdCpp was not built: " . ( split /\n| \(/, $@ )[0]
+  unless eval { require DBD::FirebirdCpp; 1 };
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird\w*:/dbi:FirebirdCpp:/i;
+$dsn =~ s/;?ib_charset=[^;]*//i;
+my ( $user, $pass ) = ( $T->{user}, $T->{pass} );
 
 my $dbh = DBI->connect( $dsn, $user, $pass, { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
 my ($engine) = $dbh->selectrow_array(q{SELECT RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') FROM RDB$DATABASE});
@@ -25,7 +35,8 @@ my $t = 'FBCPP_OO' . $$;
 eval { local $dbh->{RaiseError} = 1; $dbh->do("DROP TABLE $t") };
 $dbh->do("CREATE TABLE $t (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR(10), N NUMERIC(9,2))");
 
-# ---- the types of Firebird 4.0: converted by fb-cpp, no code of the driver's ----
+# ---- the types of Firebird 4.0: converted by fb-cpp, no code of the driver's
+# (the times with a time zone as the other drivers give them) ----
 SKIP: {
     skip 'the types of Firebird 4.0 need a server and a client of 4.0', 7 if $major < 4 || $client < 4;
     my $one = sub {
@@ -38,10 +49,11 @@ SKIP: {
         '12345678901234567890123456789012.3456', 'NUMERIC(38,4)';
     is $one->( 'DECFLOAT(16)', '1.5E300' ), '1.5E+300', 'DECFLOAT(16)';
     is $one->( 'DECFLOAT(34)', '-0.000000000000000000000000000001' ), '-1E-30', 'DECFLOAT(34)';
-    is $one->( 'TIME WITH TIME ZONE', '12:34:56.789 Europe/Bucharest' ), '12:34:56.7890 Europe/Bucharest',
+    local $dbh->{fb_time_all} = 'ISO';
+    is $one->( 'TIME WITH TIME ZONE', '12:34:56.789 +03:00' ), '12:34:56.7890 +03:00',
         'TIME WITH TIME ZONE';
-    is $one->( 'TIMESTAMP WITH TIME ZONE', '2024-07-01 12:34:56.7891 America/Sao_Paulo' ),
-        '2024-07-01 12:34:56.7891 America/Sao_Paulo', 'TIMESTAMP WITH TIME ZONE';
+    is $one->( 'TIMESTAMP WITH TIME ZONE', '2024-07-01 12:34:56.7891 -03:00' ),
+        '2024-07-01 12:34:56.7891 -03:00', 'TIMESTAMP WITH TIME ZONE';
     ok !eval { $one->( 'DECFLOAT(16)', 'x' ); 1 }, 'a value that is not a number fails';
 }
 

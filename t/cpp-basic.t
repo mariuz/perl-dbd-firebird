@@ -1,21 +1,33 @@
-#!/usr/bin/perl
+#!perl
 #
 #   DBD::FirebirdCpp: attachments, transactions, statements and BLOBs.
-#   The database is $FIREBIRD_DATABASE (or $DBI_DSN), the user $ISC_USER.
 #
 use strict;
 use warnings;
 use Test::More;
 use DBI;
 
-my $dsn = $ENV{DBI_DSN} && $ENV{DBI_DSN} =~ /^dbi:FirebirdCpp:/ ? $ENV{DBI_DSN}
-    : $ENV{FIREBIRD_DATABASE} ? "dbi:FirebirdCpp:db=$ENV{FIREBIRD_DATABASE}"
-    :                           undef;
-plan skip_all => 'set FIREBIRD_DATABASE or DBI_DSN' unless $dsn;
-my ( $user, $pass ) = ( $ENV{ISC_USER} // 'SYSDBA', $ENV{ISC_PASSWORD} // 'masterkey' );
+use lib 't', '.';
+use TestFirebird;
+
+# the test database, with DBD::FirebirdCpp when it was built (with a C++20
+# compiler and the headers of Firebird 4.0 or later)
+my $T = TestFirebird->new;
+my ( $ref, $error_str ) = $T->connect_to_database( { RaiseError => 1, PrintError => 0 } );
+plan skip_all => "no connection: $error_str" if $error_str;
+plan skip_all => 'DBD::FirebirdCpp has no embedded engine' if $T->{tdsn} =~ /^dbi:FirebirdEmbedded:/i;
+$ref->disconnect;
+plan skip_all => "DBD::FirebirdCpp was not built: " . ( split /\n| \(/, $@ )[0]
+  unless eval { require DBD::FirebirdCpp; 1 };
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird\w*:/dbi:FirebirdCpp:/i;
+$dsn =~ s/;?ib_charset=[^;]*//i;
+my ( $user, $pass ) = ( $T->{user}, $T->{pass} );
 
 my $dbh = DBI->connect( $dsn, $user, $pass, { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
 ok $dbh, 'connect';
+$dbh->{LongReadLen} = 1 << 20;
+$dbh->{fb_time_all} = 'ISO';
+my $false = $] >= 5.036 ? !!0 : 0;    # (a boolean, as the other drivers give it)
 like( DBD::FirebirdCpp::client_version(), qr/^fb-cpp, Firebird client \d+\.\d+/, 'client version' );
 ok $dbh->ping, 'ping';
 
@@ -50,7 +62,7 @@ ok $r->[9] eq $long, 'a text BLOB of 200 kB';
 ok $r->[10] eq $bin, 'a binary BLOB of 70 kB';
 is $r->[11], 'ab   ', 'CHAR is padded';
 $r = $sth->fetchrow_arrayref;
-is_deeply $r, [ 2, undef, '-0.05', '0.0001', undef, undef, undef, undef, 0, undef, undef, undef ], 'NULLs';
+is_deeply $r, [ 2, undef, '-0.05', '0.0001', undef, undef, undef, undef, $false, undef, undef, undef ], 'NULLs';
 $r = $sth->fetchrow_arrayref;
 is_deeply [ @$r[ 0 .. 7 ] ], [ 3, 'three', '7.00', '1.0000', -2, '1900-01-01', '00:00:00.0000', '2000-01-01 00:00:00.0000' ],
     'scaled whole numbers';

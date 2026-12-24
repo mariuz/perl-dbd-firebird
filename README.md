@@ -52,6 +52,14 @@ only: it speaks the Firebird wire protocol itself and does not need the client
 library either. Events, the services API and some other features
 are still missing; see `perldoc DBD::FirebirdPP`.
 
+`DBD::FirebirdCpp` (`dbi:FirebirdCpp:`) is a driver on
+[fb-cpp](https://github.com/asfernandes/fb-cpp), the C++ wrapper of the OO
+API of Firebird, which comes with the distribution. It is built too when a
+C++20 compiler and the headers of Firebird 4.0 or later are found (Linux, the
+BSDs, macOS); `perl Makefile.PL --no-cpp` leaves it out. Events, the
+services API, arrays and streaming BLOBs are still missing; see
+`perldoc DBD::FirebirdCpp` and [cpp/README.md](cpp/README.md).
+
 ## Installation
 
 From CPAN:

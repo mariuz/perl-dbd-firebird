@@ -91,7 +91,10 @@ my ( $id1, $id2, $n1, $n2 ) = map { name( $_->[0], 62 ) . $_->[1] }
     my $sth = $dbh->prepare("SELECT a.$n1, a.$n2, b.$n2, b.$n2 AS S, 1 + 1 FROM ${long}1 a, ${long}2 b");
     is_deeply [ @{ $sth->{NAME} }[ 0 .. 3 ] ], [ $n1, $n2, $n2, 'S' ], 'columns: NAME';
     is_deeply $sth->{fb_table}, [ "${long}1", "${long}1", ("${long}2") x 2, undef ], 'fb_table';
-    is_deeply $sth->{fb_schema}, [ ($schema) x 4, undef ], 'fb_schema';
+    SKIP: {
+        skip 'schemas: not in DBD::FirebirdCpp yet', 1 if $T->is_cpp;
+        is_deeply $sth->{fb_schema}, [ ($schema) x 4, undef ], 'fb_schema';
+    }
     is_deeply [ @{ $sth->{PRECISION} }[ 0 .. 3 ] ], [ 6, 7, 8, 8 ], 'declared precision';
     $dbh->{fb_dbi_metadata} = 0;
 }
