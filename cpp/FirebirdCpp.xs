@@ -344,7 +344,7 @@ static SV *column_sv(pTHX_ St *s, Tr *t, unsigned i, const Descriptor &d, const 
 
     case DescriptorAdjustedType::BOOLEAN: {
         bool b = *reinterpret_cast<const std::uint8_t *>(data) != 0;
-#if PERL_VERSION_GE(5, 36, 0)
+#if PERL_REVISION > 5 || PERL_REVISION == 5 && PERL_VERSION >= 36
         return newSVsv(boolSV(b));    /* a boolean, as the other drivers */
 #else
         return newSViv(b ? 1 : 0);
