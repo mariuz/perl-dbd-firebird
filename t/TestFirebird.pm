@@ -334,7 +334,7 @@ sub check_dsn {
             or die "Can't parse DBI DSN '$dsn'";
 
     return if $scheme !~ m{dbi}i;        # wrong scheme name
-    return if $driver !~ /^Firebird(?:FFI|PP)?\z/;    # wrong driver name
+    return if $driver !~ /^Firebird(?:FFI|PP|Cpp)?\z/;    # wrong driver name
     return if !$driver_dsn;              # wrong driver DSN
 
     return $dsn;
