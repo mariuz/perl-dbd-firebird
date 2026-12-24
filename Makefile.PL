@@ -89,6 +89,7 @@ BEGIN {
 my $interactive;
 my $ffi;
 my $pp;
+my $no_cpp = $ENV{DBD_FIREBIRD_NO_CPP};
 my $help;
 my $os = $^O;
 
@@ -96,6 +97,7 @@ GetOptions(
     interactive => \$interactive,
     ffi         => \$ffi,
     pp          => \$pp,
+    'no-cpp'    => \$no_cpp,
     help        => \$help,
 ) unless $EMBEDDED;
 
@@ -367,9 +369,25 @@ unless ($EMBEDDED) {
     }
 }
 
-# the subdirectories: embed/ when it has a Makefile.PL, not cpp/ (the fb-cpp
-# prototype, built on its own)
-$MakeParams{DIR} = [ grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ];
+# DBD::FirebirdCpp (cpp/) when a C++20 compiler builds fb-cpp here; its
+# Makefile.PL runs in this process and links as this driver does
+my $cpp;
+unless ($EMBEDDED) {
+    my $why = $no_cpp ? 'not asked for (--no-cpp or DBD_FIREBIRD_NO_CPP)' : cpp_missing($os);
+    if ($why) {
+        print "DBD::FirebirdCpp will not be built: $why.\n";
+    }
+    else {
+        print "Will build DBD::FirebirdCpp too (with $FB::CPP_CXX).\n";
+        no warnings 'once';    # (read by cpp/Makefile.PL)
+        $FB::CPP_LIBS      = $MakeParams{LIBS};
+        $FB::CPP_LDDLFLAGS = $MakeParams{LDDLFLAGS};
+        $cpp = 1;
+    }
+}
+
+# the subdirectories: embed/ when it has a Makefile.PL, cpp/ when it builds
+$MakeParams{DIR} = [ ( grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ), $cpp ? 'cpp' : () ];
 
 # And last but not least write the Makefile
 WriteMakefile1(%MakeParams);

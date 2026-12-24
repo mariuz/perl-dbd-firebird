@@ -21,7 +21,7 @@ plan skip_all => "no connection: $error_str" if $error_str;
 
 plan skip_all => 'DBD::FirebirdPP needs a server, not an embedded database'
   if $T->{tdsn} =~ /^dbi:FirebirdEmbedded:/i;
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI|PP)?:/dbi:FirebirdPP:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI|PP|Cpp)?:/dbi:FirebirdPP:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 
 sub connect_pp {

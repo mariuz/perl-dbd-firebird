@@ -15,7 +15,7 @@ use lib 't', '.';
 use TestFirebird;
 my $T = TestFirebird->new;
 
-plan skip_all => 'a test of DBD::FirebirdFFI' if $T->is_pp;
+plan skip_all => 'a test of DBD::FirebirdFFI' if $T->is_pp || $T->is_cpp;
 
 plan skip_all => 'FFI::Platypus is not installed'
   unless eval { require FFI::Platypus; FFI::Platypus->VERSION('1.00'); 1 };
@@ -27,7 +27,7 @@ plan skip_all => "no connection: $error_str" if $error_str;
 eval { DBI->install_driver('FirebirdFFI'); 1 }
   or plan skip_all => "DBD::FirebirdFFI cannot load: $@";
 
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI)?:/dbi:FirebirdFFI:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI|Cpp)?:/dbi:FirebirdFFI:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 
 sub connect_ffi {

@@ -10,8 +10,9 @@ use File::Basename;
 use File::Which ();
 
 use Config;
+use File::Spec;
 
-our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl
+our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl cpp_missing
     setup_for_cygwin
     locate_firebird check_and_set_devlibs alternative_locations
     search_fb_home_dirs search_fb_inc_dirs search_fb_lib_dirs
@@ -197,6 +198,37 @@ sub missing_compiler {
     my ($cc) = $Config{cc} =~ /^\s*(?|"([^"]+)"|(\S+))/ or return;
     return if File::Which::which($cc) || -x $cc;
     return "the C compiler '$cc' was not found";
+}
+
+=head2 cpp_missing
+
+Returns why DBD::FirebirdCpp cannot be built here, or nothing when it can:
+then C<$FB::CPP_CXX> is the C++ compiler. It needs Linux, a BSD or macOS (for
+now), the headers of Firebird 4.0 or later, and a compiler of C++20 that
+compiles fb-cpp: one of its sources is compiled to see.
+
+=cut
+
+sub cpp_missing {
+    my ($os) = @_;
+    return "not on $os yet" unless $os =~ /^(?:linux|freebsd|gnukfreebsd|netbsd|openbsd|darwin)\z/;
+    return 'no fb-cpp in cpp/fb-cpp' unless -f 'cpp/fb-cpp/src/fb-cpp/Statement.cpp';
+    my $inc = $FB::INC or return 'the Firebird headers were not found';
+    my $idl = File::Spec->catfile( $inc, 'firebird', 'IdlFbInterfaces.h' );
+    return "it needs the headers of Firebird 4.0 or later (in $inc)"
+        unless -f $idl && do { local ( @ARGV, $/ ) = $idl; <> =~ /class IInt128\b/ };
+
+    # the C++ compiler of the C compiler: gcc -> g++, clang -> clang++, cc -> c++
+    my $cxx = $ENV{CXX};
+    unless ($cxx) {
+        my ($cc) = $Config{cc} =~ /^\s*(\S+)/;
+        my %cxx = ( gcc => 'g++', clang => 'clang++', cc => 'c++' );
+        ( $cxx = $cc ) =~ s{(?:^|(?<=[-/]))(gcc|clang|cc)(-[\d.]+)?\z}{ $cxx{$1} . ( $2 // '' ) }e;
+    }
+    my $out  = `$cxx -std=c++20 -fsyntax-only -DFB_CPP_USE_BOOST_DLL=0 -DFB_CPP_USE_BOOST_MULTIPRECISION=0 -DFB_CPP_USE_BOOST_DECIMAL=0 -Icpp/fb-cpp/src/fb-cpp -Icpp/fb-cpp/src "-I$inc" cpp/fb-cpp/src/fb-cpp/Statement.cpp 2>&1`;
+    return "$cxx does not compile fb-cpp (C++20)" . ( $out =~ /^(.*error.*)$/m ? ": $1" : '' ) if $?;
+    $FB::CPP_CXX = $cxx;
+    return;
 }
 
 =head2 missing_for_pp
@@ -790,6 +822,12 @@ Without the client library as well, install only DBD::FirebirdPP
 (dbi:FirebirdPP:), a prototype of a driver in Perl only:
 
 % perl Makefile.PL --pp
+
+DBD::FirebirdCpp (dbi:FirebirdCpp:), on the C++ library fb-cpp, is built
+too when a C++20 compiler and the headers of Firebird 4.0 or later are
+found (on Linux, the BSDs and macOS); to leave it out:
+
+% perl Makefile.PL --no-cpp
 
 The tests requires the path to the test database, the user name and
 the password.  All options have defaults: DBI_USER = 'SYSDBA',

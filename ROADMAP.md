@@ -195,11 +195,16 @@ modern C++ wrapper over the Firebird OO API, instead of the legacy ISC API
 - [x] Get the OO API features of section 7 (scrollable cursors, IBatch) and
       the newer types (INT128, DECFLOAT, time zones) with less hand-written
       conversion code: in the prototype, `cpp/README.md`
-- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdCpp` /
+- [x] Ship it as an optional backend, e.g. `DBD::FirebirdCpp` /
       `dbi:FirebirdCpp:`, sharing the Perl side (attributes, catalog
-      methods, `fb_*` methods) with the XS driver
-- [ ] `Makefile.PL`: build it only when a C++ compiler and fb-cpp are found
-- [ ] Run the existing test suite against the fb-cpp backend in CI
+      methods, `fb_*` methods) with the XS driver: `DBD::FirebirdCpp`, on
+      `DBD::Firebird::Driver`, with fb-cpp in `cpp/fb-cpp`; not yet: events,
+      services, arrays, streaming BLOBs; `DBD_FIREBIRD_TEST_CPP=1 make test`
+- [x] `Makefile.PL`: build it only when a C++ compiler and fb-cpp are found:
+      when a C++20 compiler compiles fb-cpp with the headers of Firebird 4.0
+      or later (Linux, the BSDs, macOS); `--no-cpp` leaves it out
+- [x] Run the existing test suite against the fb-cpp backend in CI:
+      `DBD_FIREBIRD_TEST_CPP=1 make test`, with Firebird 4.0 and later
 
 ## 11. Rust backend (optional)
 

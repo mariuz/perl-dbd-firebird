@@ -3,9 +3,9 @@
  * (https://github.com/asfernandes/fb-cpp), a C++ wrapper of the OO API of
  * Firebird 3.0 and later.
  *
- * A prototype: attachments, transactions, statements and BLOBs. The values
- * of a row are converted here, in C++; the rest of the driver is in Perl,
- * shared with DBD::FirebirdFFI and DBD::FirebirdPP (DBD::Firebird::Driver).
+ * Attachments, transactions, statements and BLOBs. The values of a row are
+ * read here, in C++; the rest of the driver is in Perl, shared with the
+ * other drivers (DBD::Firebird::Driver).
  *
  * You may distribute under the terms of either the GNU General Public
  * License or the Artistic License, as specified in the Perl README file.
@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 /* MakeMaker defines VERSION and XS_VERSION, names that fb-cpp also has */
 #pragma push_macro("VERSION")
@@ -53,22 +54,60 @@ static Client &client()
 
 /* ---- the objects behind the Perl handles ---- */
 
+/* The objects of a connection belong to the process that made it: in a
+   forked child they are left alone (not detached, rolled back or freed),
+   which would end the parent's connection. */
 struct Att
 {
     std::unique_ptr<Attachment> att;
+    pid_t pid = getpid();
+    bool mine() const { return pid == getpid(); }
 };
 
 struct Tr
 {
     Att *att;
     std::unique_ptr<Transaction> tr;
+    pid_t pid = getpid();
 };
 
+/* a parameter in the input message of the driver */
+struct Param
+{
+    unsigned type;          /* SQL_VARYING, or SQL_BLOB, SQL_BOOLEAN, SQL_ARRAY as they are */
+    unsigned offset, null_offset, length;
+};
+
+/* A statement. Its parameters go to the server as text, which the server
+   converts, as with the other drivers (fb-cpp converts text itself, and
+   takes less: " 4" for an INTEGER, '17:14' for a TIME): an input message of
+   the driver's own. Its cursor is the driver's too, which fetches into
+   fb-cpp's output message, where fb-cpp reads the values. */
 struct St
 {
     Att *att;
     std::unique_ptr<Statement> st;
-    bool pending = false;   /* execute fetched a row that fetch has not given */
+    bool pending = false;       /* execute fetched a row that fetch has not given */
+    bool scrollable = false;
+    fb::IMessageMetadata *in_meta = nullptr;
+    std::vector<unsigned char> in_msg;
+    std::vector<Param> params;
+    fb::IResultSet *rs = nullptr;
+    pid_t pid = getpid();
+
+    void release_cursor()
+    {
+        if (rs)
+            rs->release();
+        rs = nullptr;
+    }
+
+    ~St()
+    {
+        release_cursor();
+        if (in_meta)
+            in_meta->release();
+    }
 };
 
 template <typename T> static SV *wrap(pTHX_ T *p, const char *cls)
@@ -209,42 +248,15 @@ static SV *describe(pTHX_ const std::vector<Descriptor> &descriptors)
 
 /* ---- values of a row ---- */
 
-static void two_digits(char *p, unsigned v)
-{
-    p[0] = (char) ('0' + v / 10 % 10);
-    p[1] = (char) ('0' + v % 10);
-}
-
-/* 2024-01-31, 12:34:56.7890, 2024-01-31 12:34:56.7890: as the XS driver */
-static SV *date_sv(pTHX_ unsigned y, unsigned m, unsigned d)
-{
-    char buf[16];
-    int n = snprintf(buf, sizeof buf, "%04u-", y);
-    two_digits(buf + n, m);
-    buf[n + 2] = '-';
-    two_digits(buf + n + 3, d);
-    return newSVpvn(buf, n + 5);
-}
-
-static SV *time_sv(pTHX_ unsigned h, unsigned mi, unsigned s, unsigned frac)
-{
-    char buf[16];
-    two_digits(buf, h);
-    buf[2] = ':';
-    two_digits(buf + 3, mi);
-    buf[5] = ':';
-    two_digits(buf + 6, s);
-    snprintf(buf + 8, 8, ".%04u", frac);
-    return newSVpvn(buf, 13);
-}
-
-static std::string read_blob(Att *a, Tr *t, const BlobId &id)
+/* a BLOB, up to max bytes (the driver reads LongReadLen + 1: more is too much) */
+static std::string read_blob(Att *a, Tr *t, const BlobId &id, size_t max)
 {
     Blob blob{*a->att, *t->tr, id};
     std::string data;
     std::vector<std::byte> buf(65535);
-    for (;;) {
-        unsigned n = blob.read(std::span<std::byte>(buf.data(), buf.size()));
+    while (data.size() < max) {
+        size_t want = max - data.size() < buf.size() ? max - data.size() : buf.size();
+        unsigned n = blob.read(std::span<std::byte>(buf.data(), want));
         if (!n)
             break;
         data.append(reinterpret_cast<const char *>(buf.data()), n);
@@ -253,14 +265,42 @@ static std::string read_blob(Att *a, Tr *t, const BlobId &id)
     return data;
 }
 
-/* a column of the current row; a BLOB is read whole */
-static SV *column_sv(pTHX_ St *s, Tr *t, unsigned i, const Descriptor &d, bool utf8)
+/* text as characters, when it is UTF-8 and the program asked for them */
+static SV *text_sv(pTHX_ const char *p, STRLEN len, bool utf8)
+{
+    SV *sv = newSVpvn(p, len);
+    if (utf8 && !is_utf8_invariant_string((const U8 *) p, len) && is_utf8_string((const U8 *) p, len))
+        SvUTF8_on(sv);
+    return sv;
+}
+
+static SV *pair_sv(pTHX_ SV *a, SV *b, SV *c = nullptr)
+{
+    AV *av = newAV();
+    av_push(av, a);
+    av_push(av, b);
+    if (c)
+        av_push(av, c);
+    return newRV_noinc((SV *) av);
+}
+
+/* How a row is read: the options of the statement handle */
+struct Fetch
+{
+    bool utf8;          /* text as characters (ib_enable_utf8) */
+    size_t blob_max;    /* the bytes of a BLOB to read: LongReadLen + 1 */
+};
+
+/* a column of the current row, as the Perl side of the driver finishes it
+   (DBD::Firebird::Driver): a date as its days since 1858-11-17, a time as
+   1/10000 s, a timestamp as [ days, time ], the time zone types with the
+   zone, NUMERIC as text with all its decimals, a BLOB as its bytes */
+static SV *column_sv(pTHX_ St *s, Tr *t, unsigned i, const Descriptor &d, const Fetch &f)
 {
     Statement &st = *s->st;
     if (st.isNull(i))
         return newSV(0);
 
-    fb::IUtil *util = client().getUtil();
     const std::byte *data = st.getOutputMessage().data() + d.offset;
 
     switch (d.adjustedType) {
@@ -302,55 +342,53 @@ static SV *column_sv(pTHX_ St *s, Tr *t, unsigned i, const Descriptor &d, bool u
     case DescriptorAdjustedType::DOUBLE:
         return newSVnv(*reinterpret_cast<const double *>(data));
 
-    case DescriptorAdjustedType::BOOLEAN:
-        return newSViv(*reinterpret_cast<const std::uint8_t *>(data) ? 1 : 0);
+    case DescriptorAdjustedType::BOOLEAN: {
+        bool b = *reinterpret_cast<const std::uint8_t *>(data) != 0;
+#if PERL_REVISION > 5 || PERL_REVISION == 5 && PERL_VERSION >= 36
+        return newSVsv(boolSV(b));    /* a boolean, as the other drivers */
+#else
+        return newSViv(b ? 1 : 0);
+#endif
+    }
 
     case DescriptorAdjustedType::STRING: {
-        /* the adjusted type is VARCHAR: a length and the bytes */
+        /* the adjusted type is VARCHAR: a length and the bytes. (CHAR in a
+           character set of several bytes is cut to its characters in Perl.) */
         std::uint16_t len = *reinterpret_cast<const std::uint16_t *>(data);
-        SV *sv = newSVpvn(reinterpret_cast<const char *>(data) + 2, len);
-        if (utf8 && d.charSetId == 4)
-            SvUTF8_on(sv);
-        return sv;
+        return text_sv(aTHX_ reinterpret_cast<const char *>(data) + 2, len, f.utf8);
     }
 
-    case DescriptorAdjustedType::DATE: {
-        unsigned y, m, dd;
-        util->decodeDate(*reinterpret_cast<const ISC_DATE *>(data), &y, &m, &dd);
-        return date_sv(aTHX_ y, m, dd);
-    }
+    case DescriptorAdjustedType::DATE:
+        return newSViv(*reinterpret_cast<const ISC_DATE *>(data));
 
-    case DescriptorAdjustedType::TIME: {
-        unsigned h, mi, sec, frac;
-        util->decodeTime(*reinterpret_cast<const ISC_TIME *>(data), &h, &mi, &sec, &frac);
-        return time_sv(aTHX_ h, mi, sec, frac);
-    }
+    case DescriptorAdjustedType::TIME:
+        return newSVuv(*reinterpret_cast<const ISC_TIME *>(data));
 
     case DescriptorAdjustedType::TIMESTAMP: {
         const ISC_TIMESTAMP *ts = reinterpret_cast<const ISC_TIMESTAMP *>(data);
-        unsigned y, m, dd, h, mi, sec, frac;
-        util->decodeDate(ts->timestamp_date, &y, &m, &dd);
-        util->decodeTime(ts->timestamp_time, &h, &mi, &sec, &frac);
-        SV *sv = date_sv(aTHX_ y, m, dd);
-        sv_catpvs(sv, " ");
-        SV *t = time_sv(aTHX_ h, mi, sec, frac);
-        sv_catsv(sv, t);
-        SvREFCNT_dec(t);
-        return sv;
+        return pair_sv(aTHX_ newSViv(ts->timestamp_date), newSVuv(ts->timestamp_time));
+    }
+
+    case DescriptorAdjustedType::TIME_TZ: {
+        const ISC_TIME_TZ *tz = reinterpret_cast<const ISC_TIME_TZ *>(data);
+        return pair_sv(aTHX_ newSVuv(tz->utc_time), newSVuv(tz->time_zone));
+    }
+
+    case DescriptorAdjustedType::TIMESTAMP_TZ: {
+        const ISC_TIMESTAMP_TZ *tz = reinterpret_cast<const ISC_TIMESTAMP_TZ *>(data);
+        return pair_sv(aTHX_ newSViv(tz->utc_timestamp.timestamp_date),
+            newSVuv(tz->utc_timestamp.timestamp_time), newSVuv(tz->time_zone));
     }
 
     case DescriptorAdjustedType::BLOB: {
-        if (d.subType == 1 || d.subType == 0) {
-            BlobId id;
-            std::memcpy(&id.id, data, sizeof id.id);
-            std::string bytes = read_blob(s->att, t, id);
-            SV *sv = newSVpvn(bytes.data(), bytes.size());
-            if (utf8 && d.subType == 1 && d.charSetId == 4)
-                SvUTF8_on(sv);
-            return sv;
-        }
-        break;
+        BlobId id;
+        std::memcpy(&id.id, data, sizeof id.id);
+        std::string bytes = read_blob(s->att, t, id, f.blob_max);
+        return text_sv(aTHX_ bytes.data(), bytes.size(), f.utf8 && d.subType == 1);
     }
+
+    case DescriptorAdjustedType::ARRAY:
+        return newSV(0);    /* (not read yet) */
 
     default: {
         /* INT128, DECFLOAT, the time zones: fb-cpp makes the text */
@@ -382,38 +420,96 @@ static Values values_of(pTHX_ AV *av, size_t n)
     return v;
 }
 
-/* the parameters into the statement's input message; fb-cpp converts the
-   text to each type (it throws on a value it cannot convert) */
-static void set_params(St *s, Tr *t, const Values &v)
+/* the bytes of a value of a parameter sent as text, which the server converts */
+static const unsigned TEXT_LENGTH = 255;
+
+/* the input message of the driver: the parameters as text (VARCHAR), but a
+   BLOB, a BOOLEAN and an ARRAY as they are; text in its character set */
+static void text_params(St *s)
 {
-    Statement &st = *s->st;
-    const auto &in = st.getInputDescriptors();
-    for (unsigned i = 0; i < in.size(); i++) {
+    impl::StatusWrapper status{client()};
+    auto handle = s->st->getStatementHandle();
+    fb::IMessageMetadata *orig = handle->getInputMetadata(&status);
+    fb::IMetadataBuilder *b = nullptr;
+    try {
+        unsigned n = orig->getCount(&status);
+        b = orig->getBuilder(&status);
+        for (unsigned i = 0; i < n; i++) {
+            unsigned type = orig->getType(&status, i);
+            if (type == SQL_BLOB || type == SQL_BOOLEAN || type == SQL_ARRAY)
+                continue;
+            b->setType(&status, i, SQL_VARYING);
+            if (type == SQL_VARYING) {
+                /* not the length of the column: a server before 6.0 checks a
+                   value that it need not convert in the first row of a batch
+                   only, and stores longer ones of the other rows (as
+                   DBD::FirebirdPP) */
+                b->setLength(&status, i, orig->getLength(&status, i) + 1);
+            }
+            else if (type != SQL_TEXT) {
+                b->setLength(&status, i, TEXT_LENGTH);
+                b->setCharSet(&status, i, 0);    /* NONE */
+                b->setScale(&status, i, 0);
+                b->setSubType(&status, i, 0);
+            }
+        }
+        s->in_meta = b->getMetadata(&status);
+        b->release();
+        b = nullptr;
+        orig->release();
+        orig = nullptr;
+        for (unsigned i = 0; i < n; i++)
+            s->params.push_back(Param{s->in_meta->getType(&status, i), s->in_meta->getOffset(&status, i),
+                s->in_meta->getNullOffset(&status, i), s->in_meta->getLength(&status, i)});
+        s->in_msg.assign(s->in_meta->getMessageLength(&status), 0);
+    }
+    catch (...) {
+        if (b)
+            b->release();
+        if (orig)
+            orig->release();
+        throw;
+    }
+}
+
+/* the values into the input message of the driver */
+static void set_text_params(St *s, Tr *t, const Values &v)
+{
+    unsigned char *msg = s->in_msg.data();
+    for (unsigned i = 0; i < s->params.size(); i++) {
+        const Param &p = s->params[i];
         if (!v[i]) {
-            st.setNull(i);
+            *reinterpret_cast<ISC_SHORT *>(msg + p.null_offset) = -1;
             continue;
         }
-        switch (in[i].adjustedType) {
-        case DescriptorAdjustedType::BLOB: {
+        *reinterpret_cast<ISC_SHORT *>(msg + p.null_offset) = 0;
+        const std::string &value = *v[i];
+        switch (p.type) {
+        case SQL_BLOB: {
             Blob blob{*s->att->att, *t->tr};
-            blob.write(std::span<const std::byte>(reinterpret_cast<const std::byte *>(v[i]->data()), v[i]->size()));
+            blob.write(std::span<const std::byte>(reinterpret_cast<const std::byte *>(value.data()), value.size()));
             blob.close();
-            st.setBlobId(i, blob.getId());
+            std::memcpy(msg + p.offset, &blob.getId().id, sizeof(ISC_QUAD));
             break;
         }
-        case DescriptorAdjustedType::BOOLEAN: {
-            const std::string &b = *v[i];
-            st.setBool(i, !(b.empty() || b == "0" || b == "false" || b == "FALSE"));
+        case SQL_BOOLEAN:
+            msg[p.offset] = !(value.empty() || value == "0") ? 1 : 0;
             break;
-        }
+        case SQL_VARYING:
+            if (value.size() > p.length)
+                throw FbCppException("a value of more than " + std::to_string(p.length)
+                    + " bytes for parameter " + std::to_string(i + 1));
+            *reinterpret_cast<std::uint16_t *>(msg + p.offset) = (std::uint16_t) value.size();
+            std::memcpy(msg + p.offset + 2, value.data(), value.size());
+            break;
         default:
-            st.setString(i, *v[i]);
+            throw FbCppException("parameter " + std::to_string(i + 1) + ": its type is not supported");
         }
     }
 }
 
 /* the current row as a reference to an array, or the error */
-static SV *row_rv(pTHX_ St *s, Tr *t, bool utf8)
+static SV *row_rv(pTHX_ St *s, Tr *t, const Fetch &f)
 {
     DECLARE_ERROR
     const auto &out = s->st->getOutputDescriptors();
@@ -421,7 +517,7 @@ static SV *row_rv(pTHX_ St *s, Tr *t, bool utf8)
     av_extend(av, out.size());
     try {
         for (unsigned i = 0; i < out.size(); i++)
-            av_push(av, column_sv(aTHX_ s, t, i, out[i], utf8));
+            av_push(av, column_sv(aTHX_ s, t, i, out[i], f));
     }
     catch (...) {
         exception_error(code, state, message);
@@ -439,9 +535,11 @@ static bool is_select(Statement &st)
     return st.getType() == StatementType::SELECT || st.getType() == StatementType::SELECT_FOR_UPDATE;
 }
 
-/* a batch: IBatch directly, for its completion state. (fb-cpp's
+/* A batch: IBatch directly, for its completion state. (fb-cpp's
    BatchCompletionState::getStatus copies the status vector of an IStatus
-   that it then disposes of: the strings of the errors are freed.) */
+   that it then disposes of: the strings of the errors are freed.) The rows
+   go as text in the driver's input message, as with execute, and the server
+   converts them. */
 struct RowResult
 {
     long count = 0;
@@ -451,64 +549,114 @@ struct RowResult
     std::string state, message;
 };
 
+static const unsigned BATCH_BUFFER = 16 << 20;   /* the server's buffer for a batch */
+static const unsigned BATCH_FLUSH = 8 << 20;     /* execute when there is this much */
+
+static void execute_sql(St *s, Tr *t, const char *sql)
+{
+    impl::StatusWrapper status{client()};
+    s->att->att->getHandle()->execute(&status, t->tr->getHandle().get(), 0, sql, SQL_DIALECT_V6,
+        nullptr, nullptr, nullptr, nullptr);
+}
+
+/* A batch runs in a savepoint: a server before 6.0 fails the whole batch
+   on a conversion error (after applying the rows before it); then the
+   savepoint is rolled back and its rows are left to run alone. */
 static void run_batch(St *s, Tr *t, const std::vector<Values> &rows, std::vector<RowResult> &result)
 {
-    Statement &st = *s->st;
     fb::IUtil *util = client().getUtil();
     impl::StatusWrapper status{client()};
+    size_t most = s->in_msg.empty() ? rows.size() : BATCH_FLUSH / s->in_msg.size();
+    if (!most)
+        most = 1;
 
-    fb::IXpbBuilder *xpb = util->getXpbBuilder(&status, fb::IXpbBuilder::BATCH, nullptr, 0);
-    xpb->insertInt(&status, fb::IBatch::TAG_MULTIERROR, 1);
-    xpb->insertInt(&status, fb::IBatch::TAG_RECORD_COUNTS, 1);
-    fb::IBatch *batch = st.getStatementHandle()->createBatch(
-        &status, st.getInputMetadata().get(), xpb->getBufferLength(&status), xpb->getBuffer(&status));
-    xpb->dispose();
+    for (size_t from = 0; from < rows.size(); from += most) {
+        size_t to = from + most < rows.size() ? from + most : rows.size();
+        fb::IXpbBuilder *xpb = util->getXpbBuilder(&status, fb::IXpbBuilder::BATCH, nullptr, 0);
+        xpb->insertInt(&status, fb::IBatch::TAG_MULTIERROR, 1);
+        xpb->insertInt(&status, fb::IBatch::TAG_RECORD_COUNTS, 1);
+        xpb->insertInt(&status, fb::IBatch::TAG_BUFFER_BYTES_SIZE, BATCH_BUFFER);
+        xpb->insertInt(&status, fb::IBatch::TAG_DETAILED_ERRORS, 256);    /* (the most there can be) */
+        fb::IBatch *batch = s->st->getStatementHandle()->createBatch(
+            &status, s->in_meta, xpb->getBufferLength(&status), xpb->getBuffer(&status));
+        xpb->dispose();
 
-    std::vector<size_t> added;  /* the rows in the batch, in order */
-    fb::IBatchCompletionState *cs = nullptr;
-    try {
-        for (size_t k = 0; k < rows.size(); k++) {
-            RowResult &r = result[k];
-            try {
-                set_params(s, t, rows[k]);
-            }
-            catch (...) {
-                /* a value that does not convert: the error of this row only */
-                exception_error(r.code, r.state, r.message);
-                r.done = r.failed = true;
-                continue;
-            }
-            batch->add(&status, 1, st.getInputMessage().data());
-            added.push_back(k);
-        }
-        if (!added.empty()) {
-            cs = batch->execute(&status, t->tr->getHandle().get());
-            auto row_status = client().newStatus();
-            for (size_t j = 0; j < added.size(); j++) {
-                RowResult &r = result[added[j]];
-                int state = cs->getState(&status, (unsigned) j);
-                r.done = true;
-                if (state == fb::IBatchCompletionState::EXECUTE_FAILED) {
-                    r.failed = true;
-                    row_status->init();
-                    cs->getStatus(&status, row_status.get(), (unsigned) j);
-                    /* read while the strings of the status are there */
-                    status_error(row_status->getErrors(), r.code, r.state, r.message);
+        std::vector<size_t> added;  /* the rows in the batch, in order */
+        fb::IBatchCompletionState *cs = nullptr;
+        bool savepoint = false;
+        try {
+            for (size_t k = from; k < to; k++) {
+                RowResult &r = result[k];
+                try {
+                    set_text_params(s, t, rows[k]);
                 }
-                else
-                    r.count = state == fb::IBatchCompletionState::SUCCESS_NO_INFO ? -1 : state;
+                catch (...) {
+                    exception_error(r.code, r.state, r.message);
+                    r.done = r.failed = true;
+                    continue;
+                }
+                batch->add(&status, 1, s->in_msg.data());
+                added.push_back(k);
             }
-            cs->dispose();
-            cs = nullptr;
+            if (!added.empty()) {
+                execute_sql(s, t, "SAVEPOINT DBD_FB_BATCH");
+                savepoint = true;
+                try {
+                    cs = batch->execute(&status, t->tr->getHandle().get());
+                }
+                catch (const DatabaseException &) {
+                    savepoint = false;
+                    execute_sql(s, t, "ROLLBACK TO SAVEPOINT DBD_FB_BATCH");
+                    batch->release();
+                    batch = nullptr;
+                    continue;
+                }
+                auto row_status = client().newStatus();
+                unsigned failures = 0;
+                for (size_t j = 0; j < added.size(); j++) {
+                    RowResult &r = result[added[j]];
+                    int state = cs->getState(&status, (unsigned) j);
+                    if (state == fb::IBatchCompletionState::EXECUTE_FAILED) {
+                        /* the server has the messages of the first errors
+                           only (DETAILED_ERRORS): the others run alone */
+                        if (++failures > 256)
+                            continue;
+                        row_status->init();
+                        cs->getStatus(&status, row_status.get(), (unsigned) j);
+                        if (!(row_status->getState() & fb::IStatus::STATE_ERRORS))
+                            continue;
+                        r.done = r.failed = true;
+                        /* read while the strings of the status are there */
+                        status_error(row_status->getErrors(), r.code, r.state, r.message);
+                    }
+                    else {
+                        r.done = true;
+                        r.count = state == fb::IBatchCompletionState::SUCCESS_NO_INFO ? -1 : state;
+                    }
+                }
+                cs->dispose();
+                cs = nullptr;
+                savepoint = false;
+                execute_sql(s, t, "RELEASE SAVEPOINT DBD_FB_BATCH ONLY");
+            }
         }
-    }
-    catch (...) {
-        if (cs)
-            cs->dispose();
+        catch (...) {
+            if (cs)
+                cs->dispose();
+            if (batch)
+                batch->release();
+            if (savepoint) {
+                /* not half a batch: its rows are left to run alone */
+                try {
+                    execute_sql(s, t, "ROLLBACK TO SAVEPOINT DBD_FB_BATCH");
+                }
+                catch (...) {
+                }
+            }
+            throw;
+        }
         batch->release();
-        throw;
     }
-    batch->release();
 }
 
 MODULE = DBD::FirebirdCpp    PACKAGE = DBD::FirebirdCpp::API
@@ -620,7 +768,12 @@ DESTROY(self)
     SV *self
   CODE:
     Att *a = INT2PTR(Att *, SvIV(SvRV(self)));
-    if (a) {
+    if (a && !a->mine()) {
+        (void) a->att.release();
+        delete a;
+        sv_setiv(SvRV(self), 0);
+    }
+    else if (a) {
         try {
             if (a->att && a->att->isValid())
                 a->att->disconnect();
@@ -722,7 +875,12 @@ DESTROY(self)
     SV *self
   CODE:
     Tr *t = INT2PTR(Tr *, SvIV(SvRV(self)));
-    if (t) {
+    if (t && t->pid != getpid()) {
+        (void) t->tr.release();
+        delete t;
+        sv_setiv(SvRV(self), 0);
+    }
+    else if (t) {
         try {
             if (t->tr && t->tr->isValid() && t->tr->getState() == TransactionState::ACTIVE)
                 t->tr->rollback();
@@ -755,6 +913,8 @@ prepare(cls, att, tr, sql, dialect, scrollable)
         if (scrollable)
             o.setCursorType(CursorType::SCROLLABLE);
         s->st = std::make_unique<Statement>(*a->att, *t->tr, string_of(aTHX_ sql), o);
+        s->scrollable = scrollable != 0;
+        text_params(s);
     CATCH
     if (failed)
         delete s;
@@ -800,32 +960,37 @@ execute(self, tr, values)
     Tr *t = unwrap<Tr>(aTHX_ tr, "DBD::FirebirdCpp::API::Tr");
     Values v = values_of(aTHX_ values, s->st->getInputDescriptors().size());
     RETVAL = 0;
+    s->release_cursor();
+    s->pending = false;
     TRY
         Statement &st = *s->st;
-        set_params(s, t, v);
-        if (st.getOutputDescriptors().empty()
-            && st.getType() != StatementType::SELECT && st.getType() != StatementType::SELECT_FOR_UPDATE) {
-            /* no output message: so the remote client can defer the execute
-               and send it with the next packet, as the ISC API does */
-            impl::StatusWrapper status{client()};
-            st.getStatementHandle()->execute(&status, t->tr->getHandle().get(), st.getInputMetadata().get(),
-                st.getInputMessage().data(), nullptr, nullptr);
-            RETVAL = 1;
+        set_text_params(s, t, v);
+        impl::StatusWrapper status{client()};
+        auto handle = st.getStatementHandle();
+        if (is_select(st)) {
+            s->rs = handle->openCursor(&status, t->tr->getHandle().get(), s->in_meta, s->in_msg.data(),
+                st.getOutputMetadata().get(), s->scrollable ? fb::IStatement::CURSOR_TYPE_SCROLLABLE : 0);
         }
-        else
-            RETVAL = st.execute(*t->tr) ? 1 : 0;
-        s->pending = RETVAL && (st.getType() == StatementType::SELECT
-                                || st.getType() == StatementType::SELECT_FOR_UPDATE
-                                || !st.getOutputDescriptors().empty());
+        else {
+            /* EXECUTE PROCEDURE, a RETURNING: the row into the output message.
+               (Without one, the remote client can defer the execute and send
+               it with the next packet, as the ISC API does.) */
+            bool row = !st.getOutputDescriptors().empty();
+            handle->execute(&status, t->tr->getHandle().get(), s->in_meta, s->in_msg.data(),
+                row ? st.getOutputMetadata().get() : nullptr, row ? st.getOutputMessage().data() : nullptr);
+            s->pending = row;
+        }
+        RETVAL = 1;
     CATCH
   OUTPUT:
     RETVAL
 
 SV *
-fetch(self, tr, utf8)
+fetch(self, tr, utf8, blob_max)
     SV *self
     SV *tr
     int utf8
+    UV blob_max
   CODE:
     DECLARE_ERROR
     St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
@@ -836,54 +1001,52 @@ fetch(self, tr, utf8)
             s->pending = false;
             row = true;
         }
-        else if (s->st->getType() == StatementType::SELECT
-                 || s->st->getType() == StatementType::SELECT_FOR_UPDATE)
-            row = s->st->fetchNext();
+        else if (s->rs) {
+            impl::StatusWrapper status{client()};
+            row = s->rs->fetchNext(&status, s->st->getOutputMessage().data()) == fb::IStatus::RESULT_OK;
+        }
     CATCH
     if (!row)
         XSRETURN_UNDEF;
-    RETVAL = row_rv(aTHX_ s, t, utf8 != 0);
+    RETVAL = row_rv(aTHX_ s, t, Fetch{utf8 != 0, (size_t) blob_max});
   OUTPUT:
     RETVAL
 
 SV *
-scroll(self, tr, op, n, utf8)
+scroll(self, tr, op, n, utf8, blob_max)
     SV *self
     SV *tr
     int op
     int n
     int utf8
+    UV blob_max
   CODE:
     /* a scrollable cursor: next 0, prior 1, first 2, last 3, absolute 4,
-       relative 5 (as fb_scroll). fb-cpp's execute has fetched the first
-       row: the cursor is on it, where the program sees it before the first. */
+       relative 5 (as fb_scroll) */
     DECLARE_ERROR
     St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
     Tr *t = unwrap<Tr>(aTHX_ tr, "DBD::FirebirdCpp::API::Tr");
     bool row = false;
     TRY
-        Statement &st = *s->st;
-        bool before = s->pending;
-        s->pending = false;
+        if (!s->rs)
+            throw FbCppException("fb_scroll: no open cursor");
+        impl::StatusWrapper status{client()};
+        void *out = s->st->getOutputMessage().data();
+        int r;
         switch (op) {
-        case 0: row = before || st.fetchNext(); break;
-        case 1: row = !before && st.fetchPrior(); break;
-        case 2: row = st.fetchFirst(); break;
-        case 3: row = st.fetchLast(); break;
-        case 4: {
-            /* fb-cpp takes no negative position (from the end): the result set itself */
-            auto rs = st.getResultSetHandle();
-            impl::StatusWrapper status{client()};
-            row = rs && rs->fetchAbsolute(&status, n, st.getOutputMessage().data()) == fb::IStatus::RESULT_OK;
-            break;
-        }
-        case 5: row = st.fetchRelative(before ? n - 1 : n); break;
+        case 0: r = s->rs->fetchNext(&status, out); break;
+        case 1: r = s->rs->fetchPrior(&status, out); break;
+        case 2: r = s->rs->fetchFirst(&status, out); break;
+        case 3: r = s->rs->fetchLast(&status, out); break;
+        case 4: r = s->rs->fetchAbsolute(&status, n, out); break;
+        case 5: r = s->rs->fetchRelative(&status, n, out); break;
         default: throw FbCppException("fb_scroll: unknown direction");
         }
+        row = r == fb::IStatus::RESULT_OK;
     CATCH
     if (!row)
         XSRETURN_UNDEF;
-    RETVAL = row_rv(aTHX_ s, t, utf8 != 0);
+    RETVAL = row_rv(aTHX_ s, t, Fetch{utf8 != 0, (size_t) blob_max});
   OUTPUT:
     RETVAL
 
@@ -942,19 +1105,21 @@ close(self)
     St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
     s->pending = false;
     TRY
-        auto rs = s->st->getResultSetHandle();
-        if (rs) {
+        if (s->rs) {
             impl::StatusWrapper status{client()};
-            rs->close(&status);
-            rs.release();
+            s->rs->close(&status);    /* (which releases it) */
+            s->rs = nullptr;
         }
     CATCH
+    s->release_cursor();
 
 IV
-affected(self)
+affected(self, dml)
     SV *self
+    int dml
   CODE:
-    /* the rows the last execute changed (or, for a SELECT, fetched) */
+    /* the rows the last execute changed (or, for a SELECT, fetched; with
+       dml the rows a SELECT changed: a RETURNING of several rows) */
     DECLARE_ERROR
     St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
     const unsigned char items[] = { isc_info_sql_records, isc_info_end };
@@ -965,8 +1130,8 @@ affected(self)
         s->st->getStatementHandle()->getInfo(&status, sizeof items, items, sizeof buf, buf);
     CATCH
     if (buf[0] == isc_info_sql_records) {
-        bool select = s->st->getType() == StatementType::SELECT
-            || s->st->getType() == StatementType::SELECT_FOR_UPDATE;
+        bool select = !dml && (s->st->getType() == StatementType::SELECT
+            || s->st->getType() == StatementType::SELECT_FOR_UPDATE);
         unsigned len = buf[1] | buf[2] << 8;
         for (unsigned p = 3; p + 3 <= 3 + len && p + 3 <= sizeof buf && buf[p] != isc_info_end;) {
             unsigned item = buf[p], n = buf[p + 1] | buf[p + 2] << 8;
@@ -984,6 +1149,51 @@ affected(self)
     }
   OUTPUT:
     RETVAL
+
+SV *
+info(self, items, size)
+    SV *self
+    SV *items
+    unsigned size
+  CODE:
+    DECLARE_ERROR
+    St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
+    std::vector<unsigned char> buf(size);
+    std::vector<std::uint8_t> in = bytes_of(aTHX_ items);
+    TRY
+        impl::StatusWrapper status{client()};
+        s->st->getStatementHandle()->getInfo(&status, (unsigned) in.size(), in.data(), size, buf.data());
+    CATCH
+    RETVAL = newSVpvn((const char *) buf.data(), size);
+  OUTPUT:
+    RETVAL
+
+void
+set_timeout(self, ms)
+    SV *self
+    unsigned ms
+  CODE:
+    /* fb_timeout: Firebird 4.0 */
+    DECLARE_ERROR
+    St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
+    TRY
+        impl::StatusWrapper status{client()};
+        s->st->getStatementHandle()->setTimeout(&status, ms);
+    CATCH
+
+void
+set_cursor_name(self, name)
+    SV *self
+    SV *name
+  CODE:
+    /* for UPDATE ... WHERE CURRENT OF */
+    DECLARE_ERROR
+    St *s = unwrap<St>(aTHX_ self, "DBD::FirebirdCpp::API::St");
+    std::string n = string_of(aTHX_ name);
+    TRY
+        impl::StatusWrapper status{client()};
+        s->st->getStatementHandle()->setCursorName(&status, n.c_str());
+    CATCH
 
 SV *
 plan(self)
@@ -1004,7 +1214,15 @@ DESTROY(self)
     SV *self
   CODE:
     St *s = INT2PTR(St *, SvIV(SvRV(self)));
-    if (s) {
+    if (s && s->pid != getpid()) {
+        (void) s->st.release();
+        s->rs = nullptr;
+        s->in_meta = nullptr;
+        delete s;
+        sv_setiv(SvRV(self), 0);
+    }
+    else if (s) {
+        s->release_cursor();
         try {
             if (s->st && s->st->isValid())
                 s->st->free();

@@ -33,9 +33,11 @@ use constant test_mark => 't/tests-setup.tmp.OK';
 
 # the driver to test: DBD::FirebirdFFI when DBD_FIREBIRD_TEST_FFI asks for it
 # or only that one is being installed (perl Makefile.PL --ffi), and
-# DBD::FirebirdPP likewise with DBD_FIREBIRD_TEST_PP or --pp
+# DBD::FirebirdPP likewise with DBD_FIREBIRD_TEST_PP or --pp;
+# DBD::FirebirdCpp with DBD_FIREBIRD_TEST_CPP
 sub dbd {
     my $self = shift;
+    return 'DBD::FirebirdCpp' if $ENV{DBD_FIREBIRD_TEST_CPP};
     return 'DBD::FirebirdPP'
         if $ENV{DBD_FIREBIRD_TEST_PP} || ref $self && $self->{pp};
     return $ENV{DBD_FIREBIRD_TEST_FFI} || ref $self && $self->{ffi}
@@ -165,6 +167,7 @@ sub event_callbacks {
         require DBD::FirebirdPP;
         return DBD::FirebirdPP->event_callbacks;
     }
+    return 0 if $self->is_cpp;
     return 1 unless $self->is_ffi;
     require DBD::FirebirdFFI;
     return DBD::FirebirdFFI->event_callbacks;
@@ -192,9 +195,27 @@ sub is_pp {
     return $self->dbd eq 'DBD::FirebirdPP';
 }
 
+=head2 is_cpp
+
+True when the tests run through DBD::FirebirdCpp.
+
+=cut
+
+sub is_cpp {
+    my $self = shift;
+    return $self->dbd eq 'DBD::FirebirdCpp';
+}
+
+# what each driver does not have yet
+my %MISSING = (
+    'DBD::FirebirdPP'  => { map { $_ => 1 } qw(events) },
+    'DBD::FirebirdCpp' => { map { $_ => 1 } qw(events services arrays blob_stream schemas) },
+);
+
 sub needs {
     my ( $self, $feature ) = @_;
-    plan skip_all => "$feature: not in DBD::FirebirdPP yet" if $self->is_pp;
+    my $dbd = $self->dbd;
+    plan skip_all => "$feature: not in $dbd yet" if $MISSING{$dbd}{$feature};
     return;
 }
 
@@ -313,7 +334,7 @@ sub check_dsn {
             or die "Can't parse DBI DSN '$dsn'";
 
     return if $scheme !~ m{dbi}i;        # wrong scheme name
-    return if $driver !~ /^Firebird(?:FFI|PP)?\z/;    # wrong driver name
+    return if $driver !~ /^Firebird(?:FFI|PP|Cpp)?\z/;    # wrong driver name
     return if !$driver_dsn;              # wrong driver DSN
 
     return $dsn;

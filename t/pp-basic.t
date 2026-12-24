@@ -34,7 +34,7 @@ require DBD::FirebirdPP;
 plan skip_all => "no random numbers for the login: $@"
   if !eval { DBD::FirebirdPP::Auth->new( 'u', 'p' ); 1 };
 
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI)?:/dbi:FirebirdPP:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI|Cpp)?:/dbi:FirebirdPP:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 $dsn =~ s/;?ib_charset=[^;]*//i;
 $dsn .= ';ib_charset=UTF8';
@@ -390,7 +390,8 @@ for my $config ( '', 'WireCompression=true' ) {
 # ---- arrays: each driver reads what each driver wrote ----
 
 my $arrays = 'TEST_PP_A';
-{
+SKIP: {
+    skip 'arrays: not in DBD::FirebirdCpp yet', 3 if $T->is_cpp;
     # a prepare that failed (above) leaves the transaction open, and its
     # snapshot would not have the new table: a query ends it
     $ref->selectrow_array('SELECT 1 FROM RDB$DATABASE');
@@ -421,7 +422,7 @@ is_deeply [ map { $_->{COLUMN_NAME} } @{ $dbh->column_info( undef, undef, $table
   [ 'ID', 'W', map { "C$_" } 1 .. @columns ], 'column_info';
 is_deeply [ $dbh->primary_key( undef, undef, $table ) ], ['ID'], 'primary_key';
 $ref->disconnect;
-ok $dbh->do("DROP TABLE $_"), "DROP TABLE $_" for $arrays, $table;
+ok $dbh->do("DROP TABLE $_"), "DROP TABLE $_" for ( $T->is_cpp ? () : $arrays ), $table;
 ok $dbh->disconnect, 'disconnect';
 ok !$dbh->ping, 'no ping after it';
 
