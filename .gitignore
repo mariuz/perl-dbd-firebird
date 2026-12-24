@@ -21,3 +21,6 @@ var/*
 embed/
 t/embed-*
 fb_init
+
+# the Rust prototype (rust/): cargo builds into target/
+rust/target/

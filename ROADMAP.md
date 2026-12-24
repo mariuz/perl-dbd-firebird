@@ -212,10 +212,11 @@ Build a backend on [rsfbclient](https://github.com/fernandobatels/rsfbclient),
 the Rust Firebird client, which can talk to the server either through
 `fbclient` or through its own pure-Rust wire protocol:
 
-- [ ] Prototype attach, transactions, statements and BLOBs as a Rust library
+- [x] Prototype attach, transactions, statements and BLOBs as a Rust library
       with a C ABI, called from Perl through XS or
       [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus)
-      (`FFI::Platypus::Lang::Rust`)
+      (`FFI::Platypus::Lang::Rust`): in `rust/` (not installed), on the
+      pure-Rust client and FFI::Platypus; the results are in `rust/README.md`
 - [ ] In pure-Rust mode the backend needs no Firebird client library at
       all; consider prebuilt binaries so users need no Rust toolchain
 - [ ] Ship it as an optional backend, e.g. `DBD::FirebirdRust` /
