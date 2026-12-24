@@ -14,6 +14,7 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
+$T->needs('cancel');
 
 plan skip_all => 'needs SIGALRM and POSIX::sigaction'
     if $^O eq 'MSWin32' || !eval { require POSIX; POSIX::SigAction->can('new') };

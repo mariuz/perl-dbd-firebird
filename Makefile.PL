@@ -90,6 +90,7 @@ my $interactive;
 my $ffi;
 my $pp;
 my $no_cpp = $ENV{DBD_FIREBIRD_NO_CPP};
+my $no_rust = $ENV{DBD_FIREBIRD_NO_RUST};
 my $help;
 my $os = $^O;
 
@@ -98,6 +99,7 @@ GetOptions(
     ffi         => \$ffi,
     pp          => \$pp,
     'no-cpp'    => \$no_cpp,
+    'no-rust'   => \$no_rust,
     help        => \$help,
 ) unless $EMBEDDED;
 
@@ -386,8 +388,23 @@ unless ($EMBEDDED) {
     }
 }
 
-# the subdirectories: embed/ when it has a Makefile.PL, cpp/ when it builds
-$MakeParams{DIR} = [ ( grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ), $cpp ? 'cpp' : () ];
+# DBD::FirebirdRust (rust/) when cargo can build it; it needs no client library
+my $rust;
+unless ($EMBEDDED) {
+    my $why = $no_rust ? 'not asked for (--no-rust or DBD_FIREBIRD_NO_RUST)' : rust_missing($os);
+    if ($why) {
+        print "DBD::FirebirdRust will not be built: $why.\n";
+    }
+    else {
+        print "Will build DBD::FirebirdRust too (with $FB::CARGO).\n";
+        $rust = 1;
+    }
+}
+
+# the subdirectories: embed/ when it has a Makefile.PL, cpp/ and rust/ when
+# they build
+$MakeParams{DIR} = [ ( grep { -e File::Spec->catfile( $_, 'Makefile.PL' ) } 'embed' ),
+    $cpp ? 'cpp' : (), $rust ? 'rust' : () ];
 
 # And last but not least write the Makefile
 WriteMakefile1(%MakeParams);

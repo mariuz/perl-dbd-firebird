@@ -22,5 +22,5 @@ embed/
 t/embed-*
 fb_init
 
-# the Rust prototype (rust/): cargo builds into target/
+# DBD::FirebirdRust (rust/): cargo builds into target/
 rust/target/

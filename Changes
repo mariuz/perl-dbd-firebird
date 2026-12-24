@@ -1,9 +1,16 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
- * A prototype of a driver on rsfbclient, the Firebird client in Rust, in its
-   pure-Rust mode (no client library): DBD::FirebirdRust in rust/, called
-   through FFI::Platypus; not built or installed. rust/README.md compares it
-   with the other drivers (road map, section 11)
+ * New driver DBD::FirebirdRust (dbi:FirebirdRust:), on rsfbclient, the
+   Firebird client written in Rust, in its own implementation of the wire
+   protocol: it needs no client library. Its library is built with cargo when
+   cargo can fetch the crates of rust/Cargo.lock and FFI::Platypus 2.00 is
+   installed (on Linux, the BSDs and macOS), and left out otherwise or with
+   "perl Makefile.PL --no-rust"; rsfbclient's wire client comes with the
+   distribution (rust/vendor, MIT license, with the changes listed in
+   rust/vendor/README.md). It shares the Perl side of DBD::FirebirdCpp, and
+   has its features but scrollable cursors, batches and fb_cancel.
+   DBD_FIREBIRD_TEST_RUST=1 runs the tests through it. rust/README.md
+   compares it with the other drivers (road map, section 11)
  * New driver DBD::FirebirdCpp (dbi:FirebirdCpp:), on fb-cpp, the C++ wrapper
    of the OO API of Firebird, which comes with the distribution (cpp/fb-cpp,
    MIT license). It is built when a compiler of C++20 and the headers of

@@ -11,6 +11,10 @@ crate-type = ["cdylib"]
 rsfbclient-core = "0.31"
 rsfbclient-rust = "0.31"
 
+# rsfbclient 0.31.0 with the changes of this driver: see vendor/README.md
+[patch.crates-io]
+rsfbclient-rust = { path = "vendor/rsfbclient-rust" }
+
 [profile.release]
 opt-level = 3
 lto = true

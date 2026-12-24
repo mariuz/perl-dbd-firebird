@@ -1,5 +1,8 @@
 #
-#   DBD::FirebirdRust - a prototype of a DBI driver for Firebird on rsfbclient
+#   DBD::FirebirdRust - DBI driver for Firebird on rsfbclient, the Firebird
+#   client written in Rust (its own wire protocol: no client library)
+#
+#   Copyright (c) 2026 the DBD::Firebird authors
 #
 #   You may distribute under the terms of either the GNU General Public
 #   License or the Artistic License, as specified in the Perl README file.
@@ -11,41 +14,17 @@ use 5.010;
 use strict;
 use warnings;
 
+use Carp ();
 use DBI 1.41 ();
 use Scalar::Util ();
-use File::Spec ();
-use FFI::Platypus 2.00;
-use DBD::Firebird::Common ();
 
-our $VERSION = '0.01';
+use DBD::Firebird::Driver ();
+
+our $VERSION = '0.10';
+
 
 our $drh;
-our $err    = 0;
-our $errstr = q{};
-our $state  = q{};
-
-# the library of rust/: $DBD_FIREBIRD_RUST_LIB, or the one cargo built next
-# to this file (rust/target/release)
-our $LIB = $ENV{DBD_FIREBIRD_RUST_LIB} || do {
-    my ( $vol, $dir ) = File::Spec->splitpath( File::Spec->rel2abs(__FILE__) );
-    File::Spec->catpath( $vol, File::Spec->catdir( $dir, File::Spec->updir, File::Spec->updir,
-        qw(target release) ), $^O eq 'darwin' ? 'libfbrust.dylib' : 'libfbrust.so' );
-};
-
-our $ffi = FFI::Platypus->new( api => 2, lib => $LIB );
-$ffi->attach( [ fbr_error => '_error' ] => ['int*'] => 'string' );
-$ffi->attach( [ fbr_connect => '_connect' ] => [qw(string uint16 string string string string int int)] => 'opaque' );
-$ffi->attach( [ fbr_disconnect => '_disconnect' ] => ['opaque'] => 'int' );
-$ffi->attach( [ fbr_end => '_end_tr' ] => [qw(opaque int)] => 'int' );
-$ffi->attach( [ fbr_in_tr => '_in_tr' ] => ['opaque'] => 'int' );
-$ffi->attach( [ fbr_prepare => '_prepare' ] => [qw(opaque string size_t)] => 'opaque' );
-$ffi->attach( [ fbr_stmt_info => '_stmt_info' ] => [qw(opaque int* int*)] => 'int' );
-$ffi->attach( [ fbr_describe => '_describe' ] => [qw(opaque int int int[5] opaque* size_t* opaque* size_t*)] => 'int' );
-$ffi->attach( [ fbr_execute => '_execute' ] => [qw(opaque string size_t)] => 'sint64' );
-$ffi->attach( [ fbr_fetch => '_fetch' ] => [qw(opaque opaque* size_t*)] => 'int' );
-$ffi->attach( [ fbr_close => '_close' ] => ['opaque'] => 'int' );
-$ffi->attach( [ fbr_free => '_free' ] => [qw(opaque int)] => 'void' );
-$ffi->attach( [ fbr_immediate => '_immediate' ] => [qw(opaque string size_t)] => 'int' );
+our ( $err, $errstr, $sqlstate ) = ( 0, '', '' );
 
 sub driver {
     return $drh if $drh;
@@ -56,8 +35,8 @@ sub driver {
             Version     => $VERSION,
             Err         => \$err,
             Errstr      => \$errstr,
-            State       => \$state,
-            Attribution => 'DBD::FirebirdRust (prototype)',
+            State       => \$sqlstate,
+            Attribution => "DBD::FirebirdRust $VERSION (rsfbclient)",
         }
     );
     return $drh;
@@ -65,23 +44,91 @@ sub driver {
 
 sub CLONE { undef $drh }
 
-sub client_version { return 'rsfbclient (pure Rust)' }
+# no client library: the wire protocol of Firebird 3.0 to 6.0, as
+# DBD::FirebirdPP has it
+sub client_version       { return '5.0' }
+sub client_major_version { return 5 }
+sub client_minor_version { return 0 }
+sub fb_api_ver           { return 50 }
+sub event_callbacks      { return 0 }
 
-# the error of the last call that failed, to $h; returns nothing
-sub _fail {
-    my ($h) = @_;
-    my $code = 0;
-    my $msg  = _error( \$code ) // 'unknown error';
-    $msg =~ s/\s+\z//;
-    $h->set_err( $code || -1, $msg, 'HY000' );
+# the class methods of DBD::Firebird; they croak on an error
+sub create_database {
+    my ( $class, $params ) = @_;
+    Carp::croak("Usage: $class->create_database( { params...} )")
+        unless @_ == 2 && ref $params eq 'HASH';
+    Carp::croak("Required parameter 'db_path' not supplied") unless defined $params->{db_path};
+    _attached( '', $params, 1,
+        ( $params->{page_size} ? [ 4, pack 'V', $params->{page_size} ] : () ),
+        ( defined $params->{character_set} ? [ 68, $params->{character_set} ] : () ),
+        [ 65, pack 'V', $params->{dialect} || 3 ] );
     return;
 }
 
-# the bytes at an address
+sub gfix {
+    my ( $class, $params ) = @_;
+    Carp::croak("Usage: $class->gfix( { params...} )")
+        unless @_ == 2 && ref $params eq 'HASH';
+    Carp::croak('Missing db_path') unless defined $params->{db_path};
+    _attached( 'gfix: ', $params, 0,
+        ( $params->{buffers} ? [ 5, pack 'V', $params->{buffers} ] : () ),
+        ( defined $params->{forced_writes}
+            ? [ 24, pack 'V', $params->{forced_writes} ? 1 : 0 ] : () ) );
+    return;
+}
+
+sub service { Carp::croak('DBD::FirebirdRust has no services API yet') }
+
+# a DPB of these items: [ item, bytes ]
+sub _dpb { return join '', "\x01", map { pack 'C C/a*', @$_ } @_ }
+
+# attach with these DPB items, which do the work, and detach
+sub _attached {
+    my ( $prefix, $params, $create, @dpb ) = @_;
+    my ( $user, $password ) = map { _bytes($_) } @{$params}{qw(user password)};
+    $user     = $ENV{ISC_USER}     unless defined $user;
+    $password = $ENV{ISC_PASSWORD} unless defined $password;
+    my $att = eval {
+        DBD::FirebirdRust::API::attach( _bytes( $params->{db_path} ), $user, $password, undef, undef,
+            $params->{dialect} || 3, _dpb( [ 77, '' ], @dpb ), $create );
+    };
+    Carp::croak( $prefix . _message($@) ) unless $att;
+    eval { $att->detach };
+    return;
+}
+
 sub _bytes {
-    my ( $p, $len ) = @_;
-    return q{} unless $len;
-    return $ffi->cast( opaque => "string($len)", $p );
+    my ($v) = @_;
+    return undef unless defined $v;
+    $v = "$v";
+    utf8::encode($v) if utf8::is_utf8($v);
+    return $v;
+}
+
+sub _message {
+    my ($e) = @_;
+    my $text = ref $e eq 'DBD::FirebirdRust::API::Error' ? $e->{message} : "$e";
+    $text =~ s/\s+\z//;
+    return $text;
+}
+
+# run a call of the API; an error goes to $h, and the call returns nothing
+sub _call {
+    my ( $h, $code ) = @_;
+    my @r = eval { local $SIG{__DIE__}; $code->() };
+    return wantarray ? @r : $r[0] unless $@;
+    return _set_error( $h, $@ );
+}
+
+sub _set_error {
+    my ( $h, $e ) = @_;
+    if ( ref $e eq 'DBD::FirebirdRust::API::Error' ) {
+        $h->set_err( $e->{code} || -1, _message($e), $e->{state} || 'HY000' );
+    }
+    else {
+        $h->set_err( -1, _message($e), 'HY000' );
+    }
+    return;
 }
 
 # ----------------------------------------------------------------------
@@ -93,40 +140,83 @@ use warnings;
 
 our $imp_data_size = 0;
 
+# connection options of the DSN or connect(): [ DPB item, is a number ]
+my %DPB_OPTIONS = (
+    ib_cache             => [ 5,   1 ],
+    ib_dbkey_scope       => [ 13,  1 ],
+    ib_session_time_zone => [ 91,  0 ],
+    ib_set_bind          => [ 93,  0 ],
+    ib_decfloat_round    => [ 94,  0 ],
+    ib_decfloat_traps    => [ 95,  0 ],
+    ib_parallel_workers  => [ 100, 1 ],
+    ib_search_path       => [ 105, 0 ],
+    ib_config            => [ 87,  0 ],
+);
+
 sub connect {
     my ( $drh, $dsn, $user, $pass, $attr ) = @_;
     $attr = DBD::Firebird::Common::_ib_names( $attr || {} );
 
+    # the DSN as the XS driver reads it; its parameters by their ib_ names
     my $p = {};
     DBD::Firebird::Common->_OdbcParse( $dsn, $p, \@DBD::Firebird::Common::DSN_KEYS );
     $p = DBD::Firebird::Common::_ib_names($p);
     my $db = $p->{database} || $ENV{ISC_DATABASE};
     return $drh->set_err( -1, 'no database in the DSN', 'HY000' )
         unless defined $db && length $db;
-
-    # the client speaks TCP only: host[/port]:path, host= and port=, or localhost
-    my ( $host, $port ) = ( $p->{host}, $p->{port} );
-    if ( $db =~ m{^([^:/\\]{2,})(?:/(\d+))?:(.+)\z}s ) {
-        ( $host, $port, $db ) = ( $1, $2 // $port, $3 );
+    if ( defined $p->{host} && length $p->{host} && $db !~ m{^[^:/\\]{2,}(?:/\d+)?:} ) {
+        $db = $p->{host} . ( $p->{port} ? "/$p->{port}" : '' ) . ":$db";
     }
-    $host = 'localhost' unless defined $host && length $host;
 
     $user = $ENV{ISC_USER}     unless defined $user && length $user;
     $pass = $ENV{ISC_PASSWORD} unless defined $pass && length $pass;
     my $option  = sub { defined $p->{ $_[0] } ? $p->{ $_[0] } : $attr->{ $_[0] } };
     my $dialect = $option->('ib_dialect') || 3;
-    utf8::encode($_) for grep { defined && utf8::is_utf8($_) } $db, $user, $pass;
+    Carp::croak('Positive timeout required')
+        if defined $p->{timeout} && !( $p->{timeout} > 0 );
 
-    my $conn = DBD::FirebirdRust::_connect( $host, $port || 0, $db, $user // 'SYSDBA', $pass // q{},
-        $option->('ib_role'), $dialect, 1 )
-        or return DBD::FirebirdRust::_fail($drh);
+    my $bytes = \&DBD::FirebirdRust::_bytes;
+    my @dpb = (
+        [ 77, '' ],    # the strings are UTF-8
+        [ 71, pack 'V', $$ ],
+        [ 74, $bytes->($0) ],
+        ( $p->{timeout} ? [ 57, pack 'V', $p->{timeout} ] : () ),
+    );
+    for my $name ( sort keys %DPB_OPTIONS ) {
+        my $value = $option->($name);
+        next unless defined $value && length $value;
+        my ( $item, $is_int ) = @{ $DPB_OPTIONS{$name} };
+        $value =~ s/[\r\n;]+/\n/g if $name eq 'ib_config';
+        $value = $is_int ? pack( 'V', $value ) : $bytes->($value);
+        ( my $fb = $name ) =~ s/^ib_/fb_/;
+        Carp::croak( sprintf '%s: value too long (%d bytes, at most 255)', $fb, length $value )
+            if length $value > 255;
+        push @dpb, [ $item, $value ];
+    }
+    my $triggers = $option->('ib_db_triggers');
+    push @dpb, [ 72, "\1" ] if defined $triggers && !$triggers;
+
+    my $charset = $option->('ib_charset');
+    my $att = DBD::FirebirdRust::_call( $drh, sub {
+        DBD::FirebirdRust::API::attach( $bytes->($db), $bytes->($user), $bytes->($pass),
+            $bytes->( $option->('ib_role') ), $charset, $dialect, DBD::FirebirdRust::_dpb(@dpb), 0 );
+    } ) or return;
 
     my ($name) = $dsn =~ /(db=[^;]+)/;
     $name ||= "db=$db";
     my ( $outer, $dbh ) = DBI::_new_dbh( $drh, { Name => $name } );
-    $dbh->{fbrs_conn}      = $conn;
-    $dbh->{ib_charset}     = 'UTF8';
-    $dbh->{ib_enable_utf8} = $option->('ib_enable_utf8') ? 1 : 0;
+    $dbh->{fbrs_att}     = $att;
+    $dbh->{fbrs_dialect} = $dialect;
+    $dbh->{fbrs_sths}    = {};
+    $dbh->{fbrs_ddl}     = 0;
+    $dbh->{fbrs_cursors} = 0;
+    $dbh->{ib_charset}    = $charset;
+    $dbh->{fbdrv_tpb}     = '';    # from fb_set_tx_param
+    $dbh->{$_} = 0 for qw(ib_enable_utf8 ib_bignum ib_softcommit ib_dbi_metadata ib_auto_returning);
+    $dbh->{ib_embedded}        = '';
+    $dbh->{ib_dateformat}      = '%x';
+    $dbh->{ib_timeformat}      = '%X';
+    $dbh->{ib_timestampformat} = '%c';
     $dbh->STORE( Active => 1 );
     return $outer;
 }
@@ -141,111 +231,268 @@ package DBD::FirebirdRust::db;
 
 use strict;
 use warnings;
+use Scalar::Util ();
+
+# the methods shared with the other drivers
+BEGIN { DBD::Firebird::Driver->install('DBD::FirebirdRust') }
 
 our $imp_data_size = 0;
 
-sub _end {
-    my ( $dbh, $commit ) = @_;
-    my $conn = $dbh->{fbrs_conn} or return 1;
-    return 1 unless DBD::FirebirdRust::_in_tr($conn);
+sub _start_tx {
+    my ( $dbh, $h ) = @_;
+    return 1 if $dbh->{fbrs_tr};
+    my $tr = DBD::FirebirdRust::_call( $h,
+        sub { DBD::FirebirdRust::API::Tr->start( $dbh->{fbrs_att}, $dbh->{fbdrv_tpb} ) } )
+        or return;
+    $dbh->{fbrs_tr} = $tr;
+    $dbh->{fbdrv_tr_serial}++;
+    $dbh->{fbdrv_open_blobs} = 0;
+    return 1;
+}
 
-    # the cursors of the transaction go with it
-    for my $sth ( grep {defined} values %{ $dbh->{fbrs_sths} || {} } ) {
-        $sth->finish if $sth->{fbrs_open};
+# the transaction ends: the open cursors with it, and after DDL also the
+# prepared statements, which would keep their tables in use. fb_softcommit
+# keeps the transaction (unless $hard).
+sub _end_tx {
+    my ( $dbh, $h, $commit, $hard ) = @_;
+    my $ddl = $dbh->{fbrs_ddl};
+    $dbh->{fbrs_ddl} = 0;
+    my $tr = $dbh->{fbrs_tr} or return 1;
+    my $retain = $dbh->{ib_softcommit} && !$ddl && !$hard ? 1 : 0;
+    unless ($retain) {
+        for my $sth ( grep {defined} values %{ $dbh->{fbrs_sths} } ) {
+            if ($ddl) {
+                DBD::FirebirdRust::st::_drop($sth);
+                $sth->STORE( Active => 0 );
+            }
+            elsif ( $sth->{fbrs_open} ) {
+                DBD::FirebirdRust::st::_close_cursor( $sth, $dbh );
+                $sth->STORE( Active => 0 );
+            }
+        }
     }
-    return DBD::FirebirdRust::_end_tr( $conn, $commit ? 1 : 0 ) < 0 ? DBD::FirebirdRust::_fail($dbh) : 1;
+    my $ok = DBD::FirebirdRust::_call( $h,
+        sub { $commit ? $tr->commit($retain) : $tr->rollback($retain); 1 } );
+    delete $dbh->{fbrs_tr} if $ok && !$retain;
+    return $ok;
+}
+
+# under AutoCommit: commit once no cursor is open (after DDL: at once)
+sub _auto_commit {
+    my ( $dbh, $h ) = @_;
+    return 1 unless $dbh->{AutoCommit};
+    return 1 if $dbh->{fbdrv_hold};    # a query of the driver within a statement
+    return 1 if $dbh->{fbrs_cursors} && !$dbh->{fbrs_ddl} && !$dbh->{ib_softcommit};
+    return _end_tx( $dbh, $h, 1 );
+}
+
+# for DBD::Firebird::Driver
+sub _tr_active { return $_[0]{fbrs_tr} ? 1 : 0 }
+
+sub _info {
+    my ( $dbh, $kind, $request, $size ) = @_;
+    return DBD::FirebirdRust::_call( $dbh, sub {
+        my $att = $dbh->{fbrs_att} or die "Database disconnected\n";
+        return _info_call( $size, sub {
+            return $kind eq 'database' ? $att->info( $request, $_[0] )
+                : $dbh->{fbrs_tr}->info( $request, $_[0] );
+        } );
+    } );
+}
+
+# call an info function with a growing size until the whole reply fits
+sub _info_call {
+    my ( $size, $call ) = @_;
+    while (1) {
+        my $items = DBD::Firebird::Driver::info_items( $call->($size) );
+        return $items || [] if $items || $size >= 32767;
+        $size = $size * 4 > 32767 ? 32767 : $size * 4;
+    }
 }
 
 sub commit {
     my ($dbh) = @_;
-    if ( $dbh->FETCH('AutoCommit') ) {
-        warn "commit ineffective with AutoCommit enabled\n" if $dbh->FETCH('Warn');
+    if ( $dbh->{AutoCommit} ) {
+        warn "commit ineffective with AutoCommit enabled" if $dbh->FETCH('Warn');
         return 1;
     }
-    return _end( $dbh, 1 );
+    return _end_tx( $dbh, $dbh, 1 );
 }
 
 sub rollback {
     my ($dbh) = @_;
-    if ( $dbh->FETCH('AutoCommit') ) {
-        warn "rollback ineffective with AutoCommit enabled\n" if $dbh->FETCH('Warn');
+    if ( $dbh->{AutoCommit} ) {
+        warn "rollback ineffective with AutoCommit enabled" if $dbh->FETCH('Warn');
         return 1;
     }
-    return _end( $dbh, 0 );
+    return _end_tx( $dbh, $dbh, 0 );
+}
+
+sub do {
+    my ( $dbh, $statement, $attr, @params ) = @_;
+    my $sth = $dbh->prepare( $statement, $attr ) or return undef;
+    my $rv = $sth->execute(@params);
+    return undef unless defined $rv;
+    $sth->finish if $sth->FETCH('Active');    # (a RETURNING)
+    return $rv;
 }
 
 sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
-    my $sql = $statement;
-    utf8::encode($sql) if utf8::is_utf8($sql);
-    my $st = DBD::FirebirdRust::_prepare( $dbh->{fbrs_conn}, $sql, length $sql )
-        or return DBD::FirebirdRust::_fail($dbh);
+    return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbrs_att};
+    $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
+    return $dbh->set_err( 2, 'fb_blob_stream: not in DBD::FirebirdRust yet', 'HY000' )
+        if $attr->{ib_blob_stream};
+    return $dbh->set_err( 2, 'fb_scrollable: not in DBD::FirebirdRust yet', 'HY000' )
+        if $attr->{ib_scrollable};
 
-    my ( $nparams, $ncols ) = ( 0, 0 );
-    my $type = DBD::FirebirdRust::_stmt_info( $st, \$nparams, \$ncols );
-    my @cols;
-    for my $i ( 0 .. $ncols - 1 ) {
-        my @d = (0) x 5;
-        my ( $np, $nl, $rp, $rl );
-        DBD::FirebirdRust::_describe( $st, 0, $i, \@d, \$np, \$nl, \$rp, \$rl );
-        push @cols, {
-            type => $d[0], subtype => $d[1], scale => $d[2], len => $d[3], nullable => $d[4],
-            name => DBD::FirebirdRust::_bytes( $np, $nl ), relname => DBD::FirebirdRust::_bytes( $rp, $rl ),
-        };
+    my $sql = $statement;
+    my $auto;
+    if ( $dbh->{ib_auto_returning} && $statement =~ /^\s*INSERT\b/i ) {
+        my $with = _auto_returning_sql( $dbh, $statement );
+        ( $sql, $auto ) = ( $with, 1 ) if defined $with;
     }
 
     my ( $outer, $sth ) = DBI::_new_sth( $dbh, { Statement => $statement } );
-    $sth->{fbrs_st}      = $st;
-    $sth->{fbrs_dbh}     = $dbh;
-    $sth->{fbrs_type}    = $type;
-    $sth->{fbrs_cols}    = \@cols;
-    $sth->{fbrs_ncols}   = $ncols;
-    $sth->{fbrs_nparams} = $nparams;
-    $sth->{fbrs_params}  = [];
-    $sth->STORE( NUM_OF_PARAMS => $nparams );
-    $sth->STORE( NUM_OF_FIELDS => $ncols );
-    $sth->{NAME}     = [ map { $_->{name} } @cols ];
-    $sth->{NULLABLE} = [ map { $_->{nullable} } @cols ];
-    Scalar::Util::weaken( $dbh->{fbrs_sths}{"$sth"} = $sth );
-
-    for my $name ( grep {/^[A-Z]/} keys %{ $attr || {} } ) {
-        $outer->{$name} = $attr->{$name};
+    $sth->{fbrs_auto}     = $auto;
+    $sth->{ib_blob_stream} = 0;
+    $sth->{ib_scrollable}  = $attr->{ib_scrollable} ? 1 : 0;
+    $sth->{fbrs_dbh}      = $dbh;
+    Scalar::Util::weaken( $sth->{fbrs_dbh} );
+    for my $name (qw(ib_dateformat ib_timeformat ib_timestampformat)) {
+        $sth->{$name} = $dbh->{$name};
+        for my $value ( $attr->{ib_time_all}, $attr->{$name} ) {
+            $sth->{$name} = $value if _is_format($value);
+        }
     }
+    $sth->{ib_timeout} =
+        exists $attr->{ib_timeout} ? _timeout( $dbh, $attr->{ib_timeout} ) : $dbh->{ib_timeout};
+    for my $k ( grep { !/^ib_/ } keys %$attr ) {    # ChopBlanks ...
+        $sth->STORE( $k, $attr->{$k} );
+    }
+
+    DBD::FirebirdRust::st::_prepare( $sth, $dbh, $sql ) or return;
+    $dbh->{fbrs_sths}{ Scalar::Util::refaddr($sth) } = $sth;
+    Scalar::Util::weaken( $dbh->{fbrs_sths}{ Scalar::Util::refaddr($sth) } );
     return $outer;
+}
+
+# fb_timeout in milliseconds
+sub _timeout {
+    my ( $dbh, $value ) = @_;
+    my $ms = int( $value || 0 );
+    Carp::croak('fb_timeout: the timeout must not be negative') if $ms < 0;
+    Carp::croak('fb_timeout needs a server of Firebird 4.0 or later')
+        if $ms > 0 && $dbh && $dbh->{fbrs_att} && _ods($dbh) < 13;
+    return $ms;
+}
+
+# the first phase of a two-phase commit: commit or rollback ends it
+sub fb_prepare_transaction {
+    my ($dbh) = @_;
+    my $why = $dbh->{AutoCommit} ? 'AutoCommit is on'
+        : !_tr_active($dbh) ? 'no transaction is active' : undef;
+    if ($why) {
+        $dbh->set_err( 2, "fb_prepare_transaction: $why", 'HY000' );
+        return 0;
+    }
+    return DBD::FirebirdRust::_call( $dbh, sub { $dbh->{fbrs_tr}->prepare2; 1 } ) ? 1 : 0;
+}
+
+# cancel what runs on the connection: not yet (the call that runs holds the
+# connection)
+sub _cancel {
+    my ( $dbh, $h ) = @_;
+    $h->set_err( 2, 'fb_cancel: not in DBD::FirebirdRust yet', 'HY000' ) if $h;
+    return 0;
+}
+
+sub fb_cancel { return _cancel( $_[0], $_[0] ) }
+
+*ib_drop_database = \&fb_drop_database;
+sub fb_drop_database {
+    my ($dbh) = @_;
+    return 0 unless $dbh->{fbrs_att};
+    $dbh->STORE( Active => 0 );
+    _end_tx( $dbh, $dbh, 0, 1 ) or return 0;
+    for my $sth ( grep {defined} values %{ $dbh->{fbrs_sths} } ) {
+        DBD::FirebirdRust::st::_drop($sth);
+    }
+    DBD::FirebirdRust::_call( $dbh, sub { $dbh->{fbrs_att}->drop; 1 } ) or return 0;
+    delete $dbh->{fbrs_att};
+    return 1;
+}
+
+# not here yet: events and BLOBs written piece by piece
+for my $name (qw(fb_blob_create fb_init_event fb_wait_event fb_register_callback fb_cancel_callback)) {
+    no strict 'refs';
+    ( my $ib = $name ) =~ s/^fb_/ib_/;
+    *$name = *$ib = sub { return $_[0]->set_err( 2, "$name: not in DBD::FirebirdRust yet", 'HY000' ) };
 }
 
 sub ping {
     my ($dbh) = @_;
-    return 0 unless $dbh->FETCH('Active') && $dbh->{fbrs_conn};
-    my $sth = $dbh->prepare('SELECT 1 FROM RDB$DATABASE') or return 0;
-    my $ok = $sth->execute && $sth->fetch ? 1 : 0;
-    $sth->finish;
-    return $ok;
+    return 0 unless $dbh->FETCH('Active') && $dbh->{fbrs_att};
+    return eval { $dbh->{fbrs_att}->info( "\x{1b}\x{01}", 16 ); 1 } ? 1 : 0;    # isc_info_ods_version
 }
 
 sub disconnect {
     my ($dbh) = @_;
-    return 1 unless $dbh->FETCH('Active');
-    my $ok = _end( $dbh, $dbh->FETCH('AutoCommit') ? 1 : 0 );
-    for my $sth ( grep {defined} values %{ $dbh->{fbrs_sths} || {} } ) {
-        DBD::FirebirdRust::_free( delete $sth->{fbrs_st}, 1 ) if $sth->{fbrs_st};
-    }
-    my $conn = delete $dbh->{fbrs_conn};
-    $ok &&= DBD::FirebirdRust::_disconnect($conn) < 0 ? DBD::FirebirdRust::_fail($dbh) : 1;
+    return 1 unless $dbh->{fbrs_att};
     $dbh->STORE( Active => 0 );
-    return $ok;
+    _end_tx( $dbh, $dbh, 0, 1 );    # as the XS driver: roll back
+    for my $sth ( grep {defined} values %{ $dbh->{fbrs_sths} } ) {
+        DBD::FirebirdRust::st::_drop($sth);
+    }
+    delete $dbh->{fbrs_tr};
+    my $att = delete $dbh->{fbrs_att};
+    return DBD::FirebirdRust::_call( $dbh, sub { $att->detach; 1 } );
 }
 
 sub STORE {
     my ( $dbh, $attr, $value ) = @_;
     if ( $attr eq 'AutoCommit' ) {
         my $on = $value ? 1 : 0;
-        _end( $dbh, 1 ) or return if $on && !$dbh->{fbrs_autocommit} && $dbh->FETCH('Active');
-        $dbh->{fbrs_autocommit} = $on;
+        if ( $on && !$dbh->{AutoCommit} && $dbh->{fbrs_att} ) {
+            _end_tx( $dbh, $dbh, 1 ) or return;
+        }
+        $dbh->{AutoCommit} = $on;
         return 1;
     }
-    if ( $attr =~ /^(?:fbrs_|ib_)/ ) {
-        $dbh->{$attr} = $value;
+    if ( my $key = _attr_key($attr) ) {
+        if ( $key eq 'ib_enable_utf8' ) {    # only with the UTF8 charset
+            my $cs = $dbh->{ib_charset};
+            if ( $value && !( defined $cs && uc $cs eq 'UTF8' ) ) {
+                Carp::croak( 'fb_enable_utf8 requires fb_charset=UTF8 in DSN (you gave '
+                        . ( defined $cs ? $cs : '<nothing>' ) . ')' );
+            }
+            $value = $value ? 1 : 0;
+        }
+        elsif ( $key eq 'ib_softcommit' ) {
+            my $was = $dbh->{$key};
+            $dbh->{$key} = $value ? 1 : 0;
+            return $was && !$value ? _end_tx( $dbh, $dbh, 1 ) : 1;
+        }
+        elsif ( $key =~ /^ib_(?:bignum|dbi_metadata|auto_returning)\z/ ) {
+            require Math::BigFloat if $value && $key eq 'ib_bignum';
+            $value = $value ? 1 : 0;
+        }
+        elsif ( $key eq 'ib_timeout' ) {
+            $value = _timeout( $dbh, $value );
+        }
+        elsif ( $key eq 'ib_time_all' ) {
+            if ( _is_format($value) ) {
+                $dbh->{$_} = $value for qw(ib_dateformat ib_timeformat ib_timestampformat);
+            }
+            return 1;
+        }
+        elsif ( $key =~ /format$/ ) {
+            return 1 unless _is_format($value);
+        }
+        elsif ( $key eq 'ib_embedded' || $key eq 'ib_last_returning' ) {
+            return 1;    # read only
+        }
+        $dbh->{$key} = $value;
         return 1;
     }
     return $dbh->SUPER::STORE( $attr, $value );
@@ -253,15 +500,17 @@ sub STORE {
 
 sub FETCH {
     my ( $dbh, $attr ) = @_;
-    return $dbh->{fbrs_autocommit} if $attr eq 'AutoCommit';
-    return $dbh->{$attr} if $attr =~ /^(?:fbrs_|ib_)/;
+    return $dbh->{AutoCommit} if $attr eq 'AutoCommit';
+    if ( my $key = _attr_key($attr) ) {
+        return $dbh->{$key};
+    }
     return $dbh->SUPER::FETCH($attr);
 }
 
 sub DESTROY {
     my ($dbh) = @_;
-    eval { $dbh->disconnect } if $dbh->FETCH('Active');
-    return;
+    return if $dbh->FETCH('InactiveDestroy');    # a forked child's copy
+    $dbh->disconnect if $dbh->{fbrs_att};
 }
 
 # ----------------------------------------------------------------------
@@ -273,124 +522,712 @@ use warnings;
 
 our $imp_data_size = 0;
 
+use constant {
+    SQL_TEXT         => 452,   SQL_VARYING         => 448,   SQL_SHORT     => 500,
+    SQL_LONG         => 496,   SQL_INT64           => 580,   SQL_TIMESTAMP => 510,
+    SQL_TYPE_DATE    => 570,   SQL_TYPE_TIME       => 560,   SQL_BLOB      => 520,
+    SQL_ARRAY        => 540,   SQL_BOOLEAN         => 32764, SQL_INT128    => 32752,
+    SQL_DEC16        => 32760, SQL_DEC34           => 32762, SQL_TIMESTAMP_TZ => 32754,
+    SQL_TIME_TZ      => 32756, SQL_TIME_TZ_EX      => 32750, SQL_TIMESTAMP_TZ_EX => 32748,
+};
+
+# the statement types
+use constant { stmt_select => 1, stmt_insert => 2, stmt_update => 3, stmt_delete => 4,
+    stmt_ddl => 5, stmt_exec_procedure => 8, stmt_select_for_upd => 12 };
+
+# the types that fb-cpp gives as text
+my %AS_TEXT = ( SQL_INT128() => 1, SQL_DEC16() => 1, SQL_DEC34() => 1 );
+
+# the types whose values Perl finishes (_values)
+my %FINISH = map { $_ => 1 } SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TIMESTAMP, SQL_TIME_TZ,
+    SQL_TIME_TZ_EX, SQL_TIMESTAMP_TZ, SQL_TIMESTAMP_TZ_EX, SQL_BLOB, keys %AS_TEXT;
+
+# bytes per character of the multi-byte character sets (RDB$CHARACTER_SETS)
+my %BYTES_PER_CHAR = ( 3 => 3, 4 => 4, 5 => 2, 6 => 2, 44 => 2, 56 => 2, 57 => 2,
+    67 => 2, 68 => 2, 69 => 4 );
+
+my $GONE = 'statement handle is no longer valid: prepared statements are dropped when a '
+    . 'transaction that ran DDL ends; prepare it again';
+
+# for DBD::Firebird::Driver
+sub _dbh       { return $_[0]->{fbrs_dbh} }
+sub _columns   { return $_[0]->{fbrs_cols} }
+sub _statement { return $_[0]->{fbrs_st} ? $_[0]->{fbrs_type} : undef }
+
+# one item of the statement info, or undef when the server does not know it
+sub _sql_info_item {
+    my ( $sth, $item ) = @_;
+    my $st = $sth->{fbrs_st} or return undef;
+    my $items = DBD::FirebirdRust::_call( $sth,
+        sub { DBD::FirebirdRust::db::_info_call( 1024, sub { $st->info( chr($item) . "\1", $_[0] ) } ) } )
+        or return undef;
+    return @$items && $items->[0][0] == $item ? $items->[0][1] : undef;
+}
+
+# the schemas of the columns (Firebird 6.0): not read yet
+sub _load_names { return }
+
+# the description of a column or parameter, as DBD::Firebird::Driver has it
+# (and as Firebird describes it to the other drivers: the scale of a text
+# BLOB is its character set)
+sub _var {
+    my ($d) = @_;
+    return {
+        type     => $d->{type},
+        subtype  => $d->{subtype},
+        scale    => $d->{type} == SQL_BLOB && $d->{subtype} == 1 ? $d->{charset} : $d->{scale},
+        len      => $d->{length},
+        name     => $d->{name},
+        relname  => $d->{relation},
+        alias    => $d->{alias},
+        owner    => $d->{owner},
+        nullable => $d->{nullable},
+        charset  => $d->{charset},
+        schema   => undef,
+    };
+}
+
+sub _prepare {
+    my ( $sth, $dbh, $statement ) = @_;
+    DBD::FirebirdRust::db::_start_tx( $dbh, $sth ) or return;
+    utf8::encode($statement) if utf8::is_utf8($statement);
+    my $st = DBD::FirebirdRust::_call( $sth, sub {
+        DBD::FirebirdRust::API::St->prepare( $dbh->{fbrs_att}, $dbh->{fbrs_tr}, $statement,
+            $dbh->{fbrs_dialect} );
+    } ) or return;
+    my $type = $st->type;
+    $sth->{fbrs_st}   = $st;
+    $sth->{fbrs_type} = $type;
+
+    # INSERT/UPDATE/DELETE/MERGE ... RETURNING: of one row (run like a
+    # procedure) or of several rows (a cursor, Firebird 5.0+)
+    my $dml = $statement =~ /^\s*(?:INSERT|UPDATE|DELETE|MERGE)(?![A-Za-z0-9])/i;
+    $sth->{fbrs_returning}  = $dml && $type == stmt_exec_procedure;
+    $sth->{fbrs_dml_cursor} = $dml && $type == stmt_select;
+    $sth->{fbrs_auto} = 0 unless $sth->{fbrs_returning};
+
+    my $cols   = [ map { _var($_) } @{ $st->columns } ];
+    my $params = [ map { _var($_) } @{ $st->params } ];
+
+    # the columns whose values Perl finishes
+    my @finish;
+    for my $i ( 0 .. $#$cols ) {
+        my $c = $cols->[$i];
+        if ( $c->{type} == SQL_TEXT ) {
+            my $charset = $c->{charset} & 0xff;
+            $c->{bpc}    = $BYTES_PER_CHAR{$charset} or next;
+            $c->{utf8cs} = $charset == 3 || $charset == 4;
+        }
+        elsif ( !$FINISH{ $c->{type} } ) { next }
+        push @finish, $i;
+    }
+
+    if ( $type == stmt_select_for_upd ) {
+        my $name = sprintf 'perl%016X', Scalar::Util::refaddr($sth);
+        DBD::FirebirdRust::_call( $sth, sub { $st->set_cursor_name($name); 1 } ) or return;
+        $sth->{CursorName} = $name;
+    }
+
+    $sth->{fbrs_shape} = _shapes($cols);
+    $sth->{NAME} = [ map { length $cols->[$_]{alias} ? $cols->[$_]{alias} : "COLUMN$_" } 0 .. $#$cols ];
+    $sth->{fbrs_cols}   = $cols;
+    $sth->{fbrs_finish} = \@finish;
+    $sth->{fbrs_params} = $params;
+    $sth->{fbrs_bind}   = [];
+    $sth->{fbrs_values} = {};
+    $sth->STORE( NUM_OF_PARAMS => scalar @$params );
+    $sth->STORE( NUM_OF_FIELDS => $sth->{fbrs_auto} ? 0 : scalar @$cols );
+    return 1;
+}
+
 sub bind_param {
-    my ( $sth, $n, $value, $attr ) = @_;
-    return $sth->set_err( -1, "Illegal parameter number $n", 'HY000' )
-        unless $n =~ /^\d+\z/ && $n >= 1 && $n <= $sth->{fbrs_nparams};
-    $sth->{fbrs_params}[ $n - 1 ] = $value;
+    my ( $sth, $param, $value, $attr ) = @_;
+    return $sth->set_err( -1, "bind_param: parameter $param out of range", 'HY000' )
+        if $param !~ /^\d+$/ || $param < 1 || $param > @{ $sth->{fbrs_params} };
+    return _bind( $sth, $param - 1, $value );
+}
+
+# check a value as the XS driver does, and keep it (as bytes) for execute
+sub _bind {
+    my ( $sth, $i, $value ) = @_;
+    my $p = $sth->{fbrs_params}[$i];
+    if ( !defined $value ) {
+        return $sth->set_err( 1, "You have not provided a value for non-nullable parameter #$i.", 'HY000' )
+            unless $p->{nullable};
+        delete $sth->{fbrs_values}{ $i + 1 };
+        $sth->{fbrs_bind}[$i] = undef;
+        return 1;
+    }
+    my $type = $p->{type};
+    return $sth->set_err( 2, 'ARRAY parameters: not in DBD::FirebirdRust yet', 'HY000' )
+        if $type == SQL_ARRAY;
+    $sth->{fbrs_values}{ $i + 1 } = $value;
+    my $list = ref $value eq 'ARRAY';
+    $value = _date_value( $type, $value );    # (a list as localtime() gives it)
+    return $sth->set_err( 2, $DBD::Firebird::Driver::st::SHORT_DATE, 'HY000' )
+        if $list && !defined $value;
+    if ( $type == SQL_BOOLEAN ) {    # as Perl sees it, like the XS driver
+        $value = $value ? 1 : 0;
+    }
+    else {
+        my $bytes = "$value";
+        utf8::encode($bytes) if utf8::is_utf8($bytes);
+        my $max = $type == SQL_TEXT || $type == SQL_VARYING ? $p->{len} : $AS_TEXT{$type} ? 64 : undef;
+        return $sth->set_err( 2, sprintf(
+                'String truncation (%s): attempted to bind %d octets to column sized %d',
+                $type == SQL_TEXT ? 'SQL_TEXT' : 'SQL_VARYING', length $bytes, $max ), 'HY000' )
+            if defined $max && length $bytes > $max;
+        $value = $bytes;
+    }
+    $sth->{fbrs_bind}[$i] = $value;
     return 1;
 }
 
 sub execute {
-    my ( $sth, @values ) = @_;
-    my $dbh = $sth->{fbrs_dbh};
-    if (@values) {
-        return $sth->set_err( -1,
-            sprintf( 'called with %d bind variables when %d are needed', scalar @values, $sth->{fbrs_nparams} ),
-            'HY000' )
-            unless @values == $sth->{fbrs_nparams};
+    my ( $sth, @bind ) = @_;
+    my $dbh = $sth->{fbrs_dbh} or return $sth->set_err( -1, 'the database handle is gone', 'HY000' );
+    if (@bind) {
+        return $sth->set_err( -1, sprintf( 'execute: %d values for %d parameters',
+                scalar @bind, scalar @{ $sth->{fbrs_params} } ), 'HY000' )
+            if @bind != @{ $sth->{fbrs_params} };
+        for my $i ( 0 .. $#bind ) {
+            _bind( $sth, $i, $bind[$i] ) or return;
+        }
     }
-    else {
-        @values = @{ $sth->{fbrs_params} };
-        $#values = $sth->{fbrs_nparams} - 1;
+    if ( $sth->FETCH('Active') ) {
+        my $values = $sth->{fbrs_values};
+        $sth->finish;
+        $sth->{fbrs_values} = $values;
     }
-    $sth->finish if $sth->{fbrs_open};
+    my $st = $sth->{fbrs_st};
+    return $sth->set_err( 2, $GONE, 'HY000' ) unless $st && $dbh->{fbrs_att};
+    DBD::FirebirdRust::db::_start_tx( $dbh, $sth ) or return;
 
-    # the parameters in one buffer: the NULL flags, then each value with its length
-    my $buf = join q{}, map { defined ? "\0" : "\1" } @values;
-    for (@values) {
-        my $v = $_ // q{};
-        utf8::encode($v) if utf8::is_utf8($v);
-        $buf .= pack 'V/a*', $v;
-    }
-    my $rows = DBD::FirebirdRust::_execute( $sth->{fbrs_st}, $buf, length $buf );
-    return DBD::FirebirdRust::_fail($sth) if $rows < 0;
+    my $type   = $sth->{fbrs_type};
+    my $cols   = $sth->{fbrs_cols};
+    my $cursor = $type == stmt_select || $type == stmt_select_for_upd;
+    $sth->{fbrs_rows} = 0;
+    $sth->{fbrs_pending} = undef;
+    $dbh->{fbrs_ddl}++ if $type == stmt_ddl;
 
-    if ( $sth->{fbrs_ncols} ) {
-        my $select = $sth->{fbrs_type} == 1 || $sth->{fbrs_type} == 12;
-        $rows = -1 if $select;
-        $sth->{fbrs_utf8} = $dbh->{ib_enable_utf8};
-        $sth->{fbrs_chop} = $sth->FETCH('ChopBlanks');
-        $sth->{fbrs_unpack} = "a$sth->{fbrs_ncols} (V/a*)$sth->{fbrs_ncols}";
+    # what fetch reads each row, read once
+    $sth->{fbrs_utf8} = $dbh->{ib_enable_utf8} ? 1 : 0;
+    $sth->{fbrs_blob_max} = $sth->FETCH('LongReadLen') + 1;
+
+    my $tr = $dbh->{fbrs_tr};
+    my ( $row, $rows );
+    my $ok = eval {
+        local $SIG{__DIE__};
+        $st->set_timeout( $sth->{ib_timeout} || 0 ) if $sth->{ib_timeout} || $sth->{fbrs_timed};
+        $sth->{fbrs_timed} = $sth->{ib_timeout};
+        $st->execute( $tr, $sth->{fbrs_bind} );
+        $rows = $sth->{fbrs_returning} || $sth->{fbrs_dml_cursor} ? $st->affected(1)
+            : $type == stmt_insert || $type == stmt_update || $type == stmt_delete ? $st->affected(0) : -1;
+        $row = _shape( $sth, $st->fetch ) if !$cursor && @$cols;
+        1;
+    };
+    if ( !$ok ) {
+        my $error = $@;
+        DBD::FirebirdRust::db::_auto_commit( $dbh, $sth );
+        return DBD::FirebirdRust::_set_error( $sth, $error );
+    }
+
+    if ($cursor) {
         $sth->{fbrs_open} = 1;
+        $sth->{fbrs_scroll_to} = undef;
+        $dbh->{fbrs_cursors}++;
         $sth->STORE( Active => 1 );
+        return '0E0' unless $sth->{fbrs_dml_cursor};
+        $dbh->{ib_last_returning} = undef;
+        $sth->{fbrs_rows} = $rows < 0 ? 0 : $rows;
+        return $sth->{fbrs_rows} || '0E0';
     }
-    elsif ( $dbh->{fbrs_autocommit} ) {
-        DBD::FirebirdRust::db::_end( $dbh, 1 ) or return;
+
+    # EXECUTE PROCEDURE or RETURNING: the one row is already there (a
+    # RETURNING that changed nothing has none, not the NULLs the server sends)
+    $dbh->{ib_last_returning} = undef
+        if $type == stmt_insert || $sth->{fbrs_returning} && !$rows;
+    if (@$cols) {
+        undef $row if $sth->{fbrs_returning} && !$rows;
+        if ($row) {
+            _values( $sth, $dbh, $row ) or return;
+            _keep_returning( $sth, $dbh, $row ) if $sth->{fbrs_returning};
+        }
+        if ( !$sth->{fbrs_auto} ) {
+            $sth->{fbrs_pending} = $row;
+            $sth->STORE( Active => 1 );
+            return $rows || '0E0';
+        }
     }
     $sth->{fbrs_rows} = $rows;
-    return $rows == 0 ? '0E0' : $rows;
+    DBD::FirebirdRust::db::_auto_commit( $dbh, $sth ) or return;
+    $sth->FETCH('Active');    # (again the last handle used, for $DBI::rows)
+    return $rows || '0E0';
 }
 
 sub fetch {
     my ($sth) = @_;
-    return unless $sth->{fbrs_open};
-    my ( $p, $len );
-    my $r = DBD::FirebirdRust::_fetch( $sth->{fbrs_st}, \$p, \$len );
-    if ( $r <= 0 ) {
-
-        # (finish first: DBI clears the error of the handle in each method)
-        $sth->finish;
-        DBD::FirebirdRust::_fail($sth) if $r < 0;
-        return;
-    }
-    my ( $nulls, @row ) = unpack $sth->{fbrs_unpack}, $DBD::FirebirdRust::ffi->cast( opaque => "string($len)", $p );
-    if ( $nulls =~ tr/\1// ) {
-        $row[$_] = undef for grep { vec( $nulls, $_, 8 ) } 0 .. $#row;
-    }
-    if ( $sth->{fbrs_utf8} ) {
-        for my $i ( 0 .. $#row ) {
-            next unless defined $row[$i];
-            my $c = $sth->{fbrs_cols}[$i];
-            utf8::decode( $row[$i] ) unless $c->{type} == 520 && $c->{subtype} != 1;
+    my $row;
+    if ( $sth->{fbrs_open} ) {
+        my $dbh = $sth->{fbrs_dbh} or return;
+        {
+            $row = eval { $sth->{fbrs_st}->fetch };
+            _shape( $sth, $row ) if $row;
+            if ( !$row ) {
+                my $error = $@;
+                $sth->finish;    # (which clears the error)
+                DBD::FirebirdRust::_set_error( $sth, $error ) if $error;
+                return;
+            }
+            if ( @{ $sth->{fbrs_finish} } && !_values( $sth, $dbh, $row ) ) {
+                my @err = ( $sth->err, $sth->errstr, $sth->state );
+                $sth->finish;
+                return $sth->set_err(@err);
+            }
+            if   ( $sth->{fbrs_dml_cursor} ) { _keep_returning( $sth, $dbh, $row ) }
+            else                              { $sth->{fbrs_rows}++ }
         }
     }
-    if ( $sth->{fbrs_chop} ) {
-        s/\s+\z// for grep {defined} @row;
+    else {    # the row of EXECUTE PROCEDURE or RETURNING
+        $row = $sth->{fbrs_pending};
+        $sth->finish if $sth->FETCH('Active');
+        return unless $row;
+        $sth->{fbrs_rows} = 1;
     }
-    $sth->{fbrs_rows} = $sth->{fbrs_rows} < 0 ? 1 : $sth->{fbrs_rows} + 1;
-    return $sth->_set_fbav( \@row );
+    if ( $sth->FETCH('ChopBlanks') ) {
+        s/ +\z// for grep { defined && !ref } @$row;
+    }
+    return $sth->_set_fbav($row);
 }
+
 *fetchrow_arrayref = \&fetch;
 
-sub rows { return $_[0]{fbrs_rows} // -1 }
+# how fetch makes each value of the library (bytes) what DBD::FirebirdCpp
+# gives: [ column, kind ] for the columns that need it
+my %SHAPE = (
+    480 => 'num', 482 => 'num', 530 => 'num', SQL_BOOLEAN() => 'bool',
+    SQL_TEXT() => 'text', SQL_VARYING() => 'text', SQL_TIMESTAMP() => 'list',
+    SQL_TIME_TZ() => 'time_tz', SQL_TIME_TZ_EX() => 'time_tz',
+    SQL_TIMESTAMP_TZ() => 'list', SQL_TIMESTAMP_TZ_EX() => 'list', SQL_ARRAY() => 'none',
+);
+my $BOOL = $] >= 5.036;
+
+sub _shapes {
+    my ($cols) = @_;
+    my @shape;
+    for my $i ( 0 .. $#$cols ) {
+        my $c    = $cols->[$i];
+        my $kind = $c->{type} == SQL_BLOB ? ( $c->{subtype} == 1 ? 'text' : undef ) : $SHAPE{ $c->{type} };
+        push @shape, [ $i, $kind ] if $kind;
+    }
+    return \@shape;
+}
+
+sub _shape {
+    my ( $sth, $row ) = @_;
+    my $utf8 = $sth->{fbrs_utf8};
+    for ( @{ $sth->{fbrs_shape} } ) {
+        my ( $i, $kind ) = @$_;
+        my $v = $row->[$i];
+        next unless defined $v;
+        if    ( $kind eq 'text' ) { utf8::decode( $row->[$i] ) if $utf8 }
+        elsif ( $kind eq 'num' )  { $row->[$i] = 0 + $v }
+        elsif ( $kind eq 'bool' ) { $row->[$i] = $BOOL ? !!$v : $v ? 1 : 0 }
+        elsif ( $kind eq 'list' ) { $row->[$i] = [ split / /, $v ] }
+        elsif ( $kind eq 'time_tz' ) { my @v = split / /, $v; shift @v; $row->[$i] = \@v }
+        else                      { $row->[$i] = undef }
+    }
+    return $row;
+}
+
+# make the values of the columns that need it those of the XS driver: the
+# dates and times in their formats, CHAR in a character set of several bytes
+# cut to its characters, LongReadLen, fb_bignum
+sub _values {
+    my ( $sth, $dbh, $row ) = @_;
+    my $cols = $sth->{fbrs_cols};
+    for my $i ( @{ $sth->{fbrs_finish} } ) {
+        my $v = $row->[$i];
+        next unless defined $v;
+        my $c = $cols->[$i];
+        my $t = $c->{type};
+        if ( $t == SQL_TEXT ) {    # padded to bytes: cut to the declared characters
+            my $chars = $c->{len} / $c->{bpc};
+            if ( $c->{utf8cs} ) {
+                my $decoded = utf8::is_utf8($v);
+                utf8::decode($v) unless $decoded;
+                $v = substr $v, 0, $chars if length $v > $chars;
+                utf8::encode($v) unless $decoded;
+            }
+            else { $v = substr $v, 0, $chars }
+        }
+        elsif ( $t == SQL_TYPE_DATE ) {
+            $v = DBD::Firebird::Common::_datetime( 'date', $sth->{ib_dateformat}, $v, 0 );
+        }
+        elsif ( $t == SQL_TYPE_TIME ) {
+            $v = DBD::Firebird::Common::_datetime( 'time', $sth->{ib_timeformat}, 0, $v );
+        }
+        elsif ( $t == SQL_TIMESTAMP ) {
+            $v = DBD::Firebird::Common::_datetime( 'timestamp', $sth->{ib_timestampformat}, @$v );
+        }
+        elsif ( $t == SQL_TIME_TZ || $t == SQL_TIME_TZ_EX ) {
+            $v = _zoned( $sth, 'time', 0, @$v );
+        }
+        elsif ( $t == SQL_TIMESTAMP_TZ || $t == SQL_TIMESTAMP_TZ_EX ) {
+            $v = _zoned( $sth, 'timestamp', @$v );
+        }
+        elsif ( $t == SQL_BLOB ) {    # (read up to LongReadLen + 1 bytes)
+            my $max = $sth->{fbrs_blob_max} - 1;
+            my $chars = utf8::is_utf8($v);
+            utf8::encode($v) if $chars;
+            if ( length $v > $max ) {
+                return $sth->set_err( -1, "Not enough LongReadLen buffer ($max bytes)", 'HY000' )
+                    unless $sth->FETCH('LongTruncOk');
+                $v = substr $v, 0, $max;
+            }
+            utf8::decode($v) if $chars;
+        }
+        else {    # INT128, DECFLOAT
+            next unless $dbh->{ib_bignum};
+            my $class = $t == SQL_INT128 && !$c->{scale} ? 'Math::BigInt' : 'Math::BigFloat';
+            $v = $class->new($v);
+        }
+        $row->[$i] = $v;
+    }
+    return 1;
+}
+
+# a time in UTC with its zone: an offset + 1439 minutes, or the number of a
+# named one (shown in UTC)
+sub _zoned {
+    my ( $sth, $kind, $days, $ticks, $zone, $offset ) = @_;
+    $offset = $zone <= 2878 ? $zone - 1439 : 0 unless defined $offset;
+    $ticks += $offset * 600_000;
+    if    ( $ticks < 0 )            { $ticks += 864_000_000; $days-- }
+    elsif ( $ticks >= 864_000_000 ) { $ticks -= 864_000_000; $days++ }
+    return DBD::Firebird::Common::_datetime( $kind,
+        $sth->{ $kind eq 'time' ? 'ib_timeformat' : 'ib_timestampformat' }, $days, $ticks, $offset );
+}
+
+sub rows {
+    my ($sth) = @_;
+    my $rows = $sth->{fbrs_rows};
+    return defined $rows ? $rows : -1;
+}
+
+sub _close_cursor {
+    my ( $sth, $dbh ) = @_;
+    return unless $sth->{fbrs_open};
+    $sth->{fbrs_open} = 0;
+    $dbh->{fbrs_cursors}--;
+    eval { $sth->{fbrs_st}->close } if $dbh->{fbrs_att};
+    return;
+}
+
+# the statement is freed (DESTROY of the object)
+sub _drop {
+    my ($sth) = @_;
+    my $dbh = $sth->{fbrs_dbh};
+    _close_cursor( $sth, $dbh ) if $dbh;
+    delete $sth->{fbrs_st};
+    return;
+}
 
 sub finish {
     my ($sth) = @_;
-    return 1 unless $sth->{fbrs_open};
-    $sth->{fbrs_open} = 0;
-    DBD::FirebirdRust::_close( $sth->{fbrs_st} ) if $sth->{fbrs_st};
-    $sth->STORE( Active => 0 );
     my $dbh = $sth->{fbrs_dbh};
-    DBD::FirebirdRust::db::_end( $dbh, 1 )
-        if $dbh->{fbrs_autocommit} && !grep { $_ && $_ != $sth && $_->{fbrs_open} }
-        values %{ $dbh->{fbrs_sths} };
+    $sth->{fbrs_pending} = undef;
+    $sth->{fbrs_values}  = {};
+    _close_cursor( $sth, $dbh ) if $dbh;
+    $sth->STORE( Active => 0 );
+    DBD::FirebirdRust::db::_auto_commit( $dbh, $sth ) if $dbh && $dbh->{fbrs_att};
     return 1;
 }
 
 sub FETCH {
     my ( $sth, $attr ) = @_;
-    return $sth->{$attr} if $attr =~ /^fbrs_/ || $attr eq 'NAME' || $attr eq 'NULLABLE';
+    $attr =~ s/^fb_/ib_/;
+    if ( my $code = $DBD::Firebird::Driver::st::ATTR{$attr} ) {
+        my $dbh  = $sth->{fbrs_dbh};
+        my $cols = $sth->{fbrs_auto} ? [] : $sth->{fbrs_cols} || [];
+        return $code->( $sth, $cols, $dbh && $dbh->{ib_dbi_metadata} );
+    }
+    if ( $attr eq 'ParamValues' ) {
+        my $values = $sth->{fbrs_values} || {};
+        return %$values ? {%$values} : undef;
+    }
+    return $sth->{$attr} if $attr =~ /^(?:NAME|CursorName|ib_\w+)$/;
     return $sth->SUPER::FETCH($attr);
 }
 
 sub STORE {
     my ( $sth, $attr, $value ) = @_;
-    if ( $attr =~ /^fbrs_/ || $attr eq 'NAME' || $attr eq 'NULLABLE' ) {
-        $sth->{$attr} = $value;
+    if ( $attr =~ /^(?:fb|ib)_(\w+)/ ) {
+        my $name = $1;
+        return $sth->set_err( 2, 'fb_scrollable is an attribute for prepare', 'HY000' )
+            if $name eq 'scrollable';
+        return $sth->set_err( 2, 'fb_blob_stream: not in DBD::FirebirdRust yet', 'HY000' )
+            if $name eq 'blob_stream' && $value;
+        $value = DBD::FirebirdRust::db::_timeout( $sth->{fbrs_dbh}, $value ) if $name eq 'timeout';
+        $sth->{"ib_$name"} = $value;
         return 1;
     }
     return $sth->SUPER::STORE( $attr, $value );
 }
 
-sub DESTROY {
+sub cancel { return DBD::FirebirdRust::db::_cancel( $_[0]{fbrs_dbh}, $_[0] ) }
+
+# fb_scroll: not yet
+sub _scroll_set {
     my ($sth) = @_;
-    my $dbh = $sth->{fbrs_dbh};
-    delete $dbh->{fbrs_sths}{"$sth"} if $dbh;
-    DBD::FirebirdRust::_free( delete $sth->{fbrs_st}, $dbh && $dbh->{fbrs_conn} ? 1 : 0 )
-        if $sth->{fbrs_st};
+    return $sth->set_err( 2, 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' );
+}
+
+# execute_array: one row after the other (no batches yet)
+sub _batch_usable { return 0 }
+
+# ----------------------------------------------------------------------
+# The calls of the library (src/lib.rs), as the objects that
+# DBD::FirebirdCpp has from its XS: an error dies with a
+# DBD::FirebirdRust::API::Error, { code, state, message }.
+
+package DBD::FirebirdRust::API;
+
+use strict;
+use warnings;
+use Config ();
+use File::Spec ();
+use FFI::Platypus 2.00;
+use FFI::Platypus::Buffer qw(scalar_to_buffer buffer_to_scalar);
+
+# the library: $DBD_FIREBIRD_RUST_LIB, the one installed with this module
+# (auto/DBD/FirebirdRust in @INC), or the one cargo built in rust/target
+sub _lib {
+    return $ENV{DBD_FIREBIRD_RUST_LIB} if $ENV{DBD_FIREBIRD_RUST_LIB};
+    my $name = $^O eq 'darwin' ? 'libfbrust.dylib' : $^O eq 'MSWin32' ? 'fbrust.dll' : 'libfbrust.so';
+    for my $dir (@INC) {
+        next if ref $dir;
+        my $file = File::Spec->catfile( $dir, qw(auto DBD FirebirdRust), $name );
+        return $file if -f $file;
+    }
+    my ( $vol, $dir ) = File::Spec->splitpath( File::Spec->rel2abs(__FILE__) );
+    return File::Spec->catpath( $vol,
+        File::Spec->catdir( $dir, File::Spec->updir, File::Spec->updir, qw(target release) ), $name );
+}
+
+my $ffi = FFI::Platypus->new( api => 2, lib => _lib() );
+$ffi->attach( [ fbr_error      => '_error' ]      => [qw(int* opaque*)] => 'string' );
+$ffi->attach( [ fbr_error_status => '_error_status' ] => [qw(opaque* size_t*)] => 'void' );
+$ffi->attach( [ fbr_attach     => '_attach' ]     => [qw(string uint16 string string string string string int opaque size_t int)] => 'opaque' );
+$ffi->attach( [ fbr_detach     => '_detach' ]     => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_drop       => '_drop' ]       => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_info       => '_info' ]       => [qw(opaque int opaque size_t uint32 opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_start      => '_start' ]      => [qw(opaque opaque size_t)] => 'int' );
+$ffi->attach( [ fbr_end        => '_end' ]        => [qw(opaque int)] => 'int' );
+$ffi->attach( [ fbr_prepare2   => '_prepare2' ]   => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_prepare    => '_prepare' ]    => [qw(opaque opaque size_t int)] => 'opaque' );
+$ffi->attach( [ fbr_stmt_type  => '_stmt_type' ]  => [qw(opaque int* int*)] => 'int' );
+$ffi->attach( [ fbr_describe   => '_describe' ]   => [qw(opaque int int int[5] opaque[4] size_t[4])] => 'int' );
+$ffi->attach( [ fbr_execute    => '_execute' ]    => [qw(opaque opaque size_t int)] => 'int' );
+$ffi->attach( [ fbr_affected   => '_affected' ]   => [qw(opaque int)] => 'sint64' );
+$ffi->attach( [ fbr_fetch      => '_fetch' ]      => [qw(opaque opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_close      => '_close' ]      => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_free       => '_free' ]       => [qw(opaque int)] => 'void' );
+$ffi->attach( [ fbr_stmt_info  => '_stmt_info' ]  => [qw(opaque opaque size_t uint32 opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_set_timeout => '_set_timeout' ] => [qw(opaque uint32)] => 'int' );
+$ffi->attach( [ fbr_set_cursor => '_set_cursor' ] => [qw(opaque opaque size_t)] => 'int' );
+
+# die with the error of the call that failed. An error of the server is
+# made from its status vector as DBD::FirebirdPP makes it, with the messages
+# of Firebird: the text, SQLCODE and SQLSTATE of the client library.
+sub _die {
+    my ( $code, $state ) = ( 0, undef );
+    my $message = _error( \$code, \$state );
+    $state = $state ? $ffi->cast( opaque => 'string', $state ) : '';
+    my ( $p, $n );
+    _error_status( \$p, \$n );
+    if ($n) {
+        my $raw = buffer_to_scalar( $p, $n );
+        my ( @status, $pos );
+        $pos = 0;
+        while ( $pos + 4 <= length $raw ) {
+            my $arg = unpack 'N', substr $raw, $pos, 4;
+            $pos += 4;
+            last if $arg == 0;
+            if ( $arg == 2 || $arg == 5 || $arg == 19 ) {    # strings
+                my $len = unpack 'N', substr $raw, $pos, 4;
+                push @status, $arg, substr $raw, $pos + 4, $len;
+                $pos += 4 + $len + ( -$len & 3 );
+            }
+            else {
+                push @status, $arg, unpack 'N', substr $raw, $pos, 4;
+                $pos += 4;
+            }
+        }
+        $status[$_] = unpack 'l', pack 'L', $status[$_] for grep { $_ & 1 && $status[ $_ - 1 ] == 4 } 0 .. $#status;
+        if (@status) {
+            require DBD::FirebirdPP::Wire;
+            my $e = DBD::FirebirdPP::Error->new(@status);
+            ( $code, $state, $message ) = ( $e->{sqlcode}, $e->{state}, $e->{text} );
+        }
+    }
+    die bless { code => $code || -1, state => $state || 'HY000', message => $message },
+        'DBD::FirebirdRust::API::Error';
+}
+
+sub _ok { _die() if $_[0] < 0; return $_[0] }
+
+# the bytes the library gave through ($ptr, $len)
+sub _out { my ( $p, $n ) = @_; return $n ? buffer_to_scalar( $p, $n ) : '' }
+
+sub version { return 'rsfbclient 0.31.0 (pure Rust, no client library)' }
+
+# attach to host[/port]:path (localhost when there is no host), or create it
+sub attach {
+    my ( $db, $user, $pass, $role, $charset, $dialect, $dpb, $create ) = @_;
+    my ( $host, $port ) = ( 'localhost', 0 );
+    if ( $db =~ m{^([^:/\\]{2,})(?:/(\d+))?:(.+)\z}s ) {
+        ( $host, $port, $db ) = ( $1, $2 || 0, $3 );
+    }
+    $dpb = substr $dpb, 1 if defined $dpb && length $dpb;    # (without the version)
+    my ( $p, $n ) = scalar_to_buffer( $dpb // '' );
+    my $h = _attach( $host, $port, $db, $user // '', $pass // '', $role, $charset, $dialect, $p, $n,
+        $create ? 1 : 0 ) or _die();
+    return bless { h => $h, pid => $$ }, 'DBD::FirebirdRust::API::Att';
+}
+
+package DBD::FirebirdRust::API::Att;
+
+sub detach { my ($att) = @_; my $h = delete $att->{h} or return; DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_detach($h) ) }
+
+sub drop {
+    my ($att) = @_;
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_drop( $att->{h} ) );
+    delete $att->{h};
     return;
 }
+
+# the reply of an info call of the database (or of its transaction)
+sub info {
+    my ( $att, $items, $size, $tr ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($items);
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_info( $att->{h}, $tr ? 1 : 0, $p, $n, $size, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
+# (not in a forked child: the connection is the parent's)
+sub DESTROY { my $h = delete $_[0]{h}; DBD::FirebirdRust::API::_detach($h) if $h && $_[0]{pid} == $$ }
+
+package DBD::FirebirdRust::API::Tr;
+
+sub start {
+    my ( $class, $att, $tpb ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer( $tpb // '' );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_start( $att->{h}, $p, $n ) );
+    return bless { att => $att }, $class;
+}
+
+sub commit   { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_end( $_[0]{att}{h}, $_[1] ? 1 : 0 ) ) }
+sub rollback { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_end( $_[0]{att}{h}, $_[1] ? 3 : 2 ) ) }
+sub prepare2 { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_prepare2( $_[0]{att}{h} ) ) }
+sub info     { my ( $tr, $items, $size ) = @_; return $tr->{att}->info( $items, $size, 1 ) }
+
+package DBD::FirebirdRust::API::St;
+
+use constant { SQL_TEXT => 452, SQL_VARYING => 448, SQL_BLOB => 520 };
+
+sub prepare {
+    my ( $class, $att, $tr, $sql, $dialect ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($sql);
+    my $h = DBD::FirebirdRust::API::_prepare( $att->{h}, $p, $n, $dialect ) or DBD::FirebirdRust::API::_die();
+    my $st = bless { h => $h, att => $att }, $class;
+    my ( $np, $nc ) = ( 0, 0 );
+    $st->{type} = DBD::FirebirdRust::API::_stmt_type( $h, \$np, \$nc );
+    $st->{params}  = [ map { _describe( $h, 1, $_ ) } 0 .. $np - 1 ];
+    $st->{columns} = [ map { _describe( $h, 0, $_ ) } 0 .. $nc - 1 ];
+    return $st;
+}
+
+sub _describe {
+    my ( $h, $params, $i ) = @_;
+    my ( @out, @p, @n ) = ( (0) x 5 );
+    @p = (undef) x 4;
+    @n = (0) x 4;
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_describe( $h, $params, $i, \@out, \@p, \@n ) );
+    my %d;
+    @d{qw(type subtype scale length nullable)} = @out;
+    @d{qw(name relation alias owner)} = map { DBD::FirebirdRust::API::_out( $p[$_], $n[$_] ) } 0 .. 3;
+    $d{charset} = $d{type} == SQL_TEXT || $d{type} == SQL_VARYING ? $d{subtype} & 0xff
+        : $d{type} == SQL_BLOB && $d{subtype} == 1 ? $d{scale} & 0xff : 0;
+    return \%d;
+}
+
+sub type    { $_[0]{type} }
+sub columns { $_[0]{columns} }
+sub params  { $_[0]{params} }
+
+# the values (bytes, or undef for NULL) in one buffer
+sub execute {
+    my ( $st, $tr, $values ) = @_;
+    my $n = @{ $st->{params} };
+    my $buf = pack( 'C*', map { defined $values->[$_] ? 0 : 1 } 0 .. $n - 1 )
+        . pack( '(V/a*)*', map { defined $_ ? $_ : '' } @{$values}[ 0 .. $n - 1 ] );
+    my ( $p, $len ) = FFI::Platypus::Buffer::scalar_to_buffer($buf);
+    my $cursor = $st->{type} == 1 || $st->{type} == 12 ? 1 : 0;
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_execute( $st->{h}, $p, $len, $cursor ) );
+    return;
+}
+
+sub affected {
+    my $n = DBD::FirebirdRust::API::_affected( $_[0]{h}, $_[1] ? 1 : 0 );
+    DBD::FirebirdRust::API::_die() if $n < 0;
+    return $n;
+}
+
+# the next row: the values as bytes (the Perl side of the driver makes them
+# what DBD::FirebirdCpp gives), or nothing at the end
+sub fetch {
+    my ($st) = @_;
+    my ( $p, $len );
+    my $r = DBD::FirebirdRust::API::_fetch( $st->{h}, \$p, \$len );
+    DBD::FirebirdRust::API::_die() if $r < 0;
+    return unless $r;
+    my $n = @{ $st->{columns} };
+    my ( $nulls, @v ) = unpack "a$n (V/a*)$n", FFI::Platypus::Buffer::buffer_to_scalar( $p, $len );
+    my @null = unpack 'C*', $nulls;
+    $null[$_] and $v[$_] = undef for 0 .. $n - 1;
+    return \@v;
+}
+
+sub close { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_close( $_[0]{h} ) ) }
+
+sub info {
+    my ( $st, $items, $size ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($items);
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_stmt_info( $st->{h}, $p, $n, $size, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
+sub set_timeout { DBD::FirebirdRust::API::_set_timeout( $_[0]{h}, $_[1] || 0 ); return }
+
+sub set_cursor_name {
+    my ( $st, $name ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($name);
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_set_cursor( $st->{h}, $p, $n ) );
+    return;
+}
+
+# freed with its attachment still there, or after it (not in a forked child)
+sub DESTROY {
+    my ($st) = @_;
+    my $h = delete $st->{h} or return;
+    return unless $st->{att}{pid} == $$;
+    DBD::FirebirdRust::API::_free( $h, $st->{att}{h} ? 1 : 0 );
+}
+
 
 1;
 
@@ -398,30 +1235,52 @@ __END__
 
 =head1 NAME
 
-DBD::FirebirdRust - a prototype of a DBI driver for Firebird on rsfbclient
+DBD::FirebirdRust - DBI driver for Firebird on rsfbclient, the client written in Rust
 
 =head1 SYNOPSIS
 
-    use DBI;
-    my $dbh = DBI->connect( 'dbi:FirebirdRust:db=localhost:/data/test.fdb', $user, $password );
+  use DBI;
+
+  my $dbh = DBI->connect( 'dbi:FirebirdRust:db=localhost:/path/to/db.fdb;ib_charset=UTF8',
+      $user, $password, { RaiseError => 1, AutoCommit => 1 } );
 
 =head1 DESCRIPTION
 
-A prototype, for item 11 of the road map of DBD::Firebird: the calls of the
-driver go to L<rsfbclient|https://github.com/fernandobatels/rsfbclient>, a
-Firebird client in Rust that speaks the wire protocol itself, through a
-small library with a C ABI (F<rust/src/lib.rs>) that L<FFI::Platypus>
-calls. It needs no Firebird client library, and it is not installed with
-DBD::Firebird.
+DBD::FirebirdRust is a driver of L<DBI> for Firebird on
+L<rsfbclient|https://github.com/fernandobatels/rsfbclient>, the Firebird client
+written in Rust, in its own implementation of the wire protocol: it needs no
+Firebird client library. It talks to Firebird 3.0 to 6.0 over TCP, with SRP
+authentication and wire encryption. It is built with L<DBD::Firebird> when
+C<cargo> is found and can fetch the crates of F<rust/Cargo.lock>, on Linux,
+the BSDs and macOS, and L<FFI::Platypus> 2.00 or later is installed, which
+calls its library. C<perl Makefile.PL --no-rust> (or
+C<DBD_FIREBIRD_NO_RUST=1>) leaves it out.
 
-It has attachments, transactions (AutoCommit, commit, rollback), statements
-with parameters, and BLOBs (read whole, written from a value). The DSN and
-the names of the connection attributes are those of DBD::Firebird; the
-database is reached over TCP (C<host[/port]:path>, C<localhost> by default),
-in UTF8. Values come as text; dates are ISO 8601.
+The values of a row are read in Rust; the rest is the Perl of the other
+drivers (L<DBD::Firebird::Driver>): the DSN, the attributes, the catalog
+methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
+the same values and errors. The database is C<host[/port]:path>, or a path on
+C<localhost>.
 
-=head1 BUILDING
+Not in it yet: events, the services API, ARRAY columns, BLOBs read or written
+piece by piece (C<fb_blob_stream>, C<fb_blob_create>), scrollable cursors,
+batches (C<execute_array> runs row by row), C<fb_cancel>, the schemas of the
+columns (Firebird 6.0), and the embedded engine.
 
-    cd rust && cargo build --release
+The tests of DBD::Firebird run through it with C<DBD_FIREBIRD_TEST_RUST=1>.
+C<DBD_FIREBIRD_RUST_LIB> names a library to load in place of the installed
+one.
+
+=head1 SEE ALSO
+
+L<DBD::Firebird>, L<DBD::FirebirdCpp>, L<DBD::FirebirdFFI>, L<DBD::FirebirdPP>,
+F<rust/README.md> in the distribution.
+
+=head1 LICENSE
+
+You may distribute under the terms of either the GNU General Public License
+or the Artistic License, as specified in the Perl README file. rsfbclient is
+under the MIT license (F<rust/vendor/rsfbclient-rust/LICENSE>), with the changes listed in
+F<rust/vendor/README.md>.
 
 =cut

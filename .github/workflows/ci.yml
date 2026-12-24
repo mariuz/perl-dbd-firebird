@@ -125,6 +125,14 @@ jobs:
         test -e blib/arch/auto/DBD/FirebirdCpp
         make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
 
+    # and through DBD::FirebirdRust, built with the cargo of the runner
+    - name: Test the Rust backend
+      env:
+        DBD_FIREBIRD_TEST_RUST: 1
+      run: |
+        test -e blib/arch/auto/DBD/FirebirdRust/libfbrust.so
+        make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
     - name: Check distribution
       if: matrix.perl == '5.40' && matrix.firebird == '5'
       run: |
