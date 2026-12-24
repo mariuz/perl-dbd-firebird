@@ -1,5 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * A prototype of a driver on rsfbclient, the Firebird client in Rust, in its
+   pure-Rust mode (no client library): DBD::FirebirdRust in rust/, called
+   through FFI::Platypus; not built or installed. rust/README.md compares it
+   with the other drivers (road map, section 11)
  * New driver DBD::FirebirdCpp (dbi:FirebirdCpp:), on fb-cpp, the C++ wrapper
    of the OO API of Firebird, which comes with the distribution (cpp/fb-cpp,
    MIT license). It is built when a compiler of C++20 and the headers of

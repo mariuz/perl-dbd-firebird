@@ -27,3 +27,5 @@ t/embed-*
 ^cpp/Makefile.old$
 ^cpp/FirebirdCpp.c$
 ^cpp/pm_to_blib$
+# the prototype on rsfbclient (road map 11), not in the distribution yet
+^rust/
