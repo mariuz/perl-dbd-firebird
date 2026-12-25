@@ -137,6 +137,16 @@ pub enum WireOp {
     SetCursor = 69,
     /// (DBD::FirebirdRust) The first phase of a two-phase commit
     Prepare2 = 51,
+    /// (DBD::FirebirdRust) A batch of rows for a statement (protocol 16)
+    BatchCreate = 99,
+    /// (DBD::FirebirdRust) Rows for the batch
+    BatchMsg = 100,
+    /// (DBD::FirebirdRust) Execute the batch
+    BatchExec = 101,
+    /// (DBD::FirebirdRust) Free the batch
+    BatchRls = 102,
+    /// (DBD::FirebirdRust) The answer of BatchExec: what each row did
+    BatchCs = 103,
     /// Fetch a record
     Fetch = 65,
     /// Response for record fetch
