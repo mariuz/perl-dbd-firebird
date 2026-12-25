@@ -52,12 +52,11 @@ have yet are skipped.
   status vector as DBD::FirebirdPP makes it, so it is the text of the client
   library.
 - `vendor/rsfbclient-rust`: rsfbclient's wire client, with raw DPB and TPB,
-  info calls, cursor names, two-phase commit, statement timeouts and the
-  fixes for Firebird 6.0.
+  info calls, cursor names, two-phase commit, statement timeouts,
+  scrollable cursors, batches and the fixes for Firebird 6.0.
 
 Not there yet: events, the services API, ARRAY columns, BLOBs read or
-written piece by piece, batches (`execute_array` runs row by row), the
-schemas of the columns (Firebird 6.0), the
+written piece by piece, the schemas of the columns (Firebird 6.0), the
 embedded engine, Windows, and a connection through `libfbclient`
 (rsfbclient's native mode).
 
@@ -80,6 +79,9 @@ each round, and the table shows the best of 5 rounds, in seconds:
   `libfbclient`.
 - An insert is one FFI call with one buffer of parameters; it is faster
   than DBD::FirebirdFFI, slower than XS.
+- `execute_array` sends the rows in batches (Firebird 4.0 or later): 20000
+  inserts of 5 columns take 0.41 s, and 3.60 s one by one (measured later,
+  best of 3 rounds).
 - Fetching is slower than XS and the C++ driver: rsfbclient makes a Rust
   value for each column, the library turns it into bytes, and Perl unpacks
   the row.

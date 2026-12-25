@@ -1,7 +1,8 @@
 //! Added for DBD::FirebirdRust, not in rsfbclient 0.31.0: an attachment with
 //! more DPB items, a transaction from a raw TPB, the info calls of the
 //! database, transaction and statement, the first phase of a two-phase
-//! commit, cursor names, a statement timeout and the rows per fetch.
+//! commit, cursor names, a statement timeout, the rows per fetch, scrollable
+//! cursors and batches.
 
 use super::*;
 use std::cell::RefCell;
@@ -24,6 +25,30 @@ pub(crate) fn set_status_vector(raw: &[u8]) {
 /// the wire; it is empty after this.
 pub fn take_status_vector() -> Vec<u8> {
     STATUS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+/// What the rows of a batch did.
+#[derive(Debug, Default)]
+pub struct BatchResult {
+    /// For each row the number of rows it changed, -1 when it failed, or -2
+    /// when it ran and the number is not known.
+    pub changed: Vec<i32>,
+    /// The rows that failed, with their status vectors (as on the wire): the
+    /// first ones, as many as the batch was created for.
+    pub errors: Vec<(u32, Vec<u8>)>,
+}
+
+/// A response in a series: the error of the server is a value, so that the
+/// next response is read too; an incomplete one is an error of the parse.
+fn response_or_error(resp: &mut Bytes, op_code: u32) -> Result<Result<(), FbError>, FbError> {
+    if op_code != WireOp::Response as u32 {
+        return err_conn_rejected(op_code);
+    }
+    match parse_response(resp) {
+        Ok(_) => Ok(Ok(())),
+        Err(e @ FbError::Sql { .. }) => Ok(Err(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// What an info call asks about.
@@ -117,6 +142,143 @@ impl FirebirdWireConnection {
             Some(error) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// The version of the wire protocol (13: Firebird 3.0, 16: 4.0 ...).
+    pub fn protocol(&self) -> u16 {
+        self.version.number()
+    }
+
+    /// Create a batch for the statement, of rows that `blr` describes and
+    /// that take `length` bytes in the server's memory, with the parameters
+    /// `options` (protocol 16, Firebird 4.0, and later: an older server
+    /// closes the connection). The server keeps its answer until it has
+    /// another one to send, so `sql`, which sets a savepoint, goes along.
+    /// False if the server refused the batch: then only `sql` has run.
+    pub fn batch_create(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        blr: &[u8],
+        length: u32,
+        options: &[u8],
+        dialect: Dialect,
+        sql: &str,
+    ) -> Result<bool, FbError> {
+        if self.version < ProtocolVersion::V16 {
+            return Err("Batches are not supported by this server (they need Firebird 4.0)".into());
+        }
+        let mut req = BytesMut::with_capacity(128 + blr.len());
+        req.put_u32(WireOp::BatchCreate as u32);
+        req.put_u32(stmt_handle.handle.0);
+        req.put_wire_bytes(blr);
+        req.put_u32(length);
+        req.put_wire_bytes(options);
+        req.put_slice(&exec_immediate(
+            tr_handle.0,
+            dialect as u32,
+            sql,
+            &self.charset,
+            self.version,
+        )?);
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+        let (created, ran) = read_with(
+            &mut self.socket,
+            &mut self.buff,
+            &mut self.pending,
+            &mut self.lazy_count,
+            |resp, lazy_count| {
+                let op_code = skip_lazy_responses(resp, lazy_count)?;
+                let created = response_or_error(resp, op_code)?;
+                let op_code = next_op_code(resp)?;
+                Ok((created, response_or_error(resp, op_code)?))
+            },
+        )?;
+        if ran.is_err() && created.is_ok() {
+            self.batch_release(stmt_handle)?;
+        }
+        ran.map(|_| created.is_ok())
+    }
+
+    /// Execute the batch with `count` rows, each as op_execute has its
+    /// values, and free it.
+    pub fn batch_execute(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        count: u32,
+        messages: &[u8],
+    ) -> Result<BatchResult, FbError> {
+        let mut req = BytesMut::with_capacity(24 + messages.len());
+        req.put_u32(WireOp::BatchMsg as u32);
+        req.put_u32(stmt_handle.handle.0);
+        req.put_u32(count);
+        req.put_slice(messages);
+        req.put_u32(WireOp::BatchExec as u32);
+        req.put_u32(stmt_handle.handle.0);
+        req.put_u32(tr_handle.0);
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+        // (the error to report is the first one: its status vector is kept)
+        let (error, result) = read_with(
+            &mut self.socket,
+            &mut self.buff,
+            &mut self.pending,
+            &mut self.lazy_count,
+            |resp, lazy_count| {
+                let op_code = skip_lazy_responses(resp, lazy_count)?;
+                let added = response_or_error(resp, op_code)?;
+                let mut error = added.err().map(|e| (e, take_status_vector()));
+                let op_code = next_op_code(resp)?;
+                if op_code != WireOp::BatchCs as u32 {
+                    let ran = response_or_error(resp, op_code)?;
+                    if let (None, Err(e)) = (&error, ran) {
+                        error = Some((e, take_status_vector()));
+                    }
+                    return Ok((error, BatchResult::default()));
+                }
+                resp.get_u32()?; // statement
+                resp.get_u32()?; // rows
+                let updates = resp.get_u32()?;
+                let with_status = resp.get_u32()?;
+                let without = resp.get_u32()?;
+                let mut result = BatchResult::default();
+                for _ in 0..updates {
+                    result.changed.push(resp.get_i32()?);
+                }
+                for _ in 0..with_status {
+                    let row = resp.get_u32()?;
+                    match parse_status_vector(resp) {
+                        Ok(()) | Err(FbError::Sql { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                    result.errors.push((row, take_status_vector()));
+                }
+                for _ in 0..without {
+                    resp.get_u32()?; // a row whose error is left out
+                }
+                Ok((error, result))
+            },
+        )?;
+        self.batch_release(stmt_handle)?;
+        match error {
+            Some((e, status)) => {
+                set_status_vector(&status);
+                Err(e)
+            }
+            None => Ok(result),
+        }
+    }
+
+    // (its response is read ahead of the next one, as with free_statement)
+    fn batch_release(&mut self, stmt_handle: &StmtHandleData) -> Result<(), FbError> {
+        let mut req = BytesMut::with_capacity(8);
+        req.put_u32(WireOp::BatchRls as u32);
+        req.put_u32(stmt_handle.handle.0);
+        self.socket.write_all(&req)?;
+        self.lazy_count += 1;
+        Ok(())
     }
 
     /// Attach with these DPB items after the client's own (`extra` without

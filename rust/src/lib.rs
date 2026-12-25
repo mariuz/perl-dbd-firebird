@@ -27,7 +27,10 @@ type StmtHandle = <RustFbClient as FirebirdClientSqlOps>::StmtHandle;
 const SQL_TYPE_TIME: u32 = 560;
 const SQL_TYPE_DATE: u32 = 570;
 const SQL_BLOB: u32 = 520;
+const SQL_TEXT: u32 = 452;
+const SQL_VARYING: u32 = 448;
 const SQL_BOOLEAN: u32 = 32764;
+const SQL_NULL: u32 = 32766;
 
 thread_local! {
     // SQLCODE, SQLSTATE and message, each NUL-terminated, and the status
@@ -536,6 +539,208 @@ pub extern "C" fn fbr_execute(s: *mut Stmt, buf: *const u8, len: usize, cursor: 
         Ok(())
     })();
     status(r, |_| 0) as i32
+}
+
+// ---- batches ----
+
+const BATCH_TEXT: usize = 255; // bytes of a value converted from text
+const BATCH_BUFFER: u32 = 16 << 20; // the server's buffer for a batch
+const BATCH_FLUSH: usize = 8 << 20; // execute when there is this much
+const BATCH_ERRORS: u32 = 256; // errors with a message (the most there can be)
+
+/// How the rows of a batch look, the same for all: their BLR, the length of
+/// one in the server's memory, and the most bytes of each text (None: a
+/// BOOLEAN).
+struct Layout {
+    blr: Vec<u8>,
+    length: usize,
+    most: Vec<Option<usize>>,
+}
+
+/// The parameters as text, which the server converts, as with execute.
+fn batch_layout(params: &[Desc]) -> Layout {
+    let mut blr = vec![5, 2, 4, 0]; // version5, begin, message 0
+    blr.extend_from_slice(&(params.len() as u16 * 2).to_le_bytes());
+    let (mut length, mut most) = (0, Vec::with_capacity(params.len()));
+    for p in params {
+        let t = p.out[0] as u32;
+        if t == SQL_BOOLEAN {
+            blr.push(23);
+            length += 1;
+            most.push(None);
+        } else {
+            let text = t == SQL_TEXT || t == SQL_VARYING;
+            let n = if text {
+                p.out[3] as u16 as usize
+            } else if t == SQL_NULL {
+                0
+            } else {
+                BATCH_TEXT
+            };
+            // not the length of the column: a server before 6.0 checks a
+            // value that it need not convert in the first row of a batch
+            // only, and stores longer or malformed ones of the other rows
+            let size = n + (t == SQL_VARYING || n == 0) as usize;
+            blr.push(38); // varying2, its character set (0: NONE)
+            blr.extend_from_slice(&(if text { p.out[1] as u16 } else { 0 }).to_le_bytes());
+            blr.extend_from_slice(&(size as u16).to_le_bytes());
+            length += length % 2 + 2 + size;
+            most.push(Some(n));
+        }
+        blr.extend_from_slice(&[7, 0]); // the NULL indicator
+        length += length % 2 + 2;
+    }
+    blr.extend_from_slice(&[255, 76]); // end, eoc
+    Layout { blr, length, most }
+}
+
+/// The next row of the buffer (as read_params takes one) onto the messages:
+/// the bits of the NULLs, then the values. False, and nothing, when a value
+/// is too long for a batch.
+fn batch_row(rest: &mut &[u8], params: &[Desc], layout: &Layout, out: &mut Vec<u8>) -> Result<bool, FbError> {
+    let n = params.len();
+    if rest.len() < n {
+        return Err(short());
+    }
+    let (nulls, tail) = rest.split_at(n);
+    *rest = tail;
+    let at = out.len();
+    out.resize(at + n.div_ceil(32) * 4, 0);
+    let mut fits = true;
+    for i in 0..n {
+        if rest.len() < 4 {
+            return Err(short());
+        }
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        if rest.len() - 4 < len {
+            return Err(short());
+        }
+        let mut v = &rest[4..4 + len];
+        *rest = &rest[4 + len..];
+        if nulls[i] != 0 {
+            out[at + i / 8] |= 1 << (i % 8);
+            continue;
+        }
+        let Some(most) = layout.most[i] else {
+            out.extend_from_slice(&[(!v.is_empty() && v != b"0") as u8, 0, 0, 0]);
+            continue;
+        };
+        if params[i].out[0] as u32 == SQL_NULL {
+            v = &[]; // ("? IS NULL": only the indicator counts)
+        }
+        fits &= v.len() <= most;
+        out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        out.extend_from_slice(v);
+        out.resize(out.len() + v.len().wrapping_neg() % 4, 0);
+    }
+    if !fits {
+        out.truncate(at);
+    }
+    Ok(fits)
+}
+
+/// The version of the attachment's wire protocol (16, Firebird 4.0, and
+/// later have batches).
+#[no_mangle]
+pub extern "C" fn fbr_protocol(conn: *mut Conn) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().map(|w| w.protocol()), |v| v as i64) as i32
+}
+
+/// Execute the statement for each of count rows, one after the other in the
+/// buffer, each as fbr_execute takes its parameters, in batches. Through the
+/// pointers, for each row: the rows it changed (32 bits; -1: it failed, -2:
+/// the number is not known), and the length (32 bits) and bytes of the status
+/// vector of its error. A row that failed without one is to be executed
+/// alone: it is not in the table, and that gives its error, if it has one.
+///
+/// A batch runs in a savepoint: a server before 6.0 fails the whole batch on
+/// a conversion error (after applying the rows before it); then the savepoint
+/// is rolled back and the rows are left to run alone.
+#[no_mangle]
+pub extern "C" fn fbr_batch(
+    s: *mut Stmt,
+    buf: *const u8,
+    len: usize,
+    count: u32,
+    dialect: i32,
+    out: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let (s, c) = stmt!(s, -1);
+    let dialect = if dialect == 1 { Dialect::D1 } else { Dialect::D3 };
+    let r = (|| {
+        let layout = batch_layout(&s.params);
+        let mut options = vec![1]; // version 1
+        for (tag, value) in [(1, 1), (2, 1), (3, BATCH_BUFFER), (5, BATCH_ERRORS)] {
+            // go on after an error, count the rows, the buffer, the messages
+            options.push(tag);
+            options.extend_from_slice(&4u32.to_le_bytes());
+            options.extend_from_slice(&value.to_le_bytes());
+        }
+        let most = (BATCH_FLUSH / layout.length.next_multiple_of(8)).max(1);
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        let wire = c.client.connection()?;
+        let mut results: Vec<(i32, Vec<u8>)> = vec![(-1, Vec::new()); count as usize];
+        let mut rest = bytes(buf, len);
+        let mut messages = Vec::new();
+        let mut rows = Vec::new(); // the numbers of those in the messages
+        for k in 0..count as usize {
+            if batch_row(&mut rest, &s.params, &layout, &mut messages)? {
+                rows.push(k);
+            }
+            if rows.is_empty() || rows.len() < most && k + 1 < count as usize {
+                continue;
+            }
+            let created = wire.batch_create(
+                tr,
+                &mut s.handle,
+                &layout.blr,
+                layout.length as u32,
+                &options,
+                dialect,
+                "SAVEPOINT DBD_FB_BATCH",
+            )?;
+            let done = if created {
+                wire.batch_execute(tr, &mut s.handle, rows.len() as u32, &messages).ok()
+            } else {
+                None
+            };
+            match done {
+                Some(done) => {
+                    for (&k, &n) in rows.iter().zip(&done.changed) {
+                        results[k].0 = n;
+                    }
+                    for (row, status) in done.errors {
+                        if let Some(&k) = rows.get(row as usize) {
+                            results[k].1 = status;
+                        }
+                    }
+                    wire.exec_immediate(tr, dialect, "RELEASE SAVEPOINT DBD_FB_BATCH ONLY")?;
+                }
+                None => wire.exec_immediate(tr, dialect, "ROLLBACK TO SAVEPOINT DBD_FB_BATCH")?,
+            }
+            rows.clear();
+            messages.clear();
+        }
+        Ok(results)
+    })();
+    match r {
+        Ok(results) => {
+            s.buf.clear();
+            for (n, status) in results {
+                s.buf.extend_from_slice(&n.to_le_bytes());
+                s.buf.extend_from_slice(&(status.len() as u32).to_le_bytes());
+                s.buf.extend_from_slice(&status);
+            }
+            give(&s.buf, out, out_len);
+            0
+        }
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
 }
 
 /// The rows the last execute changed, or for a SELECT fetched (dml != 0:

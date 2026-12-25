@@ -1003,8 +1003,66 @@ sub _scroll_set {
     return 1;
 }
 
-# execute_array: one row after the other (no batches yet)
-sub _batch_usable { return 0 }
+# execute_array sends the rows in batches (Firebird 4.0+): those of INSERT,
+# UPDATE and DELETE with parameters and without BLOBs or arrays among them,
+# nor RETURNING
+sub _batch_usable {
+    my ($sth) = @_;
+    my $dbh = $sth->{fbrs_dbh} or return 0;
+    return 0 unless $sth->{fbrs_st} && $dbh->{fbrs_att} && $dbh->{fbrs_att}->protocol >= 16;
+    return 0 if @{ $sth->{fbrs_cols} } || !@{ $sth->{fbrs_params} } || $sth->{ib_timeout};
+    my $type = $sth->{fbrs_type};
+    return 0 unless $type == stmt_insert || $type == stmt_update || $type == stmt_delete;
+    return 0 if grep { $_->{type} == SQL_BLOB || $_->{type} == SQL_ARRAY } @{ $sth->{fbrs_params} };
+    return 1;
+}
+
+# the rows in batches: for each, its count, [ err, errstr, state ], or undef
+# for a row to run alone. Each row is bound as for execute.
+sub _batch_execute {
+    my ( $sth, $tuples ) = @_;
+    my $dbh = $sth->{fbrs_dbh};
+    DBD::FirebirdRust::db::_start_tx( $dbh, $sth ) or return;
+
+    my @result;
+    $#result = $#$tuples;
+    my $np = @{ $sth->{fbrs_params} };
+    my ( @numbers, @rows );
+    for my $k ( 0 .. $#$tuples ) {
+        my $tuple = $tuples->[$k];
+        next if ref $tuple ne 'ARRAY' || @$tuple != $np;    # execute gives the error
+        my $bound = 1;
+        for my $i ( 0 .. $np - 1 ) {
+            $bound = _bind( $sth, $i, $tuple->[$i] ) or last;
+        }
+        if ( !$bound ) {
+            $result[$k] = [ $sth->err, $sth->errstr, $sth->state ];
+            $sth->set_err( undef, undef );
+            next;
+        }
+        push @numbers, $k;
+        push @rows, [ @{ $sth->{fbrs_bind} } ];
+    }
+    $sth->{fbrs_bind}   = [];
+    $sth->{fbrs_values} = {};
+    if (@rows) {
+        my $done = eval {
+            local $SIG{__DIE__};
+            $sth->{fbrs_st}->batch( \@rows, $dbh->{fbrs_dialect} );
+        };
+        if ( !$done ) {
+            my $error = $@;
+            DBD::FirebirdRust::db::_auto_commit( $dbh, $sth );
+            return DBD::FirebirdRust::_set_error( $sth, $error );
+        }
+        @result[@numbers] = @$done;
+    }
+
+    # as after execute
+    $dbh->{ib_last_returning} = undef if $sth->{fbrs_type} == stmt_insert;
+    DBD::FirebirdRust::db::_auto_commit( $dbh, $sth ) or return;
+    return \@result;
+}
 
 # ----------------------------------------------------------------------
 # The calls of the library (src/lib.rs), as the objects that
@@ -1052,6 +1110,8 @@ $ffi->attach( [ fbr_prepare    => '_prepare' ]    => [qw(opaque opaque size_t in
 $ffi->attach( [ fbr_stmt_type  => '_stmt_type' ]  => [qw(opaque int* int*)] => 'int' );
 $ffi->attach( [ fbr_describe   => '_describe' ]   => [qw(opaque int int int[5] opaque[4] size_t[4])] => 'int' );
 $ffi->attach( [ fbr_execute    => '_execute' ]    => [qw(opaque opaque size_t int)] => 'int' );
+$ffi->attach( [ fbr_protocol   => '_protocol' ]   => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_batch      => '_batch' ]      => [qw(opaque opaque size_t uint32 int opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_affected   => '_affected' ]   => [qw(opaque int)] => 'sint64' );
 $ffi->attach( [ fbr_fetch      => '_fetch' ]      => [qw(opaque opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_close      => '_close' ]      => ['opaque'] => 'int' );
@@ -1068,12 +1128,38 @@ $ffi->attach( [ fbr_fetch_scroll => '_fetch_scroll' ] => [qw(opaque uint32 sint3
 # "nothing to cancel".
 our $BUSY = 0;
 for my $name (qw(_detach _drop _info _start _end _prepare2 _prepare _execute _affected _fetch _close
-    _stmt_info _set_cursor _fetch_scroll))
+    _stmt_info _set_cursor _fetch_scroll _batch))
 {
     no strict 'refs';
     no warnings 'redefine';
     my $call = \&$name;
     *$name = sub { local $BUSY = 1; &$call };
+}
+
+# the error of a status vector as on the wire, made as DBD::FirebirdPP makes
+# it, with the messages of Firebird: sqlcode, state, text
+sub _status_error {
+    my ($raw) = @_;
+    my ( @status, $pos );
+    $pos = 0;
+    while ( $pos + 4 <= length $raw ) {
+        my $arg = unpack 'N', substr $raw, $pos, 4;
+        $pos += 4;
+        last if $arg == 0;
+        if ( $arg == 2 || $arg == 5 || $arg == 19 ) {    # strings
+            my $len = unpack 'N', substr $raw, $pos, 4;
+            push @status, $arg, substr $raw, $pos + 4, $len;
+            $pos += 4 + $len + ( -$len & 3 );
+        }
+        else {
+            push @status, $arg, unpack 'N', substr $raw, $pos, 4;
+            $pos += 4;
+        }
+    }
+    $status[$_] = unpack 'l', pack 'L', $status[$_] for grep { $_ & 1 && $status[ $_ - 1 ] == 4 } 0 .. $#status;
+    return unless @status;
+    require DBD::FirebirdPP::Wire;
+    return DBD::FirebirdPP::Error->new(@status);
 }
 
 # die with the error of the call that failed. An error of the server is
@@ -1087,28 +1173,8 @@ sub _die {
     _error_status( \$p, \$n );
     if ($n) {
         my $raw = buffer_to_scalar( $p, $n );
-        my ( @status, $pos );
-        $pos = 0;
-        while ( $pos + 4 <= length $raw ) {
-            my $arg = unpack 'N', substr $raw, $pos, 4;
-            $pos += 4;
-            last if $arg == 0;
-            if ( $arg == 2 || $arg == 5 || $arg == 19 ) {    # strings
-                my $len = unpack 'N', substr $raw, $pos, 4;
-                push @status, $arg, substr $raw, $pos + 4, $len;
-                $pos += 4 + $len + ( -$len & 3 );
-            }
-            else {
-                push @status, $arg, unpack 'N', substr $raw, $pos, 4;
-                $pos += 4;
-            }
-        }
-        $status[$_] = unpack 'l', pack 'L', $status[$_] for grep { $_ & 1 && $status[ $_ - 1 ] == 4 } 0 .. $#status;
-        if (@status) {
-            require DBD::FirebirdPP::Wire;
-            my $e = DBD::FirebirdPP::Error->new(@status);
-            ( $code, $state, $message ) = ( $e->{sqlcode}, $e->{state}, $e->{text} );
-        }
+        my $e = _status_error($raw);
+        ( $code, $state, $message ) = @{$e}{qw(sqlcode state text)} if $e;
     }
     die bless { code => $code || -1, state => $state || 'HY000', message => $message },
         'DBD::FirebirdRust::API::Error';
@@ -1156,6 +1222,9 @@ sub info {
         DBD::FirebirdRust::API::_info( $att->{h}, $tr ? 1 : 0, $p, $n, $size, \$out, \$len ) );
     return DBD::FirebirdRust::API::_out( $out, $len );
 }
+
+# the version of the wire protocol (16: Firebird 4.0)
+sub protocol { return DBD::FirebirdRust::API::_protocol( $_[0]{h} ) }
 
 # cancel what runs on it: true when the packet goes
 sub cancel {
@@ -1221,15 +1290,41 @@ sub columns { $_[0]{columns} }
 sub params  { $_[0]{params} }
 
 # the values (bytes, or undef for NULL) in one buffer
+sub _pack {
+    my ( $n, $values ) = @_;
+    return pack( 'C*', map { defined $values->[$_] ? 0 : 1 } 0 .. $n - 1 )
+        . pack( '(V/a*)*', map { defined $_ ? $_ : '' } @{$values}[ 0 .. $n - 1 ] );
+}
+
 sub execute {
     my ( $st, $tr, $values ) = @_;
-    my $n = @{ $st->{params} };
-    my $buf = pack( 'C*', map { defined $values->[$_] ? 0 : 1 } 0 .. $n - 1 )
-        . pack( '(V/a*)*', map { defined $_ ? $_ : '' } @{$values}[ 0 .. $n - 1 ] );
+    my $buf = _pack( scalar @{ $st->{params} }, $values );
     my ( $p, $len ) = FFI::Platypus::Buffer::scalar_to_buffer($buf);
     my $cursor = $st->{type} == 1 || $st->{type} == 12 ? 1 : 0;
     DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_execute( $st->{h}, $p, $len, $cursor ) );
     return;
+}
+
+# execute for each of the rows, in batches: for each the rows it changed (-1
+# when that is not known), its error [ code, text, state ], or undef for a
+# row to execute alone
+sub batch {
+    my ( $st, $rows, $dialect ) = @_;
+    my $n = @{ $st->{params} };
+    my $buf = join '', map { _pack( $n, $_ ) } @$rows;
+    my ( $p, $len ) = FFI::Platypus::Buffer::scalar_to_buffer($buf);
+    my ( $out, $out_len );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_batch(
+        $st->{h}, $p, $len, scalar @$rows, $dialect, \$out, \$out_len ) );
+    my @done = unpack '(l< V/a*)*', DBD::FirebirdRust::API::_out( $out, $out_len );
+    my @result;
+    while ( my ( $count, $status ) = splice @done, 0, 2 ) {
+        my $e;
+        push @result, $count != -1 ? ( $count < 0 ? -1 : $count )
+            : length $status && ( $e = DBD::FirebirdRust::API::_status_error($status) )
+            ? [ @{$e}{qw(sqlcode text state)} ] : undef;
+    }
+    return \@result;
 }
 
 sub affected {
@@ -1330,9 +1425,12 @@ the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
 Not in it yet: events, the services API, ARRAY columns, BLOBs read or written
-piece by piece (C<fb_blob_stream>, C<fb_blob_create>), batches
-(C<execute_array> runs row by row), the schemas of the columns (Firebird
-6.0), and the embedded engine.
+piece by piece (C<fb_blob_stream>, C<fb_blob_create>), the schemas of the
+columns (Firebird 6.0), and the embedded engine.
+
+C<execute_array> sends the rows of an INSERT, UPDATE or DELETE in
+L<batches|DBD::Firebird/BATCH EXECUTION>, to a server of Firebird 4.0 or
+later.
 
 C<fb_scrollable> opens scrollable cursors on a server of Firebird 5.0 or
 later; a scrollable cursor fetches one row at a time. C<fb_cancel> and

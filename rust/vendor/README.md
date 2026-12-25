@@ -23,6 +23,8 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   info calls (`isc_info_*` items in, the raw answer out);
   `op_prepare` (two-phase commit); `op_set_cursor` (a cursor name);
   scrollable cursors (the cursor flag of execute, `op_fetch_scroll`);
+  batches (`op_batch_create`, `op_batch_msg`, `op_batch_exec`,
+  `op_batch_rls`, `op_batch_cs`) and the version of the protocol;
   a statement timeout and a fetch batch size for each statement; the
   status vector of the last error, as the server sent it
 - `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`
@@ -33,7 +35,8 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   `ext`; a read that a signal interrupted is read again (the events of
   DBD::FirebirdPP use SIGIO, and a program has signals of its own)
 - `src/events.rs`: the same for the event channel
-- `src/consts.rs`: `op_set_cursor` (69) and `op_prepare2` (51)
+- `src/consts.rs`: `op_set_cursor` (69), `op_prepare2` (51) and the
+  `op_batch_*` codes (99 to 103)
 - `src/lib.rs`: exports of `ext`
 - Fix, `src/xsqlda.rs`: the text columns of a row are declared as
   `blr_varying2` with their character set (up to OCTETS), not `blr_varying`.
