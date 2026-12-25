@@ -219,6 +219,8 @@ pub struct StmtHandleData {
     timeout_ms: u32,
     /// (DBD::FirebirdRust) Rows per op_fetch (0: FB_FETCH_BATCH or 200)
     batch: u32,
+    /// (DBD::FirebirdRust) Open the cursor as a scrollable one (protocol 18)
+    scrollable: bool,
 }
 
 impl RustFbClient {
@@ -1494,6 +1496,7 @@ impl FirebirdWireConnection {
                 has_blob,
                 blob_fetch: BlobFetchMode::Eager,
                 timeout_ms: 0,
+                scrollable: false,
                 batch: 0,
             },
         ))
@@ -1554,6 +1557,7 @@ impl FirebirdWireConnection {
                 BlobFetchMode::Deferred => 0,
             },
             stmt_handle.timeout_ms,
+            stmt_handle.scrollable as u32,
         ))?;
         self.socket.flush()?;
 
@@ -3574,6 +3578,7 @@ mod pipeline_tests {
             has_blob: true,
             blob_fetch: BlobFetchMode::Eager,
             timeout_ms: 0,
+            scrollable: false,
             batch: 0,
         }
     }
@@ -3971,6 +3976,7 @@ mod cursor_execution_tests {
                 has_blob: false,
                 blob_fetch: BlobFetchMode::Eager,
                 timeout_ms: 0,
+                scrollable: false,
                 batch: 0,
             };
             let result = conn.execute_cursor(&mut TrHandle(7), &mut stmt, &[]);

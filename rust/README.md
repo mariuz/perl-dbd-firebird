@@ -56,8 +56,8 @@ have yet are skipped.
   fixes for Firebird 6.0.
 
 Not there yet: events, the services API, ARRAY columns, BLOBs read or
-written piece by piece, scrollable cursors, batches (`execute_array` runs
-row by row), `fb_cancel`, the schemas of the columns (Firebird 6.0), the
+written piece by piece, batches (`execute_array` runs row by row), the
+schemas of the columns (Firebird 6.0), the
 embedded engine, Windows, and a connection through `libfbclient`
 (rsfbclient's native mode).
 

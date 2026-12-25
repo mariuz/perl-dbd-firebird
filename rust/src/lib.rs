@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 use rsfbclient_core::{
     charset, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
@@ -207,6 +208,50 @@ pub extern "C" fn fbr_attach(
         let db = client.attach_database_dpb(&config, dialect, bytes(dpb, dpb_len), create != 0)?;
         Ok(Conn { client, db, tr: None, buf: Vec::new() })
     })())
+}
+
+/// The cancel packet of an attachment: it is sent while a call of the
+/// attachment runs (from a signal handler of the program), so it holds a
+/// clone of the socket, not the attachment.
+pub struct Canceller(Arc<Mutex<Box<dyn Fn() -> Result<(), FbError> + Send>>>);
+
+/// A canceller of the attachment, or NULL (protocol 11 and older have none:
+/// see fbr_error).
+#[no_mangle]
+pub extern "C" fn fbr_canceller(conn: *mut Conn) -> *mut Canceller {
+    let c = conn!(conn, ptr::null_mut());
+    match c.client.statement_interrupt() {
+        Ok(f) => Box::into_raw(Box::new(Canceller(Arc::new(Mutex::new(f))))),
+        Err(e) => {
+            set_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Cancel what runs on the attachment (fb_cancel_raise). The packet goes from
+/// a thread of its own: the caller may be a signal handler that interrupted a
+/// write of the same socket, which holds its lock. 0, or -1 when no thread
+/// could be started.
+#[no_mangle]
+pub extern "C" fn fbr_cancel(c: *const Canceller) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let f = unsafe { &*c }.0.clone();
+    let sent = std::thread::Builder::new().name("fbr-cancel".into()).spawn(move || {
+        if let Ok(f) = f.lock() {
+            let _ = f();
+        }
+    });
+    if sent.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn fbr_canceller_free(c: *mut Canceller) {
+    if !c.is_null() {
+        drop(unsafe { Box::from_raw(c) });
+    }
 }
 
 /// Detach (a transaction still open is rolled back) and free the attachment.
@@ -580,6 +625,17 @@ pub extern "C" fn fbr_fetch(s: *mut Stmt, row: *mut *const u8, len: *mut usize) 
         }
         None => Ok(None),
     };
+    give_row(s, next, row, len)
+}
+
+/// A row for Perl, in the statement's buffer: 1; 0 when there is none, -1
+/// on an error.
+fn give_row(
+    s: &mut Stmt,
+    next: Result<Option<Vec<Column>>, FbError>,
+    row: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
     match next {
         Ok(Some(values)) => {
             let n = s.cols.len();
@@ -605,6 +661,32 @@ pub extern "C" fn fbr_fetch(s: *mut Stmt, row: *mut *const u8, len: *mut usize) 
             -1
         }
     }
+}
+
+/// Open the cursor of each execute as a scrollable one (Firebird 5.0).
+#[no_mangle]
+pub extern "C" fn fbr_set_scrollable(s: *mut Stmt) -> i32 {
+    let (s, _c) = stmt!(s, -1);
+    s.handle.set_scrollable(true);
+    0
+}
+
+/// Move the scrollable cursor and fetch the row there: op 0 next, 1 prior,
+/// 2 first, 3 last, 4 absolute or 5 relative to n. As fbr_fetch.
+#[no_mangle]
+pub extern "C" fn fbr_fetch_scroll(
+    s: *mut Stmt,
+    op: u32,
+    n: i32,
+    row: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
+    let (s, c) = stmt!(s, -1);
+    let next = match c.tr.as_mut() {
+        Some(tr) => c.client.connection().and_then(|w| w.fetch_scroll(tr, &mut s.handle, op, n)),
+        None => Err(FbError::Other("no transaction".into())),
+    };
+    give_row(s, next, row, len)
 }
 
 /// Close the cursor (the statement stays prepared).

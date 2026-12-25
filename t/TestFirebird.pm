@@ -224,7 +224,7 @@ my %MISSING = (
     'DBD::FirebirdPP'  => { map { $_ => 1 } qw(events) },
     'DBD::FirebirdCpp' => { map { $_ => 1 } qw(events services arrays blob_stream schemas) },
     'DBD::FirebirdRust' => { map { $_ => 1 }
-            qw(events services arrays blob_stream schemas scroll batch cancel embedded) },
+            qw(events services arrays blob_stream schemas batch embedded) },
 );
 
 sub needs {

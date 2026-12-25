@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust has scrollable cursors (fb_scrollable, fb_scroll; a
+   server of Firebird 5.0 or later) and fb_cancel / $sth->cancel
  * New driver DBD::FirebirdRust (dbi:FirebirdRust:), on rsfbclient, the
    Firebird client written in Rust, in its own implementation of the wire
    protocol: it needs no client library. Its library is built with cargo when

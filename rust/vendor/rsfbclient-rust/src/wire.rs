@@ -783,12 +783,14 @@ fn put_execute_tail(
     version: ProtocolVersion,
     inline_blob_size: u32,
     timeout_ms: u32,
+    cursor_flags: u32,
 ) {
     if version >= ProtocolVersion::V16 {
         req.put_u32(timeout_ms); // p_sqldata_timeout: 0 = no statement timeout
     }
     if version >= ProtocolVersion::V18 {
-        req.put_u32(0); // p_sqldata_cursor_flags: none (no scrollable cursor)
+        // (DBD::FirebirdRust) p_sqldata_cursor_flags: 1 = scrollable cursor
+        req.put_u32(cursor_flags);
     }
     if version >= ProtocolVersion::V19 {
         // p_sqldata_inline_blob_size: blobs up to this many bytes (data plus
@@ -808,11 +810,13 @@ pub fn execute(
     version: ProtocolVersion,
     inline_blob_size: u32,
 ) -> Bytes {
-    execute_timed(tr_handle, stmt_handle, input_blr, input_data, version, inline_blob_size, 0)
+    execute_timed(tr_handle, stmt_handle, input_blr, input_data, version, inline_blob_size, 0, 0)
 }
 
 /// (DBD::FirebirdRust) Execute request with a statement timeout in
-/// milliseconds (protocol 16 and later; 0: none)
+/// milliseconds (protocol 16 and later; 0: none) and cursor flags (protocol
+/// 18 and later: 1 for a scrollable cursor)
+#[allow(clippy::too_many_arguments)]
 pub fn execute_timed(
     tr_handle: u32,
     stmt_handle: u32,
@@ -821,6 +825,7 @@ pub fn execute_timed(
     version: ProtocolVersion,
     inline_blob_size: u32,
     timeout_ms: u32,
+    cursor_flags: u32,
 ) -> Bytes {
     let mut req = BytesMut::with_capacity(48 + input_blr.len() + input_data.len());
 
@@ -834,7 +839,7 @@ pub fn execute_timed(
 
     req.put_slice(input_data);
 
-    put_execute_tail(&mut req, version, inline_blob_size, timeout_ms);
+    put_execute_tail(&mut req, version, inline_blob_size, timeout_ms, cursor_flags);
 
     req.freeze()
 }
@@ -882,7 +887,7 @@ pub fn execute2_timed(
     req.put_wire_bytes(output_blr);
     req.put_u32(0); // Output message number
 
-    put_execute_tail(&mut req, version, inline_blob_size, timeout_ms);
+    put_execute_tail(&mut req, version, inline_blob_size, timeout_ms, 0);
 
     req.freeze()
 }
