@@ -7,8 +7,16 @@
 # firebirdsql/firebird docker tag) takes the latest development snapshot
 # of the master branch from FirebirdSQL/snapshots instead.
 #
-# usage: install-fbclient.sh <major>[-snapshot] <dest-dir>
-# needs: gh (authenticated, e.g. GH_TOKEN), tar
+# The snapshots of the server image and of the client tarball are not built
+# at the same time, and a client newer than the server may fail with it (a
+# 6.0.0.2625 client could not log in users other than SYSDBA on a 2619
+# server). With FB_CONTAINER naming the running server's container, a
+# snapshot's client library, plugins and messages come from the server's
+# image, and only the headers (which the image does not have) from the
+# tarball.
+#
+# usage: [FB_CONTAINER=name] install-fbclient.sh <major>[-snapshot] <dest-dir>
+# needs: gh (authenticated, e.g. GH_TOKEN), tar; docker with FB_CONTAINER
 set -euo pipefail
 
 VER=${1:?major version}
@@ -46,6 +54,15 @@ tar -xzf "$BUILDROOT" -C "$WORK/root"
 # DBD::FirebirdEmbedded tests use, and that needs plugins/, firebird.msg etc.
 mkdir -p "$DEST"
 cp -a "$WORK"/root/opt/firebird/. "$DEST/"
+
+if [ "$VER" != "$MAJOR" ] && [ -n "${FB_CONTAINER:-}" ]; then
+    mkdir -p "$WORK/server"
+    docker cp "$FB_CONTAINER":/opt/firebird/. "$WORK/server/"
+    cp -a --remove-destination "$WORK/server/." "$DEST/"
+    echo "Firebird $VER: the client library of the server in $FB_CONTAINER:" \
+        "$(readlink -f "$DEST/lib/libfbclient.so" | xargs basename)" \
+        "$(strings "$DEST/lib/libfbclient.so" | grep -o -m1 -E 'LI-[A-Z]?[0-9]+(\.[0-9]+){3}' || true)"
+fi
 
 # Older client builds link against sonames that current distributions no
 # longer ship (libncurses.so.5 for Firebird 3, libtommath.so.0 for Firebird 4).

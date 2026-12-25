@@ -73,7 +73,8 @@ jobs:
         # Client library and headers matching the server version, from the
         # official Firebird release tarball (the docker image has no headers).
         FB=$HOME/firebird
-        bash .github/scripts/install-fbclient.sh ${{ matrix.firebird }} $FB
+        # (a snapshot's client library comes from the server's container)
+        FB_CONTAINER=firebird bash .github/scripts/install-fbclient.sh ${{ matrix.firebird }} $FB
         # libfbclient needs libtommath (and libncurses for Firebird 3)
         sudo apt-get update
         sudo apt-get install -y libtommath1 libncurses6 libffi-dev
