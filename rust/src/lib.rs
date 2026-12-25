@@ -320,6 +320,29 @@ pub extern "C" fn fbr_info(
     }
 }
 
+// ---- events: Perl has the connection that they come on ----
+
+/// The port of the server for the connection that it sends events on, or -1.
+#[no_mangle]
+pub extern "C" fn fbr_event_port(conn: *mut Conn) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().and_then(|w| w.event_port(&c.db)), |port| port as i64) as i32
+}
+
+/// Register for the events of an event block; what comes carries the id.
+#[no_mangle]
+pub extern "C" fn fbr_que_events(conn: *mut Conn, block: *const u8, len: usize, id: u32) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().and_then(|w| w.que_event_block(&c.db, bytes(block, len), id)), |_| 0) as i32
+}
+
+/// Cancel a registration.
+#[no_mangle]
+pub extern "C" fn fbr_cancel_events(conn: *mut Conn, id: u32) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().and_then(|w| w.cancel_event_id(&c.db, id)), |_| 0) as i32
+}
+
 /// Start a transaction with this TPB (empty: the server's default).
 #[no_mangle]
 pub extern "C" fn fbr_start(conn: *mut Conn, tpb: *const u8, len: usize) -> i32 {

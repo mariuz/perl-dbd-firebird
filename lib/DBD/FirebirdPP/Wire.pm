@@ -688,6 +688,8 @@ sub cancel_events {
     return 1;
 }
 
+sub is_open { return $_[0]{socket} ? 1 : 0 }
+
 # Run $code now, or, in the middle of a request (in a signal handler), when
 # it is over. False if it waits.
 sub when_idle {

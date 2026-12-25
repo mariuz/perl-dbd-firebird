@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust has events: fb_init_event, fb_wait_event, and callbacks
+   where DBD::FirebirdPP has them
  * DBD::FirebirdRust sends the rows of execute_array in batches, to a server
    of Firebird 4.0 or later
  * DBD::FirebirdRust has scrollable cursors (fb_scrollable, fb_scroll; a

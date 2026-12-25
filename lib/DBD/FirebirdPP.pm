@@ -628,6 +628,7 @@ sub DESTROY {
 # DBD::FirebirdPP::Wire::Events), once for each registration: each has an id
 # of its own. A callback runs from the signal SIGIO, which that connection
 # sends when an event comes: in Perl's own thread, between two operations.
+# DBD::FirebirdRust has a subclass, with a connection of its own.
 
 package DBD::FirebirdPP::Event;
 
@@ -666,6 +667,12 @@ sub _has_callbacks {
     return $^O eq 'linux' || !$Config::Config{useithreads} ? 1 : 0;
 }
 
+# the driver: its name, the connection of a database handle, and a call of it
+# whose error goes to the handle
+sub _driver { return 'DBD::FirebirdPP' }
+sub _wire   { my ( $class, $dbh ) = @_; return $dbh->{fbpp_wire} }
+sub _try    { my ( $class, $dbh, $code ) = @_; return DBD::FirebirdPP::_try( $dbh, $code ) }
+
 sub _new {
     my ( $class, $dbh, @names ) = @_;
     Carp::croak('Names of the events in interest are not specified') unless @names;
@@ -680,8 +687,8 @@ sub _new {
         Carp::croak('The name of an event is too long') if length $name > 255;
         $block .= pack( 'C/a* V', $name, 0 );
     }
-    my $wire = $dbh->{fbpp_wire};
-    my $events = DBD::FirebirdPP::_try( $dbh, sub { $wire->events } ) or return;
+    my $wire = $class->_wire($dbh);
+    my $events = $class->_try( $dbh, sub { $wire->events } ) or return;
     my $self = bless {
         dbh    => $dbh,
         pid    => $$,
@@ -710,12 +717,12 @@ sub _que {
 # wait for the events; returns { name => times posted since the last time }
 sub _wait {
     my ( $self, $dbh ) = @_;
-    my $wire   = $dbh->{fbpp_wire};
+    my $wire   = $self->_wire($dbh);
     my $events = $self->{events};
     Carp::croak(q{Can't wait for the events of a handle in its callback}) if $self->{running};
     delete $self->{posted};
     my $id = $self->_que( $wire, 'wait' );
-    DBD::FirebirdPP::_try( $dbh, sub { $wire->que_events( $self->{block}, $id ) } ) or return;
+    $self->_try( $dbh, sub { $wire->que_events( $self->{block}, $id ) } ) or return;
     my $done = sub { $self->{posted} };
     until ( $self->{posted} ) {
         next if _pump( $events, undef, $done );
@@ -775,7 +782,7 @@ sub _arrived {
             local $self->{running} = 1;
             local ( $@, $!, $SIG{__DIE__} );
             eval { $go_on = $callback->( \%posted ); 1 }
-                or warn "DBD::FirebirdPP: the event callback died: $@";
+                or warn $self->_driver . ": the event callback died: $@";
         }
         # it stays until it is cancelled, but it is not called again
         return unless $go_on;
@@ -832,10 +839,10 @@ sub _async {
 
 sub _register {
     my ( $self, $dbh, $code ) = @_;
-    return $dbh->set_err( 2, 'fb_register_callback: DBD::FirebirdPP has no event callbacks '
+    return $dbh->set_err( 2, 'fb_register_callback: ' . $self->_driver . ' has no event callbacks '
             . "with this Perl on $^O; use fb_wait_event", 'HY000' )
         unless _has_callbacks();
-    return $dbh->set_err( 2, 'fb_register_callback: DBD::FirebirdPP has event callbacks in '
+    return $dbh->set_err( 2, 'fb_register_callback: ' . $self->_driver . ' has event callbacks in '
             . 'the first thread only; use fb_wait_event', 'HY000' )
         if _tid();
     Carp::croak(q{Can't be called from inside a callback}) if $self->{running};
@@ -857,7 +864,7 @@ sub _register {
 # of the connection, when it is over
 sub _queue {
     my ($self) = @_;
-    my $wire = $self->{dbh} && $self->{dbh}{fbpp_wire} or return 0;
+    my $wire = $self->{dbh} && $self->_wire( $self->{dbh} ) or return 0;
     my $id    = $self->_que( $wire, 'id' );
     my $block = $self->{block};
     Scalar::Util::weaken( my $weak = $self );
@@ -875,8 +882,8 @@ sub _stop {
     delete $self->{callback};
     my $id = delete $self->{id} or return;
     delete $self->{events}{ids}{$id};
-    my $wire = $self->{dbh} && $self->{dbh}{fbpp_wire} or return;
-    return if !$wire->{socket} || ${^GLOBAL_PHASE} eq 'DESTRUCT';
+    my $wire = $self->{dbh} && $self->_wire( $self->{dbh} ) or return;
+    return if !$wire->is_open || ${^GLOBAL_PHASE} eq 'DESTRUCT';
     $wire->when_idle( sub {
         local ( $@, $SIG{__DIE__} );
         eval { $wire->cancel_events($id) };
@@ -888,7 +895,7 @@ sub _lost {
     my ( $self, $error ) = @_;
     delete $self->{callback};
     delete $self->{events}{ids}{ delete $self->{id} } if $self->{id};
-    warn "DBD::FirebirdPP: no more event callbacks: $error\n";
+    warn $self->_driver . ": no more event callbacks: $error\n";
     return;
 }
 
