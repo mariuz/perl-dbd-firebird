@@ -92,7 +92,7 @@ my ( $id1, $id2, $n1, $n2 ) = map { name( $_->[0], 62 ) . $_->[1] }
     is_deeply [ @{ $sth->{NAME} }[ 0 .. 3 ] ], [ $n1, $n2, $n2, 'S' ], 'columns: NAME';
     is_deeply $sth->{fb_table}, [ "${long}1", "${long}1", ("${long}2") x 2, undef ], 'fb_table';
     SKIP: {
-        skip 'schemas: not in DBD::FirebirdCpp yet', 1 if $T->is_cpp;
+        skip 'schemas: not in ' . $T->dbd . ' yet', 1 if $T->is_cpp || $T->is_rust;
         is_deeply $sth->{fb_schema}, [ ($schema) x 4, undef ], 'fb_schema';
     }
     is_deeply [ @{ $sth->{PRECISION} }[ 0 .. 3 ] ], [ 6, 7, 8, 8 ], 'declared precision';

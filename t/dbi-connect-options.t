@@ -133,7 +133,7 @@ with_option( 'fb_parallel_workers', ';fb_parallel_workers=1', undef, sub {
 sub wire_compressed {
     my ( $h, $name ) = @_;
     SKIP: {
-        skip 'DBD::FirebirdPP has no compression yet', 1 if $T->is_pp;
+        skip $T->dbd . ' has no compression yet', 1 if $T->is_pp || $T->is_rust;
         my $c = ctx( $h, 'WIRE_COMPRESSED' );
         skip 'embedded connection, no wire', 1 unless defined $c;
         # the client of the Firebird macOS package looks for

@@ -219,9 +219,13 @@ the Rust Firebird client, which can talk to the server either through
       pure-Rust client and FFI::Platypus; the results are in `rust/README.md`
 - [ ] In pure-Rust mode the backend needs no Firebird client library at
       all; consider prebuilt binaries so users need no Rust toolchain
-- [ ] Ship it as an optional backend, e.g. `DBD::FirebirdRust` /
-      `dbi:FirebirdRust:`, sharing the Perl side with the XS driver
-- [ ] Run the existing test suite against the Rust backend in CI
+- [x] Ship it as an optional backend, `DBD::FirebirdRust` /
+      `dbi:FirebirdRust:`, sharing the Perl side with DBD::FirebirdCpp: built
+      when cargo can fetch the crates, with rsfbclient's wire client in
+      `rust/vendor` (and its changes, which could go upstream)
+- [ ] The rest of DBD::FirebirdCpp's features in it: scrollable cursors,
+      batches, `fb_cancel`, events, the services API, arrays, streaming BLOBs
+- [x] Run the existing test suite against the Rust backend in CI
 
 ## 12. Project and documentation
 

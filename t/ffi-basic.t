@@ -30,7 +30,7 @@ eval { DBI->install_driver('FirebirdFFI'); 1 }
 
 # the test database, as for the XS driver, with UTF8 (in t/embed-ffi-basic.t
 # a database file opened by the engine in the process: no host)
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI|Cpp)?:/dbi:FirebirdFFI:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:Embedded|FFI|Cpp|Rust)?:/dbi:FirebirdFFI:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 $dsn =~ s/;?ib_charset=[^;]*//i;
 $dsn .= ';ib_charset=UTF8';

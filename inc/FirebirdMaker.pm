@@ -12,7 +12,7 @@ use File::Which ();
 use Config;
 use File::Spec;
 
-our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl cpp_missing
+our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl cpp_missing rust_missing
     setup_for_cygwin
     locate_firebird check_and_set_devlibs alternative_locations
     search_fb_home_dirs search_fb_inc_dirs search_fb_lib_dirs
@@ -229,6 +229,33 @@ sub cpp_missing {
     return "$cxx does not compile fb-cpp (C++20)" . ( $out =~ /^(.*error.*)$/m ? ": $1" : '' ) if $?;
     $FB::CPP_CXX = $cxx;
     return;
+}
+
+=head2 rust_missing
+
+Returns why DBD::FirebirdRust cannot be built here, or nothing when it can:
+then C<$FB::CARGO> is cargo. It needs Linux, a BSD or macOS (for now),
+FFI::Platypus 2.00 or later, and cargo, which must fetch the crates of
+F<rust/Cargo.lock> (or have them already).
+
+=cut
+
+sub rust_missing {
+    my ($os) = @_;
+    return "not on $os yet" unless $os =~ /^(?:linux|freebsd|gnukfreebsd|netbsd|openbsd|darwin)\z/;
+    return 'no rust/Cargo.toml' unless -f 'rust/Cargo.toml';
+    return 'it needs FFI::Platypus 2.00 or later'
+        unless eval { require FFI::Platypus; FFI::Platypus->VERSION('2.00'); 1 };
+    my $cargo = $ENV{CARGO} || 'cargo';
+    my $version = `$cargo --version 2>&1`;
+    return "cargo was not found (install Rust: https://rustup.rs)" if $? || $version !~ /^cargo /;
+    for my $offline ( '', ' --offline' ) {
+        `$cargo fetch --locked$offline --manifest-path rust/Cargo.toml 2>&1`;
+        next if $?;
+        $FB::CARGO = $cargo;
+        return;
+    }
+    return "cargo cannot fetch the crates of rust/Cargo.lock";
 }
 
 =head2 missing_for_pp
@@ -828,6 +855,13 @@ too when a C++20 compiler and the headers of Firebird 4.0 or later are
 found (on Linux, the BSDs and macOS); to leave it out:
 
 % perl Makefile.PL --no-cpp
+
+DBD::FirebirdRust (dbi:FirebirdRust:), on rsfbclient, the Firebird client
+written in Rust, is built too when cargo can fetch the crates it needs and
+FFI::Platypus 2.00 or later is installed (on Linux, the BSDs and macOS); to
+leave it out:
+
+% perl Makefile.PL --no-rust
 
 The tests requires the path to the test database, the user name and
 the password.  All options have defaults: DBI_USER = 'SYSDBA',

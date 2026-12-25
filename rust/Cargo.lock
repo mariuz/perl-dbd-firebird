@@ -574,8 +574,6 @@ dependencies = [
 [[package]]
 name = "rsfbclient-rust"
 version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4299bf4c1d9bd18ab33b07c581d22899cf25ced576a532b8925f59d19bfbef"
 dependencies = [
  "bytes",
  "digest 0.10.7",

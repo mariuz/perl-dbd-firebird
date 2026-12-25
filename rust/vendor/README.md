@@ -1,0 +1,54 @@
+# rsfbclient-rust, vendored
+
+A copy of the crate `rsfbclient-rust` 0.31.0 (the pure-Rust client of
+[rsfbclient](https://github.com/fernandobatels/rsfbclient), by Luis Fernando
+Batels and its contributors), under the MIT license (`LICENSE`), with the
+changes DBD::FirebirdRust needs. `Cargo.toml` puts it in place of the crate
+of crates.io (`[patch.crates-io]`); the other crates, `rsfbclient-core`
+included, come from crates.io as `Cargo.lock` pins them.
+
+- Version: 0.31.0 as on crates.io (tag v0.31.0, commit
+  de607ffc6cebdaf1ca0b0c2729b235c35276eb72), without `Cargo.lock`,
+  `Cargo.toml.orig` and `.cargo_vcs_info.json`; `LICENSE` is the one of the
+  repository
+- Each change is marked with a comment that has "(DBD::FirebirdRust)"
+
+## The changes
+
+They add to rsfbclient; they change nothing it did, but for the fixes.
+
+- `src/ext.rs` (new): what the driver calls that the crate keeps to itself:
+  the ids of the handles; attach and create with more DPB items; a
+  transaction with a TPB of its own; database, transaction and statement
+  info calls (`isc_info_*` items in, the raw answer out);
+  `op_prepare` (two-phase commit); `op_set_cursor` (a cursor name);
+  a statement timeout and a fetch batch size for each statement; the
+  status vector of the last error, as the server sent it
+- `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`
+  with a statement timeout (the protocol 16 field), and the raw status
+  vector kept when it is parsed
+- `src/client.rs`: the timeout and the batch size of a statement; the module
+  `ext`; a read that a signal interrupted is read again (the events of
+  DBD::FirebirdPP use SIGIO, and a program has signals of its own)
+- `src/events.rs`: the same for the event channel
+- `src/consts.rs`: `op_set_cursor` (69) and `op_prepare2` (51)
+- `src/lib.rs`: exports of `ext`
+- Fix, `src/xsqlda.rs`: the text columns of a row are declared as
+  `blr_varying2` with their character set (up to OCTETS), not `blr_varying`.
+  Firebird 6.0 reads a length without a character set in characters of the
+  connection's, so a CHAR(5) on a UTF8 connection had room for one
+  character and its fetch failed with a string truncation
+- Fix, `src/blr.rs`: a text parameter is declared as `blr_varying2` in the
+  connection's character set (CS_dynamic), as the client library does, not
+  as `blr_text`. A `blr_text` is a CHAR: Firebird 6.0 keeps bytes / 4
+  characters of it on a UTF8 connection, so a value too long for its
+  column was cut instead of refused
+
+The changes could go to rsfbclient upstream.
+
+## Updating
+
+Replace `rsfbclient-rust` with the new version's crate (`cargo package` or
+the one of `~/.cargo/registry`), put the changes back (search for
+"(DBD::FirebirdRust)" in this copy), change the version in `../Cargo.toml`
+and above, and run the tests with `DBD_FIREBIRD_TEST_RUST=1`.

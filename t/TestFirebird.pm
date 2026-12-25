@@ -34,9 +34,11 @@ use constant test_mark => 't/tests-setup.tmp.OK';
 # the driver to test: DBD::FirebirdFFI when DBD_FIREBIRD_TEST_FFI asks for it
 # or only that one is being installed (perl Makefile.PL --ffi), and
 # DBD::FirebirdPP likewise with DBD_FIREBIRD_TEST_PP or --pp;
-# DBD::FirebirdCpp with DBD_FIREBIRD_TEST_CPP
+# DBD::FirebirdCpp with DBD_FIREBIRD_TEST_CPP, DBD::FirebirdRust with
+# DBD_FIREBIRD_TEST_RUST
 sub dbd {
     my $self = shift;
+    return 'DBD::FirebirdRust' if $ENV{DBD_FIREBIRD_TEST_RUST};
     return 'DBD::FirebirdCpp' if $ENV{DBD_FIREBIRD_TEST_CPP};
     return 'DBD::FirebirdPP'
         if $ENV{DBD_FIREBIRD_TEST_PP} || ref $self && $self->{pp};
@@ -167,7 +169,7 @@ sub event_callbacks {
         require DBD::FirebirdPP;
         return DBD::FirebirdPP->event_callbacks;
     }
-    return 0 if $self->is_cpp;
+    return 0 if $self->is_cpp || $self->is_rust;
     return 1 unless $self->is_ffi;
     require DBD::FirebirdFFI;
     return DBD::FirebirdFFI->event_callbacks;
@@ -206,10 +208,23 @@ sub is_cpp {
     return $self->dbd eq 'DBD::FirebirdCpp';
 }
 
+=head2 is_rust
+
+True when the tests run through DBD::FirebirdRust.
+
+=cut
+
+sub is_rust {
+    my $self = shift;
+    return $self->dbd eq 'DBD::FirebirdRust';
+}
+
 # what each driver does not have yet
 my %MISSING = (
     'DBD::FirebirdPP'  => { map { $_ => 1 } qw(events) },
     'DBD::FirebirdCpp' => { map { $_ => 1 } qw(events services arrays blob_stream schemas) },
+    'DBD::FirebirdRust' => { map { $_ => 1 }
+            qw(events services arrays blob_stream schemas scroll batch cancel embedded) },
 );
 
 sub needs {
@@ -334,7 +349,7 @@ sub check_dsn {
             or die "Can't parse DBI DSN '$dsn'";
 
     return if $scheme !~ m{dbi}i;        # wrong scheme name
-    return if $driver !~ /^Firebird(?:FFI|PP|Cpp)?\z/;    # wrong driver name
+    return if $driver !~ /^Firebird(?:FFI|PP|Cpp|Rust)?\z/;    # wrong driver name
     return if !$driver_dsn;              # wrong driver DSN
 
     return $dsn;

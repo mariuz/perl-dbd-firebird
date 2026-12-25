@@ -1,22 +1,25 @@
-//! A C ABI over rsfbclient's pure-Rust client, for DBD::FirebirdRust
-//! (called from Perl through FFI::Platypus).
+//! A C ABI over rsfbclient's pure-Rust client, for DBD::FirebirdRust, which
+//! calls it through FFI::Platypus. It has the calls that DBD::FirebirdCpp
+//! makes of fb-cpp: attach with a DPB, transactions from a TPB, info calls,
+//! statements with their descriptions, execute and fetch.
 //!
-//! The handles are boxed and given to Perl as pointers. An error is kept
-//! for the thread (fbr_error) and the call returns a negative number or a
-//! null pointer. Parameters come, and rows go, in one buffer each: a byte
-//! per value that says whether it is NULL, then each value as a 32-bit
-//! length and its bytes (text, as Perl gives and takes it).
+//! The attachment and the statement are boxed and given to Perl as pointers.
+//! An error is kept for the thread (fbr_error) and the call returns -1 or a
+//! null pointer. Text goes as bytes both ways: the client's character set is
+//! the attachment's on the server, and ISO-8859-1, one character for each
+//! byte, in Rust. Parameters come, and rows go, in one buffer each: a byte
+//! for each value that says whether it is NULL, then each value as a 32-bit
+//! length and its bytes.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::ptr;
 
 use rsfbclient_core::{
-    charset, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps, FreeStmtOp, SqlType,
-    StmtType, TrDataAccessMode, TrIsolationLevel, TrLockResolution, TrOp, TrRecordVersion,
-    TransactionConfiguration,
+    charset, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
+    FreeStmtOp, SqlType, StmtType, TrOp,
 };
-use rsfbclient_rust::{DbHandle, RustFbClient, RustFbClientAttachmentConfig, TrHandle};
+use rsfbclient_rust::{take_status_vector, DbHandle, InfoKind, RustFbClient, RustFbClientAttachmentConfig, TrHandle};
 
 type StmtHandle = <RustFbClient as FirebirdClientSqlOps>::StmtHandle;
 
@@ -24,95 +27,56 @@ const SQL_TYPE_TIME: u32 = 560;
 const SQL_TYPE_DATE: u32 = 570;
 const SQL_BLOB: u32 = 520;
 const SQL_BOOLEAN: u32 = 32764;
-const SQL_FLOAT: u32 = 482;
 
 thread_local! {
-    static ERROR: RefCell<(i32, Vec<u8>)> = const { RefCell::new((0, Vec::new())) };
+    // SQLCODE, SQLSTATE and message, each NUL-terminated, and the status
+    // vector of a server's error (as on the wire)
+    static ERROR: RefCell<(i32, Vec<u8>, Vec<u8>, Vec<u8>)> =
+        const { RefCell::new((0, Vec::new(), Vec::new(), Vec::new())) };
 }
 
 fn set_error(e: FbError) {
-    let (code, msg) = match e {
-        FbError::Sql { msg, code, .. } => (code, msg),
-        other => (-902, other.to_string()),
+    let (code, state, msg, status) = match e {
+        FbError::Sql { msg, code, diagnostics } => {
+            (code, diagnostics.sql_state.unwrap_or_default(), msg, take_status_vector())
+        }
+        other => (-902, String::new(), other.to_string(), Vec::new()),
     };
     ERROR.with(|cell| {
         let mut m = msg.into_bytes();
         m.push(0);
-        *cell.borrow_mut() = (code, m);
+        let mut s = state.into_bytes();
+        s.push(0);
+        *cell.borrow_mut() = (code, s, m, status);
     });
 }
 
-/// The message of the last error of this thread (NUL-terminated), and its SQLCODE.
+/// The status vector of the last error of this thread, when the server sent
+/// one (XDR, as on the wire), through the pointers.
 #[no_mangle]
-pub extern "C" fn fbr_error(code: *mut i32) -> *const c_char {
+pub extern "C" fn fbr_error_status(out: *mut *const u8, len: *mut usize) {
+    ERROR.with(|cell| give(&cell.borrow().3, out, len))
+}
+
+fn fail<T>(msg: &str) -> Result<T, FbError> {
+    Err(FbError::Other(msg.into()))
+}
+
+/// The message of the last error of this thread, its SQLCODE and SQLSTATE.
+#[no_mangle]
+pub extern "C" fn fbr_error(code: *mut i32, state: *mut *const c_char) -> *const c_char {
     ERROR.with(|cell| {
         let e = cell.borrow();
-        if !code.is_null() {
-            unsafe { *code = e.0 };
+        unsafe {
+            if !code.is_null() {
+                *code = e.0;
+            }
+            if !state.is_null() {
+                *state = (if e.1.is_empty() { b"\0".as_ptr() } else { e.1.as_ptr() }) as *const c_char;
+            }
         }
-        if e.1.is_empty() {
-            b"\0".as_ptr() as *const c_char
-        } else {
-            e.1.as_ptr() as *const c_char
-        }
+        (if e.2.is_empty() { b"\0".as_ptr() } else { e.2.as_ptr() }) as *const c_char
     })
-}
-
-pub struct Conn {
-    client: RustFbClient,
-    db: DbHandle,
-    tr: Option<TrHandle>,
-    dialect: Dialect,
-}
-
-impl Conn {
-    /// Start a transaction when there is none.
-    fn tr(&mut self) -> Result<(), FbError> {
-        if self.tr.is_none() {
-            let conf = TransactionConfiguration {
-                data_access: TrDataAccessMode::ReadWrite,
-                isolation: TrIsolationLevel::ReadCommited(TrRecordVersion::RecordVersion),
-                lock_resolution: TrLockResolution::Wait(None),
-            };
-            self.tr = Some(self.client.begin_transaction(&mut self.db, conf)?);
-        }
-        Ok(())
-    }
-}
-
-pub struct Col {
-    sql_type: u32,
-    sub_type: i16,
-    scale: i16,
-    length: i16,
-    nullable: bool,
-    name: Vec<u8>,
-    relation: Vec<u8>,
-}
-
-pub struct Stmt {
-    conn: *mut Conn,
-    handle: StmtHandle,
-    kind: StmtType,
-    params: Vec<Col>,
-    cols: Vec<Col>,
-    open: bool,
-    pending: Option<Vec<rsfbclient_core::Column>>,
-    row: Vec<u8>,
-}
-
-fn cstr(p: *const c_char) -> String {
-    if p.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-    }
-}
-
-/// An error for a null handle (one that Perl freed, or never had).
-fn null() -> i64 {
-    set_error(FbError::Other("no such handle".into()));
-    -1
 }
 
 fn status<T>(r: Result<T, FbError>, ok: impl FnOnce(T) -> i64) -> i64 {
@@ -125,17 +89,99 @@ fn status<T>(r: Result<T, FbError>, ok: impl FnOnce(T) -> i64) -> i64 {
     }
 }
 
-/// Attach to db on host:port (port 0: 3050) in the pure-Rust client.
+fn boxed<T>(r: Result<T, FbError>) -> *mut T {
+    match r {
+        Ok(v) => Box::into_raw(Box::new(v)),
+        Err(e) => {
+            set_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+fn cstr(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn bytes<'a>(p: *const u8, len: usize) -> &'a [u8] {
+    if p.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, len) }
+    }
+}
+
+/// Bytes as the client's Rust text (a character for each byte), and back.
+fn latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| c as char).collect()
+}
+
+fn push_latin1(out: &mut Vec<u8>, s: &str) {
+    out.extend(s.chars().map(|c| c as u32 as u8));
+}
+
+fn unlatin1(s: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len());
+    push_latin1(&mut v, s);
+    v
+}
+
+/// Give the bytes to Perl through the pointers.
+fn give(buf: &[u8], out: *mut *const u8, len: *mut usize) {
+    unsafe {
+        *out = buf.as_ptr();
+        *len = buf.len();
+    }
+}
+
+// ---- the attachment ----
+
+pub struct Conn {
+    client: RustFbClient,
+    db: DbHandle,
+    tr: Option<TrHandle>,
+    buf: Vec<u8>,
+}
+
+macro_rules! conn {
+    ($p:expr, $err:expr) => {{
+        if $p.is_null() {
+            set_error(FbError::Other("Database disconnected".into()));
+            return $err;
+        }
+        unsafe { &mut *$p }
+    }};
+}
+
+impl Conn {
+    fn tr(&mut self) -> Result<&mut TrHandle, FbError> {
+        match self.tr.as_mut() {
+            Some(tr) => Ok(tr),
+            None => fail("no transaction is active"),
+        }
+    }
+}
+
+/// Attach to db on host:port (port 0: 3050), or create it (create != 0),
+/// with these DPB items (without the version byte) after the client's own.
+/// The character set is that of the attachment (empty: NONE).
 #[no_mangle]
-pub extern "C" fn fbr_connect(
+pub extern "C" fn fbr_attach(
     host: *const c_char,
     port: u16,
     db: *const c_char,
     user: *const c_char,
     pass: *const c_char,
     role: *const c_char,
+    charset_name: *const c_char,
     dialect: i32,
-    utf8: i32,
+    dpb: *const u8,
+    dpb_len: usize,
+    create: i32,
 ) -> *mut Conn {
     let role = cstr(role);
     let config = RustFbClientAttachmentConfig {
@@ -146,21 +192,26 @@ pub extern "C" fn fbr_connect(
         pass: cstr(pass),
         role_name: if role.is_empty() { None } else { Some(role) },
     };
-    let dialect = if dialect == 1 { Dialect::D1 } else { Dialect::D3 };
-    // (the connection's character set is UTF8; utf8 is for the Perl side)
-    let _ = utf8;
-    let mut client = RustFbClient::new(charset::UTF_8);
-    match client.attach_database(&config, dialect, false) {
-        Ok(db) => Box::into_raw(Box::new(Conn { client, db, tr: None, dialect })),
-        Err(e) => {
-            set_error(e);
-            ptr::null_mut()
-        }
+    let mut name = cstr(charset_name).to_uppercase();
+    if name.is_empty() {
+        name = "NONE".into();
     }
+    // (once for each name the program uses)
+    let on_firebird: &'static str = Box::leak(name.into_boxed_str());
+    let charset = Charset { on_firebird, on_rust: charset::ISO_8859_1.on_rust };
+    let dialect = if dialect == 1 { Dialect::D1 } else { Dialect::D3 };
+    boxed((|| {
+        let mut client = RustFbClient::new(charset);
+        client.set_exact_zoned_times()?;
+        client.set_exact_zoned_timestamps()?;
+        let db = client.attach_database_dpb(&config, dialect, bytes(dpb, dpb_len), create != 0)?;
+        Ok(Conn { client, db, tr: None, buf: Vec::new() })
+    })())
 }
 
+/// Detach (a transaction still open is rolled back) and free the attachment.
 #[no_mangle]
-pub extern "C" fn fbr_disconnect(conn: *mut Conn) -> i32 {
+pub extern "C" fn fbr_detach(conn: *mut Conn) -> i32 {
     if conn.is_null() {
         return 0;
     }
@@ -171,95 +222,186 @@ pub extern "C" fn fbr_disconnect(conn: *mut Conn) -> i32 {
     status(c.client.detach_database(&mut c.db), |_| 0) as i32
 }
 
-/// Commit (commit != 0) or roll back the transaction, if there is one.
+/// Drop the database; the attachment is freed when that worked.
 #[no_mangle]
-pub extern "C" fn fbr_end(conn: *mut Conn, commit: i32) -> i32 {
-    if conn.is_null() {
-        return null() as i32;
-    }
-    let c = unsafe { &mut *conn };
-    let Some(mut tr) = c.tr.take() else { return 0 };
-    let op = if commit != 0 { TrOp::Commit } else { TrOp::Rollback };
-    status(c.client.transaction_operation(&mut tr, op), |_| 0) as i32
-}
-
-/// Whether a transaction is open.
-#[no_mangle]
-pub extern "C" fn fbr_in_tr(conn: *mut Conn) -> i32 {
-    if conn.is_null() {
-        return 0;
-    }
-    unsafe { &*conn }.tr.is_some() as i32
-}
-
-fn param(p: &rsfbclient_core::ParameterDesc) -> Col {
-    Col {
-        sql_type: p.sql_type,
-        sub_type: p.sub_type,
-        scale: p.scale,
-        length: p.length,
-        nullable: p.nullable,
-        name: Vec::new(),
-        relation: Vec::new(),
-    }
-}
-
-fn column(d: &rsfbclient_core::ColumnDesc) -> Col {
-    Col {
-        sql_type: d.sql_type,
-        sub_type: d.sub_type,
-        scale: d.scale,
-        length: d.length,
-        nullable: d.nullable,
-        name: d.name.as_bytes().to_vec(),
-        relation: d.relation.clone().unwrap_or_default().into_bytes(),
-    }
-}
-
-fn text<'a>(p: *const u8, len: usize) -> std::borrow::Cow<'a, str> {
-    String::from_utf8_lossy(if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, len) } })
-}
-
-#[no_mangle]
-pub extern "C" fn fbr_prepare(conn: *mut Conn, sql: *const u8, len: usize) -> *mut Stmt {
-    if conn.is_null() {
-        null();
-        return ptr::null_mut();
-    }
-    let c = unsafe { &mut *conn };
-    let sql = text(sql, len);
-    let r = (|| {
-        c.tr()?;
-        let tr = c.tr.as_mut().unwrap();
-        let (kind, mut handle) = c.client.prepare_statement(&mut c.db, tr, c.dialect, &sql)?;
-        let (params, cols) = c.client.statement_descriptors(&mut handle)?;
-        Ok::<_, FbError>(Stmt {
-            conn,
-            handle,
-            kind,
-            params: params.iter().map(param).collect(),
-            cols: cols.iter().map(column).collect(),
-            open: false,
-            pending: None,
-            row: Vec::new(),
-        })
-    })();
-    match r {
-        Ok(s) => Box::into_raw(Box::new(s)),
+pub extern "C" fn fbr_drop(conn: *mut Conn) -> i32 {
+    let c = conn!(conn, -1);
+    match c.client.drop_database(&mut c.db) {
+        Ok(()) => {
+            drop(unsafe { Box::from_raw(conn) });
+            0
+        }
         Err(e) => {
             set_error(e);
-            ptr::null_mut()
+            -1
         }
     }
 }
 
-/// The statement's type (isc_info_sql_stmt_*), its numbers of parameters and columns.
+/// The reply of a database (tr == 0) or transaction info call, through the
+/// pointers.
 #[no_mangle]
-pub extern "C" fn fbr_stmt_info(s: *mut Stmt, params: *mut i32, cols: *mut i32) -> i32 {
-    if s.is_null() {
-        return null() as i32;
+pub extern "C" fn fbr_info(
+    conn: *mut Conn,
+    tr: i32,
+    items: *const u8,
+    items_len: usize,
+    size: u32,
+    out: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let (kind, handle) = if tr != 0 {
+            (InfoKind::Transaction, c.tr()?.id())
+        } else {
+            (InfoKind::Database, c.db.id())
+        };
+        c.client.connection()?.info(kind, handle, bytes(items, items_len), size)
+    })();
+    match r {
+        Ok(v) => {
+            c.buf = v;
+            give(&c.buf, out, out_len);
+            0
+        }
+        Err(e) => {
+            set_error(e);
+            -1
+        }
     }
-    let s = unsafe { &*s };
+}
+
+/// Start a transaction with this TPB (empty: the server's default).
+#[no_mangle]
+pub extern "C" fn fbr_start(conn: *mut Conn, tpb: *const u8, len: usize) -> i32 {
+    let c = conn!(conn, -1);
+    if c.tr.is_some() {
+        return 0;
+    }
+    let r = (|| {
+        let conn = c.client.connection()?;
+        conn.begin_transaction_tpb(&mut c.db, bytes(tpb, len))
+    })();
+    status(r, |tr| {
+        c.tr = Some(tr);
+        0
+    }) as i32
+}
+
+/// End the transaction: commit (op 0), commit retaining (1), rollback (2)
+/// or rollback retaining (3).
+#[no_mangle]
+pub extern "C" fn fbr_end(conn: *mut Conn, op: i32) -> i32 {
+    let c = conn!(conn, -1);
+    let Some(tr) = c.tr.as_mut() else { return 0 };
+    let (op, retain) = match op {
+        0 => (TrOp::Commit, false),
+        1 => (TrOp::CommitRetaining, true),
+        2 => (TrOp::Rollback, false),
+        _ => (TrOp::RollbackRetaining, true),
+    };
+    status(c.client.transaction_operation(tr, op), |_| {
+        if !retain {
+            c.tr = None;
+        }
+        0
+    }) as i32
+}
+
+/// The first phase of a two-phase commit.
+#[no_mangle]
+pub extern "C" fn fbr_prepare2(conn: *mut Conn) -> i32 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        c.client.connection()?.prepare_transaction(tr)
+    })();
+    status(r, |_| 0) as i32
+}
+
+// ---- statements ----
+
+struct Desc {
+    out: [i32; 5],
+    name: Vec<u8>,
+    relation: Vec<u8>,
+    alias: Vec<u8>,
+    owner: Vec<u8>,
+}
+
+pub struct Stmt {
+    conn: *mut Conn,
+    handle: StmtHandle,
+    kind: StmtType,
+    params: Vec<Desc>,
+    cols: Vec<Desc>,
+    pending: Option<Vec<Column>>,
+    buf: Vec<u8>,
+}
+
+macro_rules! stmt {
+    ($p:expr, $err:expr) => {{
+        if $p.is_null() {
+            set_error(FbError::Other("the statement is gone".into()));
+            return $err;
+        }
+        let s = unsafe { &mut *$p };
+        let c = unsafe { &mut *s.conn };
+        (s, c)
+    }};
+}
+
+/// Prepare in the open transaction.
+#[no_mangle]
+pub extern "C" fn fbr_prepare(conn: *mut Conn, sql: *const u8, len: usize, dialect: i32) -> *mut Stmt {
+    let c = conn!(conn, ptr::null_mut());
+    let sql = latin1(bytes(sql, len));
+    let dialect = if dialect == 1 { Dialect::D1 } else { Dialect::D3 };
+    boxed((|| {
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        let (kind, mut handle) = c.client.prepare_statement(&mut c.db, tr, dialect, &sql)?;
+        let (params, cols) = c.client.statement_descriptors(&mut handle)?;
+        if kind == StmtType::SelectForUpd {
+            handle.set_fetch_batch(1); // (for WHERE CURRENT OF)
+        }
+        let num = |t: u32, st: i16, sc: i16, l: i16, n: bool| [t as i32, st as i32, sc as i32, l as i32, n as i32];
+        let opt = |s: &Option<String>| s.as_deref().map(unlatin1).unwrap_or_default();
+        Ok(Stmt {
+            conn,
+            handle,
+            kind,
+            params: params
+                .iter()
+                .map(|p| Desc {
+                    out: num(p.sql_type, p.sub_type, p.scale, p.length, p.nullable),
+                    name: Vec::new(),
+                    relation: Vec::new(),
+                    alias: Vec::new(),
+                    owner: Vec::new(),
+                })
+                .collect(),
+            cols: cols
+                .iter()
+                .map(|d| Desc {
+                    out: num(d.sql_type, d.sub_type, d.scale, d.length, d.nullable),
+                    name: opt(&d.field),
+                    relation: opt(&d.relation),
+                    alias: unlatin1(&d.name),
+                    owner: opt(&d.owner),
+                })
+                .collect(),
+            pending: None,
+            buf: Vec::new(),
+        })
+    })())
+}
+
+/// The statement's type (isc_info_sql_stmt_*), and its numbers of
+/// parameters and columns.
+#[no_mangle]
+pub extern "C" fn fbr_stmt_type(s: *mut Stmt, params: *mut i32, cols: *mut i32) -> i32 {
+    let (s, _) = stmt!(s, -1);
     unsafe {
         *params = s.params.len() as i32;
         *cols = s.cols.len() as i32;
@@ -268,35 +410,27 @@ pub extern "C" fn fbr_stmt_info(s: *mut Stmt, params: *mut i32, cols: *mut i32) 
 }
 
 /// A column (params == 0) or a parameter: type, subtype, scale, length and
-/// nullable into out[0..5]; its name and relation through the pointers.
+/// nullable into out[0..5]; its field, relation, alias and owner names
+/// (bytes) through the pointers, 4 pairs of address and length.
 #[no_mangle]
 pub extern "C" fn fbr_describe(
     s: *mut Stmt,
     params: i32,
     i: i32,
     out: *mut i32,
-    name: *mut *const u8,
-    name_len: *mut usize,
-    rel: *mut *const u8,
-    rel_len: *mut usize,
+    names: *mut *const u8,
+    lens: *mut usize,
 ) -> i32 {
-    if s.is_null() {
-        return null() as i32;
-    }
-    let s = unsafe { &*s };
+    let (s, _) = stmt!(s, -1);
     let list = if params != 0 { &s.params } else { &s.cols };
-    let Some(c) = list.get(i as usize) else { return -1 };
+    let Some(d) = list.get(i as usize) else { return -1 };
     let out = unsafe { std::slice::from_raw_parts_mut(out, 5) };
-    out[0] = c.sql_type as i32;
-    out[1] = c.sub_type as i32;
-    out[2] = c.scale as i32;
-    out[3] = c.length as i32;
-    out[4] = c.nullable as i32;
-    unsafe {
-        *name = c.name.as_ptr();
-        *name_len = c.name.len();
-        *rel = c.relation.as_ptr();
-        *rel_len = c.relation.len();
+    out.copy_from_slice(&d.out);
+    let names = unsafe { std::slice::from_raw_parts_mut(names, 4) };
+    let lens = unsafe { std::slice::from_raw_parts_mut(lens, 4) };
+    for (k, v) in [&d.name, &d.relation, &d.alias, &d.owner].into_iter().enumerate() {
+        names[k] = v.as_ptr();
+        lens[k] = v.len();
     }
     0
 }
@@ -305,7 +439,8 @@ fn short() -> FbError {
     FbError::Other("short parameter buffer".into())
 }
 
-/// The values of the buffer of parameters, as SqlType for the parameters' types.
+/// The values of the buffer of parameters, for the parameters' types: text
+/// that the server converts, BLOBs and BOOLEAN as they are.
 fn read_params(s: &Stmt, buf: &[u8]) -> Result<Vec<SqlType>, FbError> {
     let n = s.params.len();
     if buf.len() < n {
@@ -327,121 +462,106 @@ fn read_params(s: &Stmt, buf: &[u8]) -> Result<Vec<SqlType>, FbError> {
             out.push(SqlType::Null);
             continue;
         }
-        out.push(match p.sql_type {
-            SQL_BLOB if p.sub_type == 1 => SqlType::TextBlob(String::from_utf8_lossy(v).into_owned()),
+        let t = p.out[0] as u32;
+        out.push(match t {
+            // (as bytes: rsfbclient writes the UTF-8 of a TextBlob)
             SQL_BLOB => SqlType::Binary(v.to_vec()),
             SQL_BOOLEAN => SqlType::Boolean(!v.is_empty() && v != b"0"),
-            _ => SqlType::Text(String::from_utf8_lossy(v).into_owned()),
+            _ => SqlType::Text(latin1(v)),
         });
     }
     Ok(out)
 }
 
-/// Execute with the parameters of the buffer. A SELECT opens its cursor; a
-/// statement with one row of output (EXECUTE PROCEDURE, RETURNING) keeps it
-/// for fbr_fetch. Returns the rows changed (0 for a SELECT), or -1.
+/// Execute with the parameters of the buffer. A statement with one row of
+/// output (EXECUTE PROCEDURE, RETURNING) keeps it for fbr_fetch, unless
+/// cursor != 0 (a SELECT, or a RETURNING of several rows).
 #[no_mangle]
-pub extern "C" fn fbr_execute(s: *mut Stmt, buf: *const u8, len: usize) -> i64 {
-    if s.is_null() {
-        return null();
-    }
-    let s = unsafe { &mut *s };
-    let c = unsafe { &mut *s.conn };
-    let buf = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(buf, len) } };
+pub extern "C" fn fbr_execute(s: *mut Stmt, buf: *const u8, len: usize, cursor: i32) -> i32 {
+    let (s, c) = stmt!(s, -1);
     let r = (|| {
-        let params = read_params(s, buf)?;
-        if s.open {
-            c.client.free_statement(&mut s.handle, FreeStmtOp::Close)?;
-            s.open = false;
-        }
+        let params = read_params(s, bytes(buf, len))?;
         s.pending = None;
-        c.tr()?;
-        let tr = c.tr.as_mut().unwrap();
-        match s.kind {
-            StmtType::Select | StmtType::SelectForUpd => {
-                c.client.execute_cursor(&mut c.db, tr, &mut s.handle, params)?;
-                s.open = true;
-                Ok(0)
-            }
-            _ if !s.cols.is_empty() => {
-                let row = c.client.execute2(&mut c.db, tr, &mut s.handle, params)?;
-                s.pending = Some(row);
-                Ok(1)
-            }
-            _ => Ok(c.client.execute(&mut c.db, tr, &mut s.handle, params)? as i64),
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        if cursor == 0 && !s.cols.is_empty() {
+            s.pending = Some(c.client.execute2(&mut c.db, tr, &mut s.handle, params)?);
+        } else {
+            c.client.execute_cursor(&mut c.db, tr, &mut s.handle, params)?;
         }
+        Ok(())
     })();
-    status(r, |n| n)
+    status(r, |_| 0) as i32
 }
 
-const DAYS_TO_1970: i64 = 40587; // from 1858-11-17
-
-/// Year, month and day of a Firebird date (days from 1858-11-17).
-fn civil(days: i32) -> (i64, u32, u32) {
-    let z = days as i64 - DAYS_TO_1970 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
-}
-
-fn push_date(out: &mut Vec<u8>, days: i32) {
-    let (y, m, d) = civil(days);
-    out.extend_from_slice(format!("{y:04}-{m:02}-{d:02}").as_bytes());
-}
-
-fn push_time(out: &mut Vec<u8>, ticks: u32) {
-    let s = ticks / 10000;
-    out.extend_from_slice(
-        format!("{:02}:{:02}:{:02}.{:04}", s / 3600, s / 60 % 60, s % 60, ticks % 10000).as_bytes(),
-    );
-}
-
-fn push_offset(out: &mut Vec<u8>, minutes: i16) {
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let m = minutes.unsigned_abs();
-    out.extend_from_slice(format!(" {sign}{:02}:{:02}", m / 60, m % 60).as_bytes());
-}
-
-/// A value as Perl takes it: text, or the bytes of a binary BLOB.
-fn push_value(out: &mut Vec<u8>, col: &Col, v: &SqlType) {
-    match v {
-        SqlType::Text(t) | SqlType::TextBlob(t) => out.extend_from_slice(t.as_bytes()),
-        SqlType::Binary(b) | SqlType::Octets(b) => out.extend_from_slice(b),
-        SqlType::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
-        SqlType::Int128(i) => out.extend_from_slice(i.to_string().as_bytes()),
-        SqlType::Decimal(d) => out.extend_from_slice(d.to_string().as_bytes()),
-        SqlType::Floating(f) => {
-            let s = if col.sql_type == SQL_FLOAT { format!("{}", *f as f32) } else { format!("{f}") };
-            let s = if s.len() > 17 { format!("{f:e}") } else { s };
-            out.extend_from_slice(s.as_bytes())
+/// The rows the last execute changed, or for a SELECT fetched (dml != 0:
+/// the rows that a SELECT changed, a RETURNING of several rows).
+#[no_mangle]
+pub extern "C" fn fbr_affected(s: *mut Stmt, dml: i32) -> i64 {
+    let (s, c) = stmt!(s, -1);
+    let r = c.client.connection().and_then(|conn| conn.info(InfoKind::Sql, s.handle.id(), &[23, 1], 64));
+    let buf = match r {
+        Ok(b) => b,
+        Err(e) => {
+            set_error(e);
+            return -1;
         }
-        SqlType::Boolean(b) => out.push(if *b { b'1' } else { b'0' }),
-        SqlType::Timestamp(ts) => match col.sql_type {
-            SQL_TYPE_DATE => push_date(out, ts.date),
-            SQL_TYPE_TIME => push_time(out, ts.time),
-            _ => {
-                push_date(out, ts.date);
-                out.push(b' ');
-                push_time(out, ts.time);
+    };
+    let select = dml == 0 && matches!(s.kind, StmtType::Select | StmtType::SelectForUpd);
+    let mut n = 0i64;
+    if buf.len() >= 3 && buf[0] == 23 {
+        let end = (3 + (buf[1] as usize | (buf[2] as usize) << 8)).min(buf.len());
+        let mut p = 3;
+        while p + 3 <= end && buf[p] != 1 {
+            let (item, len) = (buf[p], buf[p + 1] as usize | (buf[p + 2] as usize) << 8);
+            if p + 3 + len > end {
+                break;
             }
+            let mut v = 0i64;
+            for (k, b) in buf[p + 3..p + 3 + len].iter().take(4).enumerate() {
+                v |= (*b as i64) << (8 * k);
+            }
+            if if select { item == 13 } else { (14..=16).contains(&item) } {
+                n += v;
+            }
+            p += 3 + len;
+        }
+    }
+    n
+}
+
+/// NUMERIC(p, s) as the XS driver gives it: the digits with all s decimals.
+fn numeric(v: i128, scale: i8) -> String {
+    if scale >= 0 {
+        return format!("{v}{}", "0".repeat(scale as usize));
+    }
+    let d = (-scale) as usize;
+    let digits = format!("{:0w$}", v.unsigned_abs(), w = d + 1);
+    let (int, frac) = digits.split_at(digits.len() - d);
+    format!("{}{int}.{frac}", if v < 0 { "-" } else { "" })
+}
+
+/// A value as Perl takes it: the bytes of text and BLOBs; numbers as text;
+/// a date as its days, a time as its ticks, a timestamp as both, a value
+/// with a time zone as days, ticks (in UTC), zone and offset.
+fn push_value(out: &mut Vec<u8>, d: &Desc, v: &SqlType) {
+    let mut text = |s: String| out.extend_from_slice(s.as_bytes());
+    match v {
+        SqlType::Text(t) | SqlType::TextBlob(t) => push_latin1(out, t),
+        SqlType::Binary(b) | SqlType::Octets(b) => out.extend_from_slice(b),
+        SqlType::Integer(i) => text(i.to_string()),
+        SqlType::Int128(i) => text(i.to_string()),
+        SqlType::Decimal(x) => text(numeric(x.coefficient(), x.scale())),
+        SqlType::Floating(f) => text(format!("{f:e}")),
+        SqlType::Boolean(b) => out.push(if *b { b'1' } else { b'0' }),
+        SqlType::Timestamp(ts) => match d.out[0] as u32 {
+            SQL_TYPE_DATE => text(ts.date.to_string()),
+            SQL_TYPE_TIME => text(ts.time.to_string()),
+            _ => text(format!("{} {}", ts.date, ts.time)),
         },
-        SqlType::ZonedTime(z) => {
-            push_time(out, z.utc_time);
-            push_offset(out, z.offset_minutes);
-        }
-        SqlType::ZonedTimestamp(z) => {
-            push_date(out, z.utc_date);
-            out.push(b' ');
-            push_time(out, z.utc_time);
-            push_offset(out, z.offset_minutes);
-        }
-        other => out.extend_from_slice(format!("{other:?}").as_bytes()),
+        // (the zone as DBD::FirebirdCpp has it: Perl makes the offset of it)
+        SqlType::ZonedTime(z) => text(format!("0 {} {}", z.utc_time, z.zone_id)),
+        SqlType::ZonedTimestamp(z) => text(format!("{} {} {}", z.utc_date, z.utc_time, z.zone_id)),
+        other => text(format!("{other:?}")),
     }
 }
 
@@ -449,48 +569,37 @@ fn push_value(out: &mut Vec<u8>, col: &Col, v: &SqlType) {
 /// through the pointers: 1, 0 at the end, or -1.
 #[no_mangle]
 pub extern "C" fn fbr_fetch(s: *mut Stmt, row: *mut *const u8, len: *mut usize) -> i32 {
-    if s.is_null() {
-        return null() as i32;
-    }
-    let s = unsafe { &mut *s };
-    let c = unsafe { &mut *s.conn };
+    let (s, c) = stmt!(s, -1);
     let next = match s.pending.take() {
         Some(r) => Ok(Some(r)),
-        None if !s.open => Ok(None),
-        None => match c.tr.as_mut() {
-            Some(tr) => c.client.fetch(&mut c.db, tr, &mut s.handle),
-            None => Ok(None),
-        },
+        None if !s.cols.is_empty() && matches!(s.kind, StmtType::Select | StmtType::SelectForUpd) => {
+            match c.tr.as_mut() {
+                Some(tr) => c.client.fetch(&mut c.db, tr, &mut s.handle),
+                None => Ok(None),
+            }
+        }
+        None => Ok(None),
     };
     match next {
         Ok(Some(values)) => {
             let n = s.cols.len();
-            s.row.clear();
-            s.row.resize(n, 0);
+            s.buf.clear();
+            s.buf.resize(n, 0);
             for (i, v) in values.iter().enumerate().take(n) {
-                let at = s.row.len();
-                s.row.extend_from_slice(&[0; 4]);
+                let at = s.buf.len();
+                s.buf.extend_from_slice(&[0; 4]);
                 if matches!(v.value, SqlType::Null) {
-                    s.row[i] = 1;
+                    s.buf[i] = 1;
                     continue;
                 }
-                push_value(&mut s.row, &s.cols[i], &v.value);
-                let l = (s.row.len() - at - 4) as u32;
-                s.row[at..at + 4].copy_from_slice(&l.to_le_bytes());
+                push_value(&mut s.buf, &s.cols[i], &v.value);
+                let l = (s.buf.len() - at - 4) as u32;
+                s.buf[at..at + 4].copy_from_slice(&l.to_le_bytes());
             }
-            unsafe {
-                *row = s.row.as_ptr();
-                *len = s.row.len();
-            }
+            give(&s.buf, row, len);
             1
         }
-        Ok(None) => {
-            if s.open {
-                let _ = c.client.free_statement(&mut s.handle, FreeStmtOp::Close);
-                s.open = false;
-            }
-            0
-        }
+        Ok(None) => 0,
         Err(e) => {
             set_error(e);
             -1
@@ -501,20 +610,12 @@ pub extern "C" fn fbr_fetch(s: *mut Stmt, row: *mut *const u8, len: *mut usize) 
 /// Close the cursor (the statement stays prepared).
 #[no_mangle]
 pub extern "C" fn fbr_close(s: *mut Stmt) -> i32 {
-    if s.is_null() {
-        return 0;
-    }
-    let s = unsafe { &mut *s };
+    let (s, c) = stmt!(s, -1);
     s.pending = None;
-    if !s.open {
-        return 0;
-    }
-    s.open = false;
-    let c = unsafe { &mut *s.conn };
     status(c.client.free_statement(&mut s.handle, FreeStmtOp::Close), |_| 0) as i32
 }
 
-/// Free the statement (alive != 0: its connection is still there).
+/// Free the statement (alive != 0: its attachment is still there).
 #[no_mangle]
 pub extern "C" fn fbr_free(s: *mut Stmt, alive: i32) {
     if s.is_null() {
@@ -527,18 +628,44 @@ pub extern "C" fn fbr_free(s: *mut Stmt, alive: i32) {
     }
 }
 
-/// Run a statement without parameters or rows (DDL, SET ...).
+/// The reply of a statement info call, through the pointers.
 #[no_mangle]
-pub extern "C" fn fbr_immediate(conn: *mut Conn, sql: *const u8, len: usize) -> i32 {
-    if conn.is_null() {
-        return null() as i32;
+pub extern "C" fn fbr_stmt_info(
+    s: *mut Stmt,
+    items: *const u8,
+    items_len: usize,
+    size: u32,
+    out: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let (s, c) = stmt!(s, -1);
+    let r = c.client.connection().and_then(|conn| conn.info(InfoKind::Sql, s.handle.id(), bytes(items, items_len), size));
+    match r {
+        Ok(v) => {
+            s.buf = v;
+            give(&s.buf, out, out_len);
+            0
+        }
+        Err(e) => {
+            set_error(e);
+            -1
+        }
     }
-    let c = unsafe { &mut *conn };
-    let sql = text(sql, len);
-    let r = (|| {
-        c.tr()?;
-        let tr = c.tr.as_mut().unwrap();
-        c.client.exec_immediate(&mut c.db, tr, c.dialect, &sql)
-    })();
+}
+
+/// The timeout of each execute, in milliseconds (0: none).
+#[no_mangle]
+pub extern "C" fn fbr_set_timeout(s: *mut Stmt, ms: u32) -> i32 {
+    let (s, _) = stmt!(s, -1);
+    s.handle.set_timeout(ms);
+    0
+}
+
+/// Name the statement's cursor, for WHERE CURRENT OF.
+#[no_mangle]
+pub extern "C" fn fbr_set_cursor(s: *mut Stmt, name: *const u8, len: usize) -> i32 {
+    let (s, c) = stmt!(s, -1);
+    let name = latin1(bytes(name, len));
+    let r = c.client.connection().and_then(|conn| conn.set_cursor_name(&s.handle, &name));
     status(r, |_| 0) as i32
 }

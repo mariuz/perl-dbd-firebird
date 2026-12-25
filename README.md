@@ -60,6 +60,15 @@ BSDs, macOS); `perl Makefile.PL --no-cpp` leaves it out. Events, the
 services API, arrays and streaming BLOBs are still missing; see
 `perldoc DBD::FirebirdCpp` and [cpp/README.md](cpp/README.md).
 
+`DBD::FirebirdRust` (`dbi:FirebirdRust:`) is a driver on
+[rsfbclient](https://github.com/fernandobatels/rsfbclient), the Firebird
+client written in Rust, in its own implementation of the wire protocol: it
+needs no Firebird client library. It is built too when `cargo` can fetch the
+crates it needs and FFI::Platypus is installed (Linux, the BSDs, macOS);
+`perl Makefile.PL --no-rust` leaves it out. It has what DBD::FirebirdCpp
+has, but for scrollable cursors and batches; see `perldoc DBD::FirebirdRust`
+and [rust/README.md](rust/README.md).
+
 ## Installation
 
 From CPAN:
