@@ -22,12 +22,14 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   transaction with a TPB of its own; database, transaction and statement
   info calls (`isc_info_*` items in, the raw answer out);
   `op_prepare` (two-phase commit); `op_set_cursor` (a cursor name);
+  scrollable cursors (the cursor flag of execute, `op_fetch_scroll`);
   a statement timeout and a fetch batch size for each statement; the
   status vector of the last error, as the server sent it
 - `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`
-  with a statement timeout (the protocol 16 field), and the raw status
-  vector kept when it is parsed
-- `src/client.rs`: the timeout and the batch size of a statement; the module
+  with a statement timeout (the protocol 16 field) and cursor flags (the
+  protocol 18 field), and the raw status vector kept when it is parsed
+- `src/client.rs`: the timeout, the batch size and the scrollable flag of a
+  statement; the module
   `ext`; a read that a signal interrupted is read again (the events of
   DBD::FirebirdPP use SIGIO, and a program has signals of its own)
 - `src/events.rs`: the same for the event channel

@@ -343,8 +343,6 @@ sub prepare {
     $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
     return $dbh->set_err( 2, 'fb_blob_stream: not in DBD::FirebirdRust yet', 'HY000' )
         if $attr->{ib_blob_stream};
-    return $dbh->set_err( 2, 'fb_scrollable: not in DBD::FirebirdRust yet', 'HY000' )
-        if $attr->{ib_scrollable};
 
     my $sql = $statement;
     my $auto;
@@ -399,12 +397,12 @@ sub fb_prepare_transaction {
     return DBD::FirebirdRust::_call( $dbh, sub { $dbh->{fbrs_tr}->prepare2; 1 } ) ? 1 : 0;
 }
 
-# cancel what runs on the connection: not yet (the call that runs holds the
-# connection)
+# cancel what runs on the connection (from a signal handler: the call that
+# runs holds the connection, the canceller does not)
 sub _cancel {
     my ( $dbh, $h ) = @_;
-    $h->set_err( 2, 'fb_cancel: not in DBD::FirebirdRust yet', 'HY000' ) if $h;
-    return 0;
+    return 0 unless $dbh && $dbh->{fbrs_att};
+    return $dbh->{fbrs_att}->cancel ? 1 : 0;
 }
 
 sub fb_cancel { return _cancel( $_[0], $_[0] ) }
@@ -596,6 +594,9 @@ sub _prepare {
             $dbh->{fbrs_dialect} );
     } ) or return;
     my $type = $st->type;
+    return $sth->set_err( 2, 'fb_scrollable needs a SELECT statement (without FOR UPDATE)', 'HY000' )
+        if $sth->{ib_scrollable} && $type != stmt_select;
+    $st->set_scrollable if $sth->{ib_scrollable};
     $sth->{fbrs_st}   = $st;
     $sth->{fbrs_type} = $type;
 
@@ -770,7 +771,21 @@ sub fetch {
     my $row;
     if ( $sth->{fbrs_open} ) {
         my $dbh = $sth->{fbrs_dbh} or return;
-        {
+        if ( $sth->{ib_scrollable} ) {
+
+            # where fb_scroll moves the cursor, or the next row; at the end
+            # the cursor stays open, and can move back
+            my ( $op, $n ) = @{ delete $sth->{fbrs_scroll_to} || [ 0, 0 ] };
+            $row = eval { $sth->{fbrs_st}->scroll( $op, $n ) };
+            unless ($row) {
+                DBD::FirebirdRust::_set_error( $sth, $@ ) if $@;
+                return;
+            }
+            _shape( $sth, $row );
+            _values( $sth, $dbh, $row ) or return;
+            $sth->{fbrs_rows}++;
+        }
+        else {
             $row = eval { $sth->{fbrs_st}->fetch };
             _shape( $sth, $row ) if $row;
             if ( !$row ) {
@@ -977,10 +992,15 @@ sub STORE {
 
 sub cancel { return DBD::FirebirdRust::db::_cancel( $_[0]{fbrs_dbh}, $_[0] ) }
 
-# fb_scroll: not yet
+# fb_scroll: where the next fetch goes (an operation of Common's %SCROLL)
 sub _scroll_set {
-    my ($sth) = @_;
-    return $sth->set_err( 2, 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' );
+    my ( $sth, $op, $n ) = @_;
+    return $sth->set_err( 2, $sth->{ib_scrollable}
+        ? 'fb_scroll: the statement has no open cursor (execute it first)'
+        : 'fb_scroll: the statement was not prepared with fb_scrollable', 'HY000' )
+        unless $sth->{ib_scrollable} && $sth->{fbrs_open};
+    $sth->{fbrs_scroll_to} = [ $op, $op >= 4 ? $n : 0 ];
+    return 1;
 }
 
 # execute_array: one row after the other (no batches yet)
@@ -1020,6 +1040,9 @@ $ffi->attach( [ fbr_error      => '_error' ]      => [qw(int* opaque*)] => 'stri
 $ffi->attach( [ fbr_error_status => '_error_status' ] => [qw(opaque* size_t*)] => 'void' );
 $ffi->attach( [ fbr_attach     => '_attach' ]     => [qw(string uint16 string string string string string int opaque size_t int)] => 'opaque' );
 $ffi->attach( [ fbr_detach     => '_detach' ]     => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_canceller  => '_canceller' ]  => ['opaque'] => 'opaque' );
+$ffi->attach( [ fbr_cancel     => '_cancel' ]     => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_canceller_free => '_canceller_free' ] => ['opaque'] => 'void' );
 $ffi->attach( [ fbr_drop       => '_drop' ]       => ['opaque'] => 'int' );
 $ffi->attach( [ fbr_info       => '_info' ]       => [qw(opaque int opaque size_t uint32 opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_start      => '_start' ]      => [qw(opaque opaque size_t)] => 'int' );
@@ -1036,6 +1059,22 @@ $ffi->attach( [ fbr_free       => '_free' ]       => [qw(opaque int)] => 'void' 
 $ffi->attach( [ fbr_stmt_info  => '_stmt_info' ]  => [qw(opaque opaque size_t uint32 opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_set_timeout => '_set_timeout' ] => [qw(opaque uint32)] => 'int' );
 $ffi->attach( [ fbr_set_cursor => '_set_cursor' ] => [qw(opaque opaque size_t)] => 'int' );
+$ffi->attach( [ fbr_set_scrollable => '_set_scrollable' ] => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_fetch_scroll => '_fetch_scroll' ] => [qw(opaque uint32 sint32 opaque* size_t*)] => 'int' );
+
+# a call that talks to the server is running (in this thread): fb_cancel,
+# from a signal handler, has something to cancel. The server does not answer
+# the cancel packet, as fb_cancel_operation of the client library says
+# "nothing to cancel".
+our $BUSY = 0;
+for my $name (qw(_detach _drop _info _start _end _prepare2 _prepare _execute _affected _fetch _close
+    _stmt_info _set_cursor _fetch_scroll))
+{
+    no strict 'refs';
+    no warnings 'redefine';
+    my $call = \&$name;
+    *$name = sub { local $BUSY = 1; &$call };
+}
 
 # die with the error of the call that failed. An error of the server is
 # made from its status vector as DBD::FirebirdPP makes it, with the messages
@@ -1093,7 +1132,8 @@ sub attach {
     my ( $p, $n ) = scalar_to_buffer( $dpb // '' );
     my $h = _attach( $host, $port, $db, $user // '', $pass // '', $role, $charset, $dialect, $p, $n,
         $create ? 1 : 0 ) or _die();
-    return bless { h => $h, pid => $$ }, 'DBD::FirebirdRust::API::Att';
+    # (made now: fb_cancel runs while another call holds the attachment)
+    return bless { h => $h, pid => $$, cancel => _canceller($h) }, 'DBD::FirebirdRust::API::Att';
 }
 
 package DBD::FirebirdRust::API::Att;
@@ -1117,8 +1157,20 @@ sub info {
     return DBD::FirebirdRust::API::_out( $out, $len );
 }
 
+# cancel what runs on it: true when the packet goes
+sub cancel {
+    my $c = $_[0]{cancel} or return 0;
+    return $DBD::FirebirdRust::API::BUSY && DBD::FirebirdRust::API::_cancel($c) == 0;
+}
+
 # (not in a forked child: the connection is the parent's)
-sub DESTROY { my $h = delete $_[0]{h}; DBD::FirebirdRust::API::_detach($h) if $h && $_[0]{pid} == $$ }
+sub DESTROY {
+    my ($att) = @_;
+    my $c = delete $att->{cancel};
+    DBD::FirebirdRust::API::_canceller_free($c) if $c;
+    my $h = delete $att->{h};
+    DBD::FirebirdRust::API::_detach($h) if $h && $att->{pid} == $$;
+}
 
 package DBD::FirebirdRust::API::Tr;
 
@@ -1192,6 +1244,21 @@ sub fetch {
     my ($st) = @_;
     my ( $p, $len );
     my $r = DBD::FirebirdRust::API::_fetch( $st->{h}, \$p, \$len );
+    return $st->_row( $r, $p, $len );
+}
+
+# the row where the scrollable cursor goes (see fbr_fetch_scroll)
+sub scroll {
+    my ( $st, $op, $n ) = @_;
+    my ( $p, $len );
+    my $r = DBD::FirebirdRust::API::_fetch_scroll( $st->{h}, $op, $n, \$p, \$len );
+    return $st->_row( $r, $p, $len );
+}
+
+sub set_scrollable { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_set_scrollable( $_[0]{h} ) ) }
+
+sub _row {
+    my ( $st, $r, $p, $len ) = @_;
     DBD::FirebirdRust::API::_die() if $r < 0;
     return unless $r;
     my $n = @{ $st->{columns} };
@@ -1263,9 +1330,16 @@ the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
 Not in it yet: events, the services API, ARRAY columns, BLOBs read or written
-piece by piece (C<fb_blob_stream>, C<fb_blob_create>), scrollable cursors,
-batches (C<execute_array> runs row by row), C<fb_cancel>, the schemas of the
-columns (Firebird 6.0), and the embedded engine.
+piece by piece (C<fb_blob_stream>, C<fb_blob_create>), batches
+(C<execute_array> runs row by row), the schemas of the columns (Firebird
+6.0), and the embedded engine.
+
+C<fb_scrollable> opens scrollable cursors on a server of Firebird 5.0 or
+later; a scrollable cursor fetches one row at a time. C<fb_cancel> and
+C<< $sth->cancel >> send the cancel packet of the wire protocol, from the
+signal handler that calls them (as with the XS driver, an unsafe one: see
+L<POSIX/sigaction>); they return false when no call of the driver is
+running.
 
 The tests of DBD::Firebird run through it with C<DBD_FIREBIRD_TEST_RUST=1>.
 C<DBD_FIREBIRD_RUST_LIB> names a library to load in place of the installed

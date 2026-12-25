@@ -63,9 +63,62 @@ impl StmtHandleData {
     pub fn set_fetch_batch(&mut self, rows: u32) {
         self.batch = rows;
     }
+
+    /// Open the cursor of each execute as a scrollable one (protocol 18,
+    /// Firebird 5.0): then a fetch takes one row, so that the cursor of the
+    /// server is where the program is.
+    pub fn set_scrollable(&mut self, on: bool) {
+        self.scrollable = on;
+        self.batch = if on { 1 } else { 0 };
+    }
 }
 
 impl FirebirdWireConnection {
+    /// Move the scrollable cursor and fetch the row there: `op` 0 next,
+    /// 1 prior, 2 first, 3 last, 4 absolute or 5 relative to `n`. None when
+    /// there is no row there (the cursor stays open, and can move again).
+    pub fn fetch_scroll(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        stmt_handle: &mut StmtHandleData,
+        op: u32,
+        n: i32,
+    ) -> Result<Option<Vec<Column>>, FbError> {
+        if op != 0 && self.version < ProtocolVersion::V18 {
+            return Err(
+                "Scrollable cursors are not supported by this server (they need Firebird 5.0)"
+                    .into(),
+            );
+        }
+        stmt_handle.prefetched.clear();
+        stmt_handle.fetch_error = None;
+        stmt_handle.cursor_eof = false;
+        let mut req = BytesMut::with_capacity(32 + stmt_handle.blr.len());
+        req.put_u32(if op == 0 { WireOp::Fetch as u32 } else { 112 }); // op_fetch_scroll
+        req.put_u32(stmt_handle.handle.0);
+        req.put_wire_bytes(&stmt_handle.blr);
+        req.put_u32(0); // message number
+        req.put_u32(1); // one row
+        if op != 0 {
+            req.put_u32(op); // fetch_next .. fetch_relative
+            req.put_i32(n);
+        }
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+        if stmt_handle.has_blob {
+            self.read_batch_deferring_blobs(tr_handle, stmt_handle, 1)?;
+        } else {
+            self.read_batch_columns(stmt_handle, 1)?;
+        }
+        if let Some(row) = stmt_handle.prefetched.pop_front() {
+            return Ok(Some(row));
+        }
+        match stmt_handle.fetch_error.take() {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
     /// Attach with these DPB items after the client's own (`extra` without
     /// the version byte).
     #[allow(clippy::too_many_arguments)]
