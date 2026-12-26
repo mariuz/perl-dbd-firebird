@@ -61,13 +61,16 @@ have yet are skipped.
 - Streamed BLOBs (`fb_blob_stream`, `fb_blob_create`): the library gives and
   takes the id of a BLOB in place of its contents, and passes the calls that
   open, read, write and close it to the server.
+- ARRAY columns, as nested array references: Perl makes the slice
+  description, as for the other drivers; the library passes it on and gives
+  the elements as they come from the server.
+- The schemas of the columns (`fb_schema`, Firebird 6.0).
 - `vendor/rsfbclient-rust`: rsfbclient's wire client, with raw DPB and TPB,
   info calls, cursor names, two-phase commit, statement timeouts,
-  scrollable cursors, batches, events, BLOBs piece by piece and the fixes for Firebird 6.0.
+  scrollable cursors, batches, events, BLOBs piece by piece, arrays and the fixes for Firebird 6.0.
 
-Not there yet: ARRAY columns, the schemas of the columns (Firebird 6.0), the
-embedded engine, Windows, and a connection through `libfbclient`
-(rsfbclient's native mode).
+Not there yet: the embedded engine, Windows, and a connection through
+`libfbclient` (rsfbclient's native mode).
 
 ## Speed
 

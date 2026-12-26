@@ -29,6 +29,8 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   (an event block, an id), for a caller that reads that connection itself;
   BLOBs step by step (create, open, read, write, close or drop, and
   `op_info_blob`), and their ids in the rows of a statement;
+  arrays with any slice description and of any size (`op_get_slice`,
+  `op_put_slice`; the crate's own have at most 65536 elements and 4 MB);
   a statement timeout and a fetch batch size for each statement; the
   status vector of the last error, as the server sent it
 - `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`

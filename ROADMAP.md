@@ -223,9 +223,9 @@ the Rust Firebird client, which can talk to the server either through
       `dbi:FirebirdRust:`, sharing the Perl side with DBD::FirebirdCpp: built
       when cargo can fetch the crates, with rsfbclient's wire client in
       `rust/vendor` (and its changes, which could go upstream)
-- [ ] The rest of the other drivers' features in it: arrays
-      (scrollable cursors, `fb_cancel`, the batches of `execute_array`,
-      events, the services API and streaming BLOBs are there)
+- [x] The rest of the other drivers' features in it: scrollable cursors,
+      `fb_cancel`, the batches of `execute_array`, events, the services API,
+      streaming BLOBs, arrays, the schemas of the columns
 - [x] Run the existing test suite against the Rust backend in CI
 
 ## 12. Project and documentation

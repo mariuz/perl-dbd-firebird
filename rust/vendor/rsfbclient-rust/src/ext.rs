@@ -51,6 +51,20 @@ fn response_or_error(resp: &mut Bytes, op_code: u32) -> Result<Result<(), FbErro
     }
 }
 
+/// `op_get_slice` or `op_put_slice` (then with the elements).
+fn slice_request(op: WireOp, tr: u32, id: u64, sdl: &[u8], bytes: u32, elements: &[u8]) -> BytesMut {
+    let mut req = BytesMut::with_capacity(40 + sdl.len() + elements.len());
+    req.put_u32(op as u32);
+    req.put_u32(tr);
+    req.put_u64(id);
+    req.put_u32(bytes);
+    req.put_wire_bytes(sdl);
+    req.put_u32(0); // (no parameters of the SDL)
+    req.put_u32(if elements.is_empty() { 0 } else { bytes });
+    req.put_slice(elements);
+    req
+}
+
 /// What an info call asks about.
 #[derive(Debug, Clone, Copy)]
 pub enum InfoKind {
@@ -189,6 +203,110 @@ impl FirebirdWireConnection {
         self.socket.write_all(&req)?;
         self.socket.flush()?;
         self.read_response()?;
+        Ok(())
+    }
+
+    /// The `count` elements of an array, those that `sdl` (a slice
+    /// description) names, which take `bytes` in the server's memory. With
+    /// `wire` (not 0) each has so many bytes on the wire, and they come as
+    /// they are; with 0 they are text (`blr_varying`): each comes as its
+    /// length (32 bits, little-endian) and its bytes.
+    pub fn slice_get(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        id: u64,
+        sdl: &[u8],
+        bytes: u32,
+        count: usize,
+        wire: usize,
+    ) -> Result<Vec<u8>, FbError> {
+        self.socket.write_all(&slice_request(WireOp::GetSlice, tr_handle.0, id, sdl, bytes, &[]))?;
+        self.socket.flush()?;
+        let (reported, encoded) = read_with(
+            &mut self.socket,
+            &mut self.buff,
+            &mut self.pending,
+            &mut self.lazy_count,
+            |resp, lazy| {
+                let op_code = skip_lazy_responses(resp, lazy)?;
+                if op_code == WireOp::Response as u32 {
+                    parse_response(resp)?; // (an error)
+                }
+                if op_code != WireOp::Slice as u32 {
+                    return err_conn_rejected(op_code);
+                }
+                Ok((resp.get_u32()?, resp.get_u32()?))
+            },
+        )?;
+        // The elements are read as they come: they can be many MB, which
+        // read_with would parse again from the start with each packet.
+        let result = if reported != bytes || encoded != bytes {
+            Err("Unexpected length of an array".into())
+        } else if wire > 0 {
+            let mut out = Vec::new();
+            self.read_bytes(count * wire, &mut out).map(|_| out)
+        } else {
+            self.read_texts(count, bytes as usize / count.max(1))
+        };
+        if result.is_err() {
+            // What is left of the array would be taken for the next answer.
+            let socket = match &self.socket {
+                FbStream::Plain(socket, _) => socket,
+                FbStream::Encrypted(stream) => stream.socket(),
+            };
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            self.pending = Bytes::new();
+        }
+        result
+    }
+
+    /// Store a new array: its id. `elements` are those that `sdl` names, as
+    /// they go on the wire; they take `bytes` in the server's memory.
+    pub fn slice_put(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        sdl: &[u8],
+        bytes: u32,
+        elements: &[u8],
+    ) -> Result<u64, FbError> {
+        self.socket
+            .write_all(&slice_request(WireOp::PutSlice, tr_handle.0, 0, sdl, bytes, elements))?;
+        self.socket.flush()?;
+        Ok(self.read_response()?.object_id)
+    }
+
+    /// `n` texts, of which each has at most `size` bytes with its length of 2.
+    fn read_texts(&mut self, n: usize, size: usize) -> Result<Vec<u8>, FbError> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let at = out.len();
+            self.read_bytes(4, &mut out)?;
+            let len = u32::from_be_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
+            if len as usize + 2 > size {
+                return Err("Unexpected length of an array element".into());
+            }
+            out[at..].copy_from_slice(&len.to_le_bytes());
+            let len = len as usize;
+            self.read_bytes(len.next_multiple_of(4), &mut out)?;
+            out.truncate(at + 4 + len); // (without the padding)
+        }
+        Ok(out)
+    }
+
+    /// The next `n` bytes that the server sent, added to `out`.
+    fn read_bytes(&mut self, mut n: usize, out: &mut Vec<u8>) -> Result<(), FbError> {
+        while n > 0 {
+            if self.pending.is_empty() {
+                let len = self.socket.read(&mut self.buff)?;
+                if len == 0 {
+                    return Err("Connection closed by the server".into());
+                }
+                self.pending = Bytes::copy_from_slice(&self.buff[..len]);
+            }
+            let part = self.pending.split_to(n.min(self.pending.len()));
+            out.extend_from_slice(&part);
+            n -= part.len();
+        }
         Ok(())
     }
 
