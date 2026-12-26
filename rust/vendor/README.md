@@ -37,6 +37,7 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   `ext`; a read that a signal interrupted is read again (the events of
   DBD::FirebirdPP use SIGIO, and a program has signals of its own)
 - `src/events.rs`: the same for the event channel
+- `src/services.rs`: the reply of a query as it is, up to the size asked for
 - `src/consts.rs`: `op_set_cursor` (69), `op_prepare2` (51) and the
   `op_batch_*` codes (99 to 103)
 - `src/lib.rs`: exports of `ext`
@@ -50,6 +51,10 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   as `blr_text`. A `blr_text` is a CHAR: Firebird 6.0 keeps bytes / 4
   characters of it on a UTF8 connection, so a value too long for its
   column was cut instead of refused
+- Fix, `src/wire.rs`: the proof of the password that goes with an attach (a
+  server with WireCrypt=Disabled) is made for the user's name in upper case,
+  unless it is quoted, as the one of an encrypted login: a name in lower
+  case was refused
 
 The changes could go to rsfbclient upstream.
 

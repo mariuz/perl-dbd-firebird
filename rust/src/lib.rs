@@ -20,7 +20,10 @@ use rsfbclient_core::{
     charset, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
     FreeStmtOp, SqlType, StmtType, TrOp,
 };
-use rsfbclient_rust::{take_status_vector, DbHandle, InfoKind, RustFbClient, RustFbClientAttachmentConfig, TrHandle};
+use rsfbclient_rust::{
+    take_status_vector, DbHandle, InfoKind, RustFbClient, RustFbClientAttachmentConfig,
+    RustServiceManager, TrHandle,
+};
 
 type StmtHandle = <RustFbClient as FirebirdClientSqlOps>::StmtHandle;
 
@@ -341,6 +344,78 @@ pub extern "C" fn fbr_que_events(conn: *mut Conn, block: *const u8, len: usize, 
 pub extern "C" fn fbr_cancel_events(conn: *mut Conn, id: u32) -> i32 {
     let c = conn!(conn, -1);
     status(c.client.connection().and_then(|w| w.cancel_event_id(&c.db, id)), |_| 0) as i32
+}
+
+// ---- the services API ----
+
+pub struct Service {
+    manager: RustServiceManager,
+    buf: Vec<u8>,
+}
+
+macro_rules! service {
+    ($p:expr) => {{
+        if $p.is_null() {
+            set_error(FbError::Other("service: not connected".into()));
+            return -1;
+        }
+        unsafe { &mut *$p }
+    }};
+}
+
+/// Attach to the service manager of host:port (port 0: 3050), with these
+/// items of an SPB (without its version) after the user's name.
+#[no_mangle]
+pub extern "C" fn fbr_service_attach(
+    host: *const c_char,
+    port: u16,
+    user: *const c_char,
+    pass: *const c_char,
+    spb: *const u8,
+    len: usize,
+) -> *mut Service {
+    let port = if port == 0 { 3050 } else { port };
+    let r = RustServiceManager::attach(&cstr(host), port, &cstr(user), &cstr(pass), bytes(spb, len));
+    boxed(r.map(|manager| Service { manager, buf: Vec::new() }))
+}
+
+/// Detach from the service manager and free it.
+#[no_mangle]
+pub extern "C" fn fbr_service_detach(s: *mut Service) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    let mut s = unsafe { Box::from_raw(s) };
+    status(s.manager.detach(), |_| 0) as i32
+}
+
+/// Start an action: its code and its items.
+#[no_mangle]
+pub extern "C" fn fbr_service_start(s: *mut Service, spb: *const u8, len: usize) -> i32 {
+    let s = service!(s);
+    status(s.manager.start(bytes(spb, len)), |_| 0) as i32
+}
+
+/// The reply to the items asked for, of at most `size` bytes, with the items
+/// sent, through the pointers.
+#[no_mangle]
+pub extern "C" fn fbr_service_query(
+    s: *mut Service,
+    send: *const u8,
+    send_len: usize,
+    items: *const u8,
+    items_len: usize,
+    size: u32,
+    out: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let s = service!(s);
+    let r = s.manager.query_raw(bytes(send, send_len), bytes(items, items_len), size);
+    status(r, |v| {
+        s.buf = v;
+        give(&s.buf, out, out_len);
+        0
+    }) as i32
 }
 
 /// Start a transaction with this TPB (empty: the server's default).

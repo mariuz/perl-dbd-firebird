@@ -158,6 +158,27 @@ is scalar @warnings, 1, 'one warning';
 like $warnings[0], qr/callback died: oops/, '... message';
 @warnings = ();
 
+# a signal that comes as the reading of events ends, after its last look
+# (here: at the end of fb_register_callback) is not lost
+{
+    my $n = 0;
+    my $ev = $dbh->func( $one, 'fb_init_event' );
+    my $alive = \&DBD::FirebirdPP::Wire::Events::alive;
+    my $late = 1;
+    no warnings 'redefine';
+    local *DBD::FirebirdPP::Wire::Events::alive = sub {
+        if ($late) {
+            $late = 0;
+            post($one);
+            busy_until( sub { $n }, 1 );
+        }
+        return $alive->(@_);
+    };
+    $dbh->func( $ev, sub { $n++; 1 }, 'fb_register_callback' );
+    ok busy_until( sub { $n }, 5 ), 'an event at the end of fb_register_callback';
+    $dbh->func( $ev, 'fb_cancel_callback' );
+}
+
 # --- many ends of a handle ------------------------------------------------------
 # while events come
 {

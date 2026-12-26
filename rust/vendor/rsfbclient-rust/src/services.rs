@@ -92,6 +92,13 @@ impl RustServiceManager {
         Ok(())
     }
 
+    /// The reply of a query as it is, of at most `size` bytes: longer than
+    /// `query` gives, and without its padding. (DBD::FirebirdRust)
+    pub fn query_raw(&mut self, send: &[u8], receive: &[u8], size: u32) -> Result<Vec<u8>, FbError> {
+        let handle = self.handle()?;
+        Ok(self.conn.service_query(handle, send, receive, size)?.to_vec())
+    }
+
     /// Detach from the service manager. Also called on drop.
     pub fn detach(&mut self) -> Result<(), FbError> {
         if let Some(handle) = self.handle.take() {

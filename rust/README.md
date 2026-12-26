@@ -55,11 +55,14 @@ have yet are skipped.
   The library asks the server for the connection of the events and registers
   for them; Perl opens and reads that connection, so that a callback runs
   from its signal (SIGIO), between two operations of Perl.
+- The services API: `DBD::Firebird::Service`, as for the other drivers. The
+  library attaches to the service manager, starts an action and gives the
+  replies to the queries as they are.
 - `vendor/rsfbclient-rust`: rsfbclient's wire client, with raw DPB and TPB,
   info calls, cursor names, two-phase commit, statement timeouts,
   scrollable cursors, batches, events and the fixes for Firebird 6.0.
 
-Not there yet: the services API, ARRAY columns, BLOBs read or
+Not there yet: ARRAY columns, BLOBs read or
 written piece by piece, the schemas of the columns (Firebird 6.0), the
 embedded engine, Windows, and a connection through `libfbclient`
 (rsfbclient's native mode).

@@ -77,7 +77,38 @@ sub gfix {
     return;
 }
 
-sub service { Carp::croak('DBD::FirebirdRust has no services API yet') }
+# the services API: DBD::Firebird::Service, with these functions
+sub service {
+    my ( $class, $params ) = @_;
+    require DBD::Firebird::Service;
+    return DBD::Firebird::Service->new( $class, $params );
+}
+
+sub _service_attach {
+    my ( $name, $spb ) = @_;
+    return _service_call( sub { DBD::FirebirdRust::API::Svc->attach( $name, $spb ) } );
+}
+
+sub _service_detach { my ($svc) = @_; return _service_call( sub { $svc->detach } ) }
+sub _service_start  { my ( $svc, $spb ) = @_; return _service_call( sub { $svc->start($spb) } ) }
+
+sub _service_query {
+    my ( $svc, @args ) = @_;    # items sent, items asked for, size
+    return _service_call( sub { $svc->query(@args) } );
+}
+
+# the error as the message of a croak, as the other drivers give it
+sub _service_call {
+    my ($code) = @_;
+    my $result;
+    my $ok = eval { local $SIG{__DIE__}; $result = $code->(); 1 };
+    return $result if $ok;
+    my $error = $@;
+
+    # anything else, such as the die of a signal handler, is passed on as it is
+    die $error unless ref $error eq 'DBD::FirebirdRust::API::Error';
+    Carp::croak( _message($error) );
+}
 
 # a DPB of these items: [ item, bytes ]
 sub _dpb { return join '', "\x01", map { pack 'C C/a*', @$_ } @_ }
@@ -1175,6 +1206,10 @@ $ffi->attach( [ fbr_execute    => '_execute' ]    => [qw(opaque opaque size_t in
 $ffi->attach( [ fbr_event_port => '_event_port' ] => ['opaque'] => 'int' );
 $ffi->attach( [ fbr_que_events => '_que_events' ] => [qw(opaque opaque size_t uint32)] => 'int' );
 $ffi->attach( [ fbr_cancel_events => '_cancel_events' ] => [qw(opaque uint32)] => 'int' );
+$ffi->attach( [ fbr_service_attach => '_service_attach' ] => [qw(string uint16 string string opaque size_t)] => 'opaque' );
+$ffi->attach( [ fbr_service_detach => '_service_detach' ] => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_service_start  => '_service_start' ]  => [qw(opaque opaque size_t)] => 'int' );
+$ffi->attach( [ fbr_service_query  => '_service_query' ]  => [qw(opaque opaque size_t opaque size_t uint32 opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_protocol   => '_protocol' ]   => ['opaque'] => 'int' );
 $ffi->attach( [ fbr_batch      => '_batch' ]      => [qw(opaque opaque size_t uint32 int opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_affected   => '_affected' ]   => [qw(opaque int)] => 'sint64' );
@@ -1259,13 +1294,17 @@ sub _out { my ( $p, $n ) = @_; return $n ? buffer_to_scalar( $p, $n ) : '' }
 
 sub version { return 'rsfbclient 0.31.0 (pure Rust, no client library)' }
 
+# host[/port]:path: host (localhost when there is none), port (0: 3050), path
+sub _parse {
+    my ($db) = @_;
+    return ( $1, $2 || 0, $3 ) if $db =~ m{^([^:/\\]{2,})(?:/(\d+))?:(.+)\z}s;
+    return ( 'localhost', 0, $db );
+}
+
 # attach to host[/port]:path (localhost when there is no host), or create it
 sub attach {
     my ( $db, $user, $pass, $role, $charset, $dialect, $dpb, $create ) = @_;
-    my ( $host, $port ) = ( 'localhost', 0 );
-    if ( $db =~ m{^([^:/\\]{2,})(?:/(\d+))?:(.+)\z}s ) {
-        ( $host, $port, $db ) = ( $1, $2 || 0, $3 );
-    }
+    ( my ( $host, $port ), $db ) = _parse($db);
     $dpb = substr $dpb, 1 if defined $dpb && length $dpb;    # (without the version)
     my ( $p, $n ) = scalar_to_buffer( $dpb // '' );
     my $h = _attach( $host, $port, $db, $user // '', $pass // '', $role, $charset, $dialect, $p, $n,
@@ -1365,6 +1404,58 @@ sub DESTROY {
     my $h = delete $att->{h};
     DBD::FirebirdRust::API::_detach($h) if $h;
     $att->_close_events;
+}
+
+# a connection to the service manager
+package DBD::FirebirdRust::API::Svc;
+
+# (the user and the password of the SPB go to the login)
+sub attach {
+    my ( $class, $name, $spb ) = @_;
+    my ( $host, $port ) = DBD::FirebirdRust::API::_parse($name);
+    my %login   = ( 28 => '', 29 => '' );    # isc_spb_user_name, isc_spb_password
+    my $items = '';
+    my $pos   = 2;                           # (after the version)
+    while ( $pos + 2 <= length $spb ) {
+        my ( $tag, $value ) = unpack "x$pos C C/a*", $spb;
+        $pos += 2 + length $value;
+        if ( exists $login{$tag} ) { $login{$tag} = $value }
+        else                       { $items .= pack 'C C/a*', $tag, $value }
+    }
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($items);
+    my $h = DBD::FirebirdRust::API::_service_attach( $host, $port, @login{ 28, 29 }, $p, $n )
+        or DBD::FirebirdRust::API::_die();
+    return bless { h => $h, pid => $$, tid => DBD::FirebirdRust::API::_tid() }, $class;
+}
+
+sub detach {
+    my $h = delete $_[0]{h} or return 1;
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_service_detach($h) );
+    return 1;
+}
+
+# start an action: $spb is the action and its items
+sub start {
+    my ( $svc, $spb ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($spb);
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_service_start( $svc->{h}, $p, $n ) );
+    return 1;
+}
+
+# the reply to the items asked for ($items), with the items sent ($send)
+sub query {
+    my ( $svc, $send, $items, $size ) = @_;
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_service_query( $svc->{h},
+        ( map { FFI::Platypus::Buffer::scalar_to_buffer($_) } $send, $items ),
+        $size, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
+sub DESTROY {
+    my ($svc) = @_;
+    return unless $svc->{h} && DBD::FirebirdRust::API::_mine($svc);
+    DBD::FirebirdRust::API::_service_detach( delete $svc->{h} );
 }
 
 package DBD::FirebirdRust::API::Tr;
@@ -1550,15 +1641,20 @@ methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
 the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
-Not in it yet: the services API, ARRAY columns, BLOBs read or written
-piece by piece (C<fb_blob_stream>, C<fb_blob_create>), the schemas of the
-columns (Firebird 6.0), and the embedded engine.
+Not in it yet: ARRAY columns, BLOBs read or written piece by piece
+(C<fb_blob_stream>, C<fb_blob_create>), the schemas of the columns (Firebird
+6.0), and the embedded engine.
 
 L<Events|DBD::Firebird/EVENT ALERT SUPPORT> are those of DBD::FirebirdPP, on
 the second connection that the server asks for: see
 L<DBD::FirebirdPP/Events> for how a callback runs, and where there are
 callbacks (C<< DBD::FirebirdRust->event_callbacks >>). One that comes during a
 call of the library runs when that is over.
+
+The L<services API|DBD::Firebird::Service> is C<< DBD::FirebirdRust->service >>:
+backup and restore, also streamed, users, statistics, validation, repair,
+limbo transactions, shutdown and trace sessions. Its connection is encrypted
+and logs in as that of a database.
 
 C<execute_array> sends the rows of an INSERT, UPDATE or DELETE in
 L<batches|DBD::Firebird/BATCH EXECUTION>, to a server of Firebird 4.0 or
