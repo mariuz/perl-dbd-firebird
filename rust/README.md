@@ -58,12 +58,14 @@ have yet are skipped.
 - The services API: `DBD::Firebird::Service`, as for the other drivers. The
   library attaches to the service manager, starts an action and gives the
   replies to the queries as they are.
+- Streamed BLOBs (`fb_blob_stream`, `fb_blob_create`): the library gives and
+  takes the id of a BLOB in place of its contents, and passes the calls that
+  open, read, write and close it to the server.
 - `vendor/rsfbclient-rust`: rsfbclient's wire client, with raw DPB and TPB,
   info calls, cursor names, two-phase commit, statement timeouts,
-  scrollable cursors, batches, events and the fixes for Firebird 6.0.
+  scrollable cursors, batches, events, BLOBs piece by piece and the fixes for Firebird 6.0.
 
-Not there yet: ARRAY columns, BLOBs read or
-written piece by piece, the schemas of the columns (Firebird 6.0), the
+Not there yet: ARRAY columns, the schemas of the columns (Firebird 6.0), the
 embedded engine, Windows, and a connection through `libfbclient`
 (rsfbclient's native mode).
 

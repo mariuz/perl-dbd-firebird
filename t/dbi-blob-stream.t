@@ -176,6 +176,41 @@ sub in_transaction {
       'BLOBs read inside the fetch loop';
 }
 
+# --- small BLOBs (Firebird 5.0 sends them with the rows) ----------------------
+{
+    my $sql = 'SELECT CAST(? || n AS BLOB SUB_TYPE TEXT) FROM (SELECT 1 n FROM RDB$DATABASE '
+      . 'UNION ALL SELECT 2 FROM RDB$DATABASE UNION ALL SELECT 3 FROM RDB$DATABASE) ORDER BY n';
+    $sql =~ s/\?/'small $word'/;
+    my $value = sub { my ($v) = @_; return ref $v ? scalar read_all( $v, 7 ) : $v };
+
+    $dbh->{AutoCommit} = 0;        # (they are temporary: gone with the transaction)
+    my $sth = $dbh->prepare($sql);
+    $sth->execute;
+    $sth->{fb_blob_stream} = 1;    # after execute, before the first fetch
+    my @rows = map { $_->[0] } @{ $sth->fetchall_arrayref };
+    is_deeply [ map { ref } @rows ], [ ($class) x 3 ], 'fb_blob_stream set after execute';
+    is_deeply [ map { $value->($_) } @rows ], [ map { "small $word$_" } 1 .. 3 ], '... the values';
+
+    $sth->{fb_blob_stream} = 0;
+    $sth->execute;
+    is_deeply [ map { @$_ } @{ $sth->fetchall_arrayref } ], [ map { "small $word$_" } 1 .. 3 ],
+      'turned off: strings again';
+
+    # between two rows it may be too late for the rows that follow, which
+    # must be right all the same
+    for my $on ( 1, 0 ) {
+        $sth->{fb_blob_stream} = $on;
+        $sth->execute;
+        my @got = $value->( $sth->fetchrow_array );
+        $sth->{fb_blob_stream} = !$on;
+        while ( my ($v) = $sth->fetchrow_array ) { push @got, $value->($v) }
+        is_deeply \@got, [ map { "small $word$_" } 1 .. 3 ], "changed between rows (from $on)";
+    }
+    undef $sth;
+    $dbh->commit;
+    $dbh->{AutoCommit} = 1;
+}
+
 # --- errors -------------------------------------------------------------------
 {
     $dbh->{AutoCommit} = 0;
