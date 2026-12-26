@@ -739,22 +739,25 @@ sub _wait {
 sub _pump {
     my ( $events, $timeout, $done ) = @_;
     if ( $events->{pumping} ) { $events->{missed} = 1; return 1 }
-    local $events->{pumping} = 1;
-
-    # (a signal may have brought it just before: from here on a signal only
-    # says that there is more)
-    return $events->alive if $done && $done->();
-    my $alive;
     do {
+        local $events->{pumping} = 1;
         $events->{missed} = 0;
-        $alive = $events->read($timeout);
-        $timeout = 0;
-        while ( my $event = $events->take ) {
-            my ( $id, $block ) = @$event;
-            my $self = delete $events->{ids}{$id} or next;    # (cancelled)
-            $self->_arrived( $id, $block );
+
+        # (a signal may have brought it just before: from here on a signal
+        # only says that there is more)
+        unless ( $done && $done->() ) {
+            $events->read($timeout);
+            while ( my $event = $events->take ) {
+                my ( $id, $block ) = @$event;
+                my $self = delete $events->{ids}{$id} or next;    # (cancelled)
+                $self->_arrived( $id, $block );
+            }
         }
-    } while ( $events->{missed} && $alive );
+        ( $timeout, $done ) = (0);
+
+        # (missed is looked at when pumping is over: a signal that comes
+        # between the two would be lost otherwise)
+    } while ( $events->{missed} && $events->alive );
     return $events->alive;
 }
 
