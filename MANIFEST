@@ -196,6 +196,7 @@ t/rt55244.t
 t/rt72946.t
 t/rt76506.t
 t/rust-basic.t
+t/rust-events.t
 t/TestFirebird.pm
 t/TestFirebirdEmbedded.pm
 t/zz-cleanup.t

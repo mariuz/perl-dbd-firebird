@@ -25,6 +25,8 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   scrollable cursors (the cursor flag of execute, `op_fetch_scroll`);
   batches (`op_batch_create`, `op_batch_msg`, `op_batch_exec`,
   `op_batch_rls`, `op_batch_cs`) and the version of the protocol;
+  the port of the connection of events, and event registrations as they are
+  (an event block, an id), for a caller that reads that connection itself;
   a statement timeout and a fetch batch size for each statement; the
   status vector of the last error, as the server sent it
 - `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`

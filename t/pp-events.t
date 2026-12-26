@@ -2,6 +2,7 @@
 #
 #   DBD::FirebirdPP: events. fb_wait_event, and callbacks, which run in
 #   Perl's own thread (by a signal), where the platform has them.
+#   (t/rust-events.t runs it for DBD::FirebirdRust, which has the same.)
 #
 
 use strict;
@@ -14,14 +15,15 @@ use lib 't', '.';
 
 use TestFirebird;
 my $T = TestFirebird->new;
+our $DRIVER ||= 'FirebirdPP';
 
 my ( $other, $error_str ) =
   $T->connect_to_database( { RaiseError => 1, PrintError => 0, AutoCommit => 1 } );
 plan skip_all => "no connection: $error_str" if $error_str;
 
-plan skip_all => 'DBD::FirebirdPP needs a server, not an embedded database'
+plan skip_all => "DBD::$DRIVER needs a server, not an embedded database"
   if $T->{tdsn} =~ /^dbi:FirebirdEmbedded:/i;
-( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI|PP|Cpp|Rust)?:/dbi:FirebirdPP:/i
+( my $dsn = $T->{tdsn} ) =~ s/^dbi:Firebird(?:FFI|PP|Cpp|Rust)?:/dbi:$DRIVER:/i
   or BAIL_OUT("unexpected DSN $T->{tdsn}");
 
 sub connect_pp {
@@ -49,7 +51,7 @@ like $@, qr/Names of the events/, '... message';
 ok !eval { $dbh->func( ( map { "e$_" } 1 .. 16 ), 'fb_init_event' ); 1 }, 'at most 15';
 
 my $evh = $dbh->func( $one, $two, 'fb_init_event' );
-isa_ok $evh, 'DBD::FirebirdPP::Event';
+isa_ok $evh, "DBD::${DRIVER}::Event";
 post( $one, $two, $one );
 my %got;
 while ( ( $got{$one} || 0 ) < 2 || ( $got{$two} || 0 ) < 1 ) {
@@ -60,7 +62,7 @@ is_deeply \%got, { $one => 2, $two => 1 }, 'fb_wait_event counts';
 ok !eval { $dbh->func( $evh, 'fb_cancel_callback' ); 1 }, 'no callback to cancel';
 like $@, qr/No callback found/, '... message';
 
-if ( !DBD::FirebirdPP->event_callbacks ) {
+if ( !"DBD::$DRIVER"->event_callbacks ) {
     ok !eval { $dbh->func( $evh, sub { 1 }, 'fb_register_callback' ); 1 },
       'callbacks are refused here';
     like $@, qr/no event callbacks.*use fb_wait_event/, '... message';

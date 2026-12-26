@@ -165,11 +165,11 @@ False when the driver under test has no event callbacks on this platform.
 
 sub event_callbacks {
     my $self = shift;
-    if ( $self->is_pp ) {
+    if ( $self->is_pp || $self->is_rust ) {    # (which has those of DBD::FirebirdPP)
         require DBD::FirebirdPP;
         return DBD::FirebirdPP->event_callbacks;
     }
-    return 0 if $self->is_cpp || $self->is_rust;
+    return 0 if $self->is_cpp;
     return 1 unless $self->is_ffi;
     require DBD::FirebirdFFI;
     return DBD::FirebirdFFI->event_callbacks;
@@ -224,7 +224,7 @@ my %MISSING = (
     'DBD::FirebirdPP'  => { map { $_ => 1 } qw(events) },
     'DBD::FirebirdCpp' => { map { $_ => 1 } qw(events services arrays blob_stream schemas) },
     'DBD::FirebirdRust' => { map { $_ => 1 }
-            qw(events services arrays blob_stream schemas embedded) },
+            qw(services arrays blob_stream schemas embedded) },
 );
 
 sub needs {

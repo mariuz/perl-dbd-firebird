@@ -51,11 +51,15 @@ have yet are skipped.
   ChopBlanks, LongReadLen and UTF-8. The text of an error is made from its
   status vector as DBD::FirebirdPP makes it, so it is the text of the client
   library.
+- Events: the event handles are DBD::FirebirdPP's (`DBD::FirebirdPP::Event`).
+  The library asks the server for the connection of the events and registers
+  for them; Perl opens and reads that connection, so that a callback runs
+  from its signal (SIGIO), between two operations of Perl.
 - `vendor/rsfbclient-rust`: rsfbclient's wire client, with raw DPB and TPB,
   info calls, cursor names, two-phase commit, statement timeouts,
-  scrollable cursors, batches and the fixes for Firebird 6.0.
+  scrollable cursors, batches, events and the fixes for Firebird 6.0.
 
-Not there yet: events, the services API, ARRAY columns, BLOBs read or
+Not there yet: the services API, ARRAY columns, BLOBs read or
 written piece by piece, the schemas of the columns (Firebird 6.0), the
 embedded engine, Windows, and a connection through `libfbclient`
 (rsfbclient's native mode).
@@ -112,4 +116,5 @@ each round, and the table shows the best of 5 rounds, in seconds:
   interrupt a read from the socket; rsfbclient gave up there. It reads
   again now, as the client library does.
 - A forked child must not detach the parent's connection: the driver frees
-  its handles only in the process that made them.
+  its handles only in the process that made them. The same goes for a new
+  thread, which has copies of them.

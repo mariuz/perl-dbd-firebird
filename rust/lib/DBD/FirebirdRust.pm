@@ -50,7 +50,7 @@ sub client_version       { return '5.0' }
 sub client_major_version { return 5 }
 sub client_minor_version { return 0 }
 sub fb_api_ver           { return 50 }
-sub event_callbacks      { return 0 }
+sub event_callbacks      { require DBD::FirebirdPP; return DBD::FirebirdPP->event_callbacks }
 
 # the class methods of DBD::Firebird; they croak on an error
 sub create_database {
@@ -124,6 +124,9 @@ sub _set_error {
     my ( $h, $e ) = @_;
     if ( ref $e eq 'DBD::FirebirdRust::API::Error' ) {
         $h->set_err( $e->{code} || -1, _message($e), $e->{state} || 'HY000' );
+    }
+    elsif ( ref $e && eval { $e->isa('DBD::FirebirdPP::Error') } ) {    # (the connection for events)
+        $h->set_err( @{$e}{qw(sqlcode text state)} );
     }
     else {
         $h->set_err( -1, _message($e), 'HY000' );
@@ -421,8 +424,52 @@ sub fb_drop_database {
     return 1;
 }
 
-# not here yet: events and BLOBs written piece by piece
-for my $name (qw(fb_blob_create fb_init_event fb_wait_event fb_register_callback fb_cancel_callback)) {
+# events: the event handles of DBD::FirebirdPP, which reads the connection
+# that the server sends them on; the library registers for them
+sub fb_init_event {
+    my ( $dbh, @names ) = @_;
+    return $dbh->set_err( 2, 'The database handle is not connected', 'HY000' )
+        unless $dbh->{fbrs_att};
+    require DBD::FirebirdPP;
+    @DBD::FirebirdRust::Event::ISA = ('DBD::FirebirdPP::Event');
+    return DBD::FirebirdRust::Event->_new( $dbh, @names );
+}
+
+# an event handle of this connection
+sub _event {
+    my ( $dbh, $event ) = @_;
+    Carp::croak('Not a DBD::FirebirdRust::Event object')
+        unless Scalar::Util::blessed($event) && $event->isa('DBD::FirebirdRust::Event');
+    return $event if $dbh->{fbrs_att} && $event->{dbh} && $event->_mine
+        && Scalar::Util::refaddr( $event->{dbh} ) == Scalar::Util::refaddr($dbh);
+    return $dbh->set_err( 2, 'The event handle belongs to another or a closed connection', 'HY000' );
+}
+
+sub fb_wait_event {
+    my ( $dbh, $event ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_wait($dbh);
+}
+
+sub fb_register_callback {
+    my ( $dbh, $event, $code ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_register( $dbh, $code );
+}
+
+sub fb_cancel_callback {
+    my ( $dbh, $event ) = @_;
+    _event( $dbh, $event ) or return;
+    return $event->_cancel;
+}
+
+*ib_init_event        = \&fb_init_event;
+*ib_wait_event        = \&fb_wait_event;
+*ib_register_callback = \&fb_register_callback;
+*ib_cancel_callback   = \&fb_cancel_callback;
+
+# not here yet: BLOBs written piece by piece
+for my $name (qw(fb_blob_create)) {
     no strict 'refs';
     ( my $ib = $name ) =~ s/^fb_/ib_/;
     *$name = *$ib = sub { return $_[0]->set_err( 2, "$name: not in DBD::FirebirdRust yet", 'HY000' ) };
@@ -510,6 +557,21 @@ sub DESTROY {
     return if $dbh->FETCH('InactiveDestroy');    # a forked child's copy
     $dbh->disconnect if $dbh->{fbrs_att};
 }
+
+# ----------------------------------------------------------------------
+
+package DBD::FirebirdRust::Event;
+
+use strict;
+use warnings;
+
+# (a DBD::FirebirdPP::Event, once fb_init_event has loaded that: a new thread
+# looks for the methods of a class, and warns of one that is not there)
+our @ISA;
+
+sub _driver { return 'DBD::FirebirdRust' }
+sub _wire   { my ( $class, $dbh ) = @_; return $dbh->{fbrs_att} }
+sub _try    { my ( $class, $dbh, $code ) = @_; return DBD::FirebirdRust::_call( $dbh, $code ) }
 
 # ----------------------------------------------------------------------
 
@@ -1110,6 +1172,9 @@ $ffi->attach( [ fbr_prepare    => '_prepare' ]    => [qw(opaque opaque size_t in
 $ffi->attach( [ fbr_stmt_type  => '_stmt_type' ]  => [qw(opaque int* int*)] => 'int' );
 $ffi->attach( [ fbr_describe   => '_describe' ]   => [qw(opaque int int int[5] opaque[4] size_t[4])] => 'int' );
 $ffi->attach( [ fbr_execute    => '_execute' ]    => [qw(opaque opaque size_t int)] => 'int' );
+$ffi->attach( [ fbr_event_port => '_event_port' ] => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_que_events => '_que_events' ] => [qw(opaque opaque size_t uint32)] => 'int' );
+$ffi->attach( [ fbr_cancel_events => '_cancel_events' ] => [qw(opaque uint32)] => 'int' );
 $ffi->attach( [ fbr_protocol   => '_protocol' ]   => ['opaque'] => 'int' );
 $ffi->attach( [ fbr_batch      => '_batch' ]      => [qw(opaque opaque size_t uint32 int opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_affected   => '_affected' ]   => [qw(opaque int)] => 'sint64' );
@@ -1127,13 +1192,20 @@ $ffi->attach( [ fbr_fetch_scroll => '_fetch_scroll' ] => [qw(opaque uint32 sint3
 # the cancel packet, as fb_cancel_operation of the client library says
 # "nothing to cancel".
 our $BUSY = 0;
+our @LATER;    # what waits for the end of that call (see Att::when_idle)
 for my $name (qw(_detach _drop _info _start _end _prepare2 _prepare _execute _affected _fetch _close
-    _stmt_info _set_cursor _fetch_scroll _batch))
+    _stmt_info _set_cursor _fetch_scroll _batch
+    _event_port _que_events _cancel_events))
 {
     no strict 'refs';
     no warnings 'redefine';
     my $call = \&$name;
-    *$name = sub { local $BUSY = 1; &$call };
+    *$name = sub {
+        my $r;
+        { local $BUSY = 1; $r = &$call }
+        if ( @LATER && !$BUSY ) { $_->() for splice @LATER }
+        return $r;
+    };
 }
 
 # the error of a status vector as on the wire, made as DBD::FirebirdPP makes
@@ -1199,18 +1271,71 @@ sub attach {
     my $h = _attach( $host, $port, $db, $user // '', $pass // '', $role, $charset, $dialect, $p, $n,
         $create ? 1 : 0 ) or _die();
     # (made now: fb_cancel runs while another call holds the attachment)
-    return bless { h => $h, pid => $$, cancel => _canceller($h) }, 'DBD::FirebirdRust::API::Att';
+    return bless { h => $h, pid => $$, tid => _tid(), host => $host, cancel => _canceller($h) },
+        'DBD::FirebirdRust::API::Att';
 }
+
+# The handles belong to the process and the thread that made them: a forked
+# child and a new thread have copies, which must not free them.
+sub _tid  { return $INC{'threads.pm'} ? threads->tid : 0 }
+sub _mine { return $_[0]{pid} == $$ && $_[0]{tid} == _tid() }
 
 package DBD::FirebirdRust::API::Att;
 
-sub detach { my ($att) = @_; my $h = delete $att->{h} or return; DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_detach($h) ) }
+sub detach {
+    my ($att) = @_;
+    my $h = delete $att->{h} or return;
+    my $r = DBD::FirebirdRust::API::_detach($h);
+    $att->_close_events;
+    return DBD::FirebirdRust::API::_ok($r);
+}
 
 sub drop {
     my ($att) = @_;
     DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_drop( $att->{h} ) );
     delete $att->{h};
+    $att->_close_events;
     return;
+}
+
+# ---- for the event handles: what DBD::FirebirdPP::Wire has for them
+
+sub is_open { return $_[0]{h} ? 1 : 0 }
+
+# the connection that the server sends events on, made when it is first needed
+sub events {
+    my ($att) = @_;
+    return $att->{events} if $att->{events};
+    my $port = DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_event_port( $att->{h} ) );
+    return $att->{events} = DBD::FirebirdPP::Wire::Events->new(
+        DBD::FirebirdPP::Wire::_socket( $att->{host}, $port ) );
+}
+
+sub _close_events { my $events = delete $_[0]{events}; $events->close if $events; return }
+
+sub que_events {
+    my ( $att, $block, $id ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($block);
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_que_events( $att->{h}, $p, $n, $id ) );
+    return 1;
+}
+
+sub cancel_events {
+    my ( $att, $id ) = @_;
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_cancel_events( $att->{h}, $id ) );
+    return 1;
+}
+
+# Run $code now, or, in a signal handler in the middle of a call of the
+# library, when that is over. (Not if the connection is gone then.)
+sub when_idle {
+    my ( $att, $code ) = @_;
+    if ($DBD::FirebirdRust::API::BUSY) {
+        push @DBD::FirebirdRust::API::LATER, sub { $code->() if $att->{h} };
+        return 0;
+    }
+    $code->();
+    return 1;
 }
 
 # the reply of an info call of the database (or of its transaction)
@@ -1232,13 +1357,14 @@ sub cancel {
     return $DBD::FirebirdRust::API::BUSY && DBD::FirebirdRust::API::_cancel($c) == 0;
 }
 
-# (not in a forked child: the connection is the parent's)
 sub DESTROY {
     my ($att) = @_;
+    return unless DBD::FirebirdRust::API::_mine($att);
     my $c = delete $att->{cancel};
     DBD::FirebirdRust::API::_canceller_free($c) if $c;
     my $h = delete $att->{h};
-    DBD::FirebirdRust::API::_detach($h) if $h && $att->{pid} == $$;
+    DBD::FirebirdRust::API::_detach($h) if $h;
+    $att->_close_events;
 }
 
 package DBD::FirebirdRust::API::Tr;
@@ -1382,11 +1508,11 @@ sub set_cursor_name {
     return;
 }
 
-# freed with its attachment still there, or after it (not in a forked child)
+# freed with its attachment still there, or after it
 sub DESTROY {
     my ($st) = @_;
     my $h = delete $st->{h} or return;
-    return unless $st->{att}{pid} == $$;
+    return unless DBD::FirebirdRust::API::_mine( $st->{att} );
     DBD::FirebirdRust::API::_free( $h, $st->{att}{h} ? 1 : 0 );
 }
 
@@ -1424,9 +1550,15 @@ methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
 the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
-Not in it yet: events, the services API, ARRAY columns, BLOBs read or written
+Not in it yet: the services API, ARRAY columns, BLOBs read or written
 piece by piece (C<fb_blob_stream>, C<fb_blob_create>), the schemas of the
 columns (Firebird 6.0), and the embedded engine.
+
+L<Events|DBD::Firebird/EVENT ALERT SUPPORT> are those of DBD::FirebirdPP, on
+the second connection that the server asks for: see
+L<DBD::FirebirdPP/Events> for how a callback runs, and where there are
+callbacks (C<< DBD::FirebirdRust->event_callbacks >>). One that comes during a
+call of the library runs when that is over.
 
 C<execute_array> sends the rows of an INSERT, UPDATE or DELETE in
 L<batches|DBD::Firebird/BATCH EXECUTION>, to a server of Firebird 4.0 or

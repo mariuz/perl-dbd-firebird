@@ -100,6 +100,19 @@ like $dbh->errstr, qr/^Undefined name\n-Dynamic SQL Error\n-SQL error code = -20
     '... its message, as the client library gives it';
 
 undef $_ for $ins, $sth;    # (a prepared statement keeps the table in use)
+# ---- a thread that ends leaves the connection alone ----
+SKIP: {
+    require Config;
+    skip 'no threads', 3 unless $Config::Config{useithreads} && eval { require threads; 1 };
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    my $sth = $dbh->prepare('SELECT 1 FROM RDB$DATABASE');
+    threads->create( sub { 1 } )->join for 1 .. 2;
+    is_deeply \@warnings, [], 'a new thread: no warnings';
+    is eval { $dbh->selectrow_array($sth) }, 1, '... a statement still runs';
+    ok $dbh->ping, '... and the connection is there';
+}
+
 $dbh->do("DROP TABLE $t");
 ok $dbh->disconnect, 'disconnect';
 

@@ -149,6 +149,37 @@ impl FirebirdWireConnection {
         self.version.number()
     }
 
+    /// Ask for the connection that the server sends events on: the port to
+    /// connect to, on the same host (op_connect_request). The caller has that
+    /// connection, where `wait_for_event` keeps its own.
+    pub fn event_port(&mut self, db_handle: &DbHandle) -> Result<u16, FbError> {
+        self.socket.write_all(&connect_request(db_handle.0))?;
+        self.socket.flush()?;
+        parse_aux_port(&self.read_response()?.data)
+    }
+
+    /// Have the server send one event, which carries `event_id`, when one of
+    /// the names of the event block `epb` is posted more often than it says.
+    pub fn que_event_block(
+        &mut self,
+        db_handle: &DbHandle,
+        epb: &[u8],
+        event_id: u32,
+    ) -> Result<(), FbError> {
+        self.socket.write_all(&que_events(db_handle.0, epb, event_id))?;
+        self.socket.flush()?;
+        self.read_response()?;
+        Ok(())
+    }
+
+    /// The server forgets the registration `event_id`.
+    pub fn cancel_event_id(&mut self, db_handle: &DbHandle, event_id: u32) -> Result<(), FbError> {
+        self.socket.write_all(&cancel_events(db_handle.0, event_id))?;
+        self.socket.flush()?;
+        self.read_response()?;
+        Ok(())
+    }
+
     /// Create a batch for the statement, of rows that `blr` describes and
     /// that take `length` bytes in the server's memory, with the parameters
     /// `options` (protocol 16, Firebird 4.0, and later: an older server
