@@ -2797,7 +2797,7 @@ fn test_choose_wire_cipher() {
 }
 
 /// Normalizes the username to uppercase, unless it is encased by `"`
-fn normalize_user(user: &str) -> String {
+pub(crate) fn normalize_user(user: &str) -> String {
     if user.starts_with("\"") && user.ends_with("\"") {
         user.trim_matches('"').to_string()
     } else {

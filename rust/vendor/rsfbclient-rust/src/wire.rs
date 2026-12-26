@@ -418,6 +418,8 @@ fn auth_proof(
     pass: &str,
     srp_key: &[u8; 32],
 ) -> Result<Option<String>, FbError> {
+    // the name as the server has it, as in the connect (DBD::FirebirdRust)
+    let user = &crate::client::normalize_user(user);
     Ok(match (auth.kind, &auth.data) {
         (AuthPluginType::Legacy, _) => Some(legacy_auth_data(pass)),
         (AuthPluginType::Srp, Some(auth_data)) => {

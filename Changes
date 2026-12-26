@@ -1,5 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust has the services API (DBD::FirebirdRust->service):
+   backup, restore, users, statistics, validation, repair, limbo
+   transactions, shutdown and trace sessions. See DBD::Firebird::Service
  * DBD::FirebirdRust has events: fb_init_event, fb_wait_event, and callbacks
    where DBD::FirebirdPP has them
  * DBD::FirebirdRust sends the rows of execute_array in batches, to a server
