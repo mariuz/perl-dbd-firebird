@@ -105,6 +105,8 @@ pub enum WireOp {
     InfoDatabase = 40,
     /// Get informations of the transaction
     InfoTransaction = 42,
+    /// (DBD::FirebirdRust) Get informations of a blob
+    InfoBlob = 43,
 
     /// Put multiple blob segments
     BatchSegments = 44,
