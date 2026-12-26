@@ -27,6 +27,8 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   `op_batch_rls`, `op_batch_cs`) and the version of the protocol;
   the port of the connection of events, and event registrations as they are
   (an event block, an id), for a caller that reads that connection itself;
+  BLOBs step by step (create, open, read, write, close or drop, and
+  `op_info_blob`), and their ids in the rows of a statement;
   a statement timeout and a fetch batch size for each statement; the
   status vector of the last error, as the server sent it
 - `src/wire.rs`: `attach`/`create` with extra DPB items, `execute`/`execute2`
@@ -35,10 +37,12 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
 - `src/client.rs`: the timeout, the batch size and the scrollable flag of a
   statement; the module
   `ext`; a read that a signal interrupted is read again (the events of
-  DBD::FirebirdPP use SIGIO, and a program has signals of its own)
+  DBD::FirebirdPP use SIGIO, and a program has signals of its own); the
+  BLOBs that come with the rows are not used by a statement that was set to
+  fetch their ids after it was executed
 - `src/events.rs`: the same for the event channel
 - `src/services.rs`: the reply of a query as it is, up to the size asked for
-- `src/consts.rs`: `op_set_cursor` (69), `op_prepare2` (51) and the
+- `src/consts.rs`: `op_set_cursor` (69), `op_prepare2` (51), `op_info_blob` (43) and the
   `op_batch_*` codes (99 to 103)
 - `src/lib.rs`: exports of `ext`
 - Fix, `src/xsqlda.rs`: the text columns of a row are declared as

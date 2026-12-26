@@ -1780,6 +1780,9 @@ impl FirebirdWireConnection {
         let version = self.version;
         let charset = self.charset.clone();
         let xsqlda = &stmt_handle.xsqlda;
+        // (DBD::FirebirdRust) the mode can change between execute, which asks
+        // for inline blobs, and the first fetch
+        let use_inline = stmt_handle.blob_fetch == BlobFetchMode::Eager;
 
         // Read the whole batch before touching any blob. Resolving a blob costs
         // its own round-trips, and starting one while later rows of this batch
@@ -1797,7 +1800,7 @@ impl FirebirdWireConnection {
                 &mut self.pending,
                 &mut self.lazy_count,
                 |resp, lazy_count| {
-                    parse_one_fetch_response(resp, lazy_count, xsqlda, version, &charset)
+                    parse_one_fetch_response(resp, lazy_count, xsqlda, version, &charset, use_inline)
                 },
             )?;
 
@@ -2469,6 +2472,7 @@ fn parse_one_fetch_response(
     xsqlda: &[XSqlVar],
     version: ProtocolVersion,
     charset: &Charset,
+    use_inline: bool,
 ) -> Result<FetchOne<Vec<ParsedColumn>>, FbError> {
     // Blobs the server inlined ahead of this row (protocol 19+). Fresh per
     // attempt: `read_with` re-runs the parse from the start of the buffer
@@ -2480,6 +2484,10 @@ fn parse_one_fetch_response(
         Framed::Error(error) => return Ok(FetchOne::Error(error)),
         Framed::BatchEnd => return Ok(FetchOne::BatchEnd),
         Framed::Row => {}
+    }
+
+    if !use_inline {
+        inline.clear();
     }
 
     // Delegate to the crate parser (re-reads status+messages+data).
@@ -3248,7 +3256,7 @@ mod read_tests {
         b.put_u32(0); // count — must be consumed too
         let mut resp = b.freeze();
 
-        let one = parse_one_fetch_response(&mut resp, &mut 0, &[], ProtocolVersion::V13, &UTF_8)
+        let one = parse_one_fetch_response(&mut resp, &mut 0, &[], ProtocolVersion::V13, &UTF_8, true)
             .unwrap_or_else(|e| panic!("{e}"));
 
         assert!(matches!(one, FetchOne::End));

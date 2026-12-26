@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust reads and writes BLOBs piece by piece (fb_blob_stream,
+   fb_blob_create)
  * DBD::FirebirdRust has the services API (DBD::FirebirdRust->service):
    backup, restore, users, statistics, validation, repair, limbo
    transactions, shutdown and trace sessions. See DBD::Firebird::Service

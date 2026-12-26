@@ -375,8 +375,6 @@ sub prepare {
     my ( $dbh, $statement, $attr ) = @_;
     return $dbh->set_err( -1, 'Database disconnected', 'HY000' ) unless $dbh->{fbrs_att};
     $attr = DBD::Firebird::Common::_ib_names( ref $attr eq 'HASH' ? $attr : {} );
-    return $dbh->set_err( 2, 'fb_blob_stream: not in DBD::FirebirdRust yet', 'HY000' )
-        if $attr->{ib_blob_stream};
 
     my $sql = $statement;
     my $auto;
@@ -387,7 +385,7 @@ sub prepare {
 
     my ( $outer, $sth ) = DBI::_new_sth( $dbh, { Statement => $statement } );
     $sth->{fbrs_auto}     = $auto;
-    $sth->{ib_blob_stream} = 0;
+    $sth->{ib_blob_stream} = $attr->{ib_blob_stream} ? 1 : 0;
     $sth->{ib_scrollable}  = $attr->{ib_scrollable} ? 1 : 0;
     $sth->{fbrs_dbh}      = $dbh;
     Scalar::Util::weaken( $sth->{fbrs_dbh} );
@@ -499,12 +497,9 @@ sub fb_cancel_callback {
 *ib_register_callback = \&fb_register_callback;
 *ib_cancel_callback   = \&fb_cancel_callback;
 
-# not here yet: BLOBs written piece by piece
-for my $name (qw(fb_blob_create)) {
-    no strict 'refs';
-    ( my $ib = $name ) =~ s/^fb_/ib_/;
-    *$name = *$ib = sub { return $_[0]->set_err( 2, "$name: not in DBD::FirebirdRust yet", 'HY000' ) };
-}
+# a BLOB to write piece by piece
+*ib_blob_create = \&fb_blob_create;
+sub fb_blob_create { return DBD::FirebirdRust::Blob->_create( $_[0] ) }
 
 sub ping {
     my ($dbh) = @_;
@@ -603,6 +598,73 @@ our @ISA;
 sub _driver { return 'DBD::FirebirdRust' }
 sub _wire   { my ( $class, $dbh ) = @_; return $dbh->{fbrs_att} }
 sub _try    { my ( $class, $dbh, $code ) = @_; return DBD::FirebirdRust::_call( $dbh, $code ) }
+
+# ----------------------------------------------------------------------
+
+# A streamed BLOB (DBD::Firebird::Driver has the rest). The server sends more
+# than a read asks for: $self->{buffer} keeps that for the next one.
+
+package DBD::FirebirdRust::Blob;
+
+use strict;
+use warnings;
+
+our @ISA = ('DBD::Firebird::Driver::Blob');
+
+use constant isc_info_blob_total_length => 6;
+
+sub _connected { return $_[1]{fbrs_att} }
+
+sub _blob_create {
+    my ( $self, $dbh ) = @_;
+    return DBD::FirebirdRust::_call( $dbh, sub {
+        @{$self}{qw(handle id)} = $dbh->{fbrs_att}->blob_create;
+        1;
+    } );
+}
+
+sub _blob_open {
+    my ( $self, $dbh ) = @_;
+    return DBD::FirebirdRust::_call( $dbh, sub {
+        my $att = $dbh->{fbrs_att};
+        $self->{handle} = $att->blob_open( $self->{id} );
+        $self->{buffer} = '';
+        my $items = DBD::Firebird::Driver::info_items(
+            $att->blob_info( $self->{handle}, chr(isc_info_blob_total_length), 32 ) );
+        for ( @{ $items || [] } ) {
+            $self->{length} = DBD::Firebird::Driver::vax_int( $_->[1] )
+                if $_->[0] == isc_info_blob_total_length;
+        }
+        1;
+    } );
+}
+
+sub _blob_get {
+    my ( $self, $dbh, $max ) = @_;
+    while ( !length $self->{buffer} && !$self->{sent} ) {
+        DBD::FirebirdRust::_call( $dbh, sub {
+            @{$self}{qw(buffer sent)} = $dbh->{fbrs_att}->blob_get( $self->{handle} );
+            1;
+        } ) or return;
+    }
+    $self->{eof} = 1 unless length $self->{buffer};
+    return substr $self->{buffer}, 0, $max, '';
+}
+
+sub _blob_put {
+    my ( $self, $dbh, $part ) = @_;
+    return DBD::FirebirdRust::_call( $dbh,
+        sub { $dbh->{fbrs_att}->blob_put( $self->{handle}, $part ) } );
+}
+
+sub _blob_close {
+    my ( $self, $dbh, $h, $cancel ) = @_;
+    my $blob = $self->{handle};
+    $self->_blob_forget;
+    return DBD::FirebirdRust::_call( $h, sub { $dbh->{fbrs_att}->blob_end( $blob, $cancel ) } );
+}
+
+sub _blob_forget { delete @{ $_[0] }{qw(handle buffer)}; return }
 
 # ----------------------------------------------------------------------
 
@@ -755,6 +817,14 @@ sub _bind {
     my $type = $p->{type};
     return $sth->set_err( 2, 'ARRAY parameters: not in DBD::FirebirdRust yet', 'HY000' )
         if $type == SQL_ARRAY;
+    if ( $type == SQL_BLOB && Scalar::Util::blessed($value) && $value->isa('DBD::FirebirdRust::Blob') ) {
+        # a streamed BLOB: bind its id (and do not keep the object, which
+        # would keep the connection)
+        my $id = $value->_bind_id( $sth, $sth->{fbrs_dbh} ) // return;
+        $sth->{fbrs_values}{ $i + 1 } = "$value";
+        $sth->{fbrs_bind}[$i] = \$id;
+        return 1;
+    }
     $sth->{fbrs_values}{ $i + 1 } = $value;
     my $list = ref $value eq 'ARRAY';
     $value = _date_value( $type, $value );    # (a list as localtime() gives it)
@@ -807,6 +877,7 @@ sub execute {
     # what fetch reads each row, read once
     $sth->{fbrs_utf8} = $dbh->{ib_enable_utf8} ? 1 : 0;
     $sth->{fbrs_blob_max} = $sth->FETCH('LongReadLen') + 1;
+    _set_stream($sth);
 
     my $tr = $dbh->{fbrs_tr};
     my ( $row, $rows );
@@ -857,6 +928,17 @@ sub execute {
     DBD::FirebirdRust::db::_auto_commit( $dbh, $sth ) or return;
     $sth->FETCH('Active');    # (again the last handle used, for $DBI::rows)
     return $rows || '0E0';
+}
+
+# whether the rows of this execute have streamed BLOBs: the library then
+# fetches their ids. ($open: the cursor is open already; once rows were
+# fetched it is for the next execute.)
+sub _set_stream {
+    my ( $sth, $open ) = @_;
+    my $on = $sth->{ib_blob_stream} ? 1 : 0;
+    return if $on == ( $sth->{fbrs_stream} || 0 );
+    $sth->{fbrs_stream} = $on if $sth->{fbrs_st}->set_blob_ids( $on, $open );
+    return;
 }
 
 sub fetch {
@@ -925,7 +1007,7 @@ sub _shapes {
     my @shape;
     for my $i ( 0 .. $#$cols ) {
         my $c    = $cols->[$i];
-        my $kind = $c->{type} == SQL_BLOB ? ( $c->{subtype} == 1 ? 'text' : undef ) : $SHAPE{ $c->{type} };
+        my $kind = $c->{type} == SQL_BLOB ? ( $c->{subtype} == 1 ? 'blob' : undef ) : $SHAPE{ $c->{type} };
         push @shape, [ $i, $kind ] if $kind;
     }
     return \@shape;
@@ -939,6 +1021,7 @@ sub _shape {
         my $v = $row->[$i];
         next unless defined $v;
         if    ( $kind eq 'text' ) { utf8::decode( $row->[$i] ) if $utf8 }
+        elsif ( $kind eq 'blob' ) { utf8::decode( $row->[$i] ) if $utf8 && !$sth->{fbrs_stream} }
         elsif ( $kind eq 'num' )  { $row->[$i] = 0 + $v }
         elsif ( $kind eq 'bool' ) { $row->[$i] = $BOOL ? !!$v : $v ? 1 : 0 }
         elsif ( $kind eq 'list' ) { $row->[$i] = [ split / /, $v ] }
@@ -983,6 +1066,9 @@ sub _values {
         }
         elsif ( $t == SQL_TIMESTAMP_TZ || $t == SQL_TIMESTAMP_TZ_EX ) {
             $v = _zoned( $sth, 'timestamp', @$v );
+        }
+        elsif ( $t == SQL_BLOB && $sth->{fbrs_stream} ) {
+            $v = DBD::FirebirdRust::Blob->_new( $dbh, id => $v, subtype => $c->{subtype} );
         }
         elsif ( $t == SQL_BLOB ) {    # (read up to LongReadLen + 1 bytes)
             my $max = $sth->{fbrs_blob_max} - 1;
@@ -1074,10 +1160,10 @@ sub STORE {
         my $name = $1;
         return $sth->set_err( 2, 'fb_scrollable is an attribute for prepare', 'HY000' )
             if $name eq 'scrollable';
-        return $sth->set_err( 2, 'fb_blob_stream: not in DBD::FirebirdRust yet', 'HY000' )
-            if $name eq 'blob_stream' && $value;
+        $value = $value ? 1 : 0 if $name eq 'blob_stream';
         $value = DBD::FirebirdRust::db::_timeout( $sth->{fbrs_dbh}, $value ) if $name eq 'timeout';
         $sth->{"ib_$name"} = $value;
+        _set_stream( $sth, 1 ) if $name eq 'blob_stream' && $sth->{fbrs_open};
         return 1;
     }
     return $sth->SUPER::STORE( $attr, $value );
@@ -1220,6 +1306,13 @@ $ffi->attach( [ fbr_stmt_info  => '_stmt_info' ]  => [qw(opaque opaque size_t ui
 $ffi->attach( [ fbr_set_timeout => '_set_timeout' ] => [qw(opaque uint32)] => 'int' );
 $ffi->attach( [ fbr_set_cursor => '_set_cursor' ] => [qw(opaque opaque size_t)] => 'int' );
 $ffi->attach( [ fbr_set_scrollable => '_set_scrollable' ] => ['opaque'] => 'int' );
+$ffi->attach( [ fbr_set_blob_ids => '_set_blob_ids' ] => [qw(opaque int int)] => 'int' );
+$ffi->attach( [ fbr_blob_create => '_blob_create' ] => [qw(opaque opaque* size_t*)] => 'sint64' );
+$ffi->attach( [ fbr_blob_open  => '_blob_open' ]  => [qw(opaque opaque size_t)] => 'sint64' );
+$ffi->attach( [ fbr_blob_get   => '_blob_get' ]   => [qw(opaque uint32 opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_blob_put   => '_blob_put' ]   => [qw(opaque uint32 opaque size_t)] => 'int' );
+$ffi->attach( [ fbr_blob_end   => '_blob_end' ]   => [qw(opaque uint32 int)] => 'int' );
+$ffi->attach( [ fbr_blob_info  => '_blob_info' ]  => [qw(opaque uint32 opaque size_t uint32 opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_fetch_scroll => '_fetch_scroll' ] => [qw(opaque uint32 sint32 opaque* size_t*)] => 'int' );
 
 # a call that talks to the server is running (in this thread): fb_cancel,
@@ -1230,7 +1323,8 @@ our $BUSY = 0;
 our @LATER;    # what waits for the end of that call (see Att::when_idle)
 for my $name (qw(_detach _drop _info _start _end _prepare2 _prepare _execute _affected _fetch _close
     _stmt_info _set_cursor _fetch_scroll _batch
-    _event_port _que_events _cancel_events))
+    _event_port _que_events _cancel_events
+    _blob_create _blob_open _blob_get _blob_put _blob_end _blob_info))
 {
     no strict 'refs';
     no warnings 'redefine';
@@ -1387,6 +1481,56 @@ sub info {
     return DBD::FirebirdRust::API::_out( $out, $len );
 }
 
+# ---- BLOBs piece by piece (an id: 8 bytes)
+
+# ( handle, id )
+sub blob_create {
+    my ($att) = @_;
+    my ( $out, $len );
+    my $blob = DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_blob_create( $att->{h}, \$out, \$len ) );
+    return ( $blob, DBD::FirebirdRust::API::_out( $out, $len ) );
+}
+
+sub blob_open {
+    my ( $att, $id ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($id);
+    return DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_blob_open( $att->{h}, $p, $n ) );
+}
+
+# the next bytes, and whether they are the last ones
+sub blob_get {
+    my ( $att, $blob ) = @_;
+    my ( $out, $len );
+    my $end = DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_blob_get( $att->{h}, $blob, \$out, \$len ) );
+    return ( DBD::FirebirdRust::API::_out( $out, $len ), $end );
+}
+
+sub blob_put {
+    my ( $att, $blob, $data ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($data);
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_blob_put( $att->{h}, $blob, $p, $n ) );
+    return 1;
+}
+
+# close it, or with $cancel drop it
+sub blob_end {
+    my ( $att, $blob, $cancel ) = @_;
+    DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_blob_end( $att->{h}, $blob, $cancel ? 1 : 0 ) );
+    return 1;
+}
+
+sub blob_info {
+    my ( $att, $blob, $items, $size ) = @_;
+    my ( $p, $n ) = FFI::Platypus::Buffer::scalar_to_buffer($items);
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_blob_info( $att->{h}, $blob, $p, $n, $size, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
 # the version of the wire protocol (16: Firebird 4.0)
 sub protocol { return DBD::FirebirdRust::API::_protocol( $_[0]{h} ) }
 
@@ -1506,11 +1650,12 @@ sub type    { $_[0]{type} }
 sub columns { $_[0]{columns} }
 sub params  { $_[0]{params} }
 
-# the values (bytes, or undef for NULL) in one buffer
+# the values (bytes, undef for NULL, or a reference to the id of a BLOB) in
+# one buffer
 sub _pack {
     my ( $n, $values ) = @_;
-    return pack( 'C*', map { defined $values->[$_] ? 0 : 1 } 0 .. $n - 1 )
-        . pack( '(V/a*)*', map { defined $_ ? $_ : '' } @{$values}[ 0 .. $n - 1 ] );
+    return pack( 'C*', map { defined $values->[$_] ? ref $values->[$_] ? 2 : 0 : 1 } 0 .. $n - 1 )
+        . pack( '(V/a*)*', map { defined $_ ? ref $_ ? $$_ : $_ : '' } @{$values}[ 0 .. $n - 1 ] );
 }
 
 sub execute {
@@ -1565,6 +1710,13 @@ sub scroll {
     my ( $p, $len );
     my $r = DBD::FirebirdRust::API::_fetch_scroll( $st->{h}, $op, $n, \$p, \$len );
     return $st->_row( $r, $p, $len );
+}
+
+# fetch the BLOBs as their ids (false: too late for the open cursor)
+sub set_blob_ids {
+    my ( $st, $on, $open ) = @_;
+    return DBD::FirebirdRust::API::_ok(
+        DBD::FirebirdRust::API::_set_blob_ids( $st->{h}, $on, $open ? 1 : 0 ) );
 }
 
 sub set_scrollable { DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_set_scrollable( $_[0]{h} ) ) }
@@ -1641,9 +1793,13 @@ methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
 the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
-Not in it yet: ARRAY columns, BLOBs read or written piece by piece
-(C<fb_blob_stream>, C<fb_blob_create>), the schemas of the columns (Firebird
-6.0), and the embedded engine.
+Not in it yet: ARRAY columns, the schemas of the columns (Firebird 6.0), and
+the embedded engine.
+
+BLOBs can be read and written L<piece by piece|DBD::Firebird/STREAMING BLOBS>
+(C<fb_blob_stream>, C<fb_blob_create>), with objects of the class
+C<DBD::FirebirdRust::Blob>. C<fb_blob_stream> set on a statement handle after
+its first row was fetched is for the next C<execute>.
 
 L<Events|DBD::Firebird/EVENT ALERT SUPPORT> are those of DBD::FirebirdPP, on
 the second connection that the server asks for: see

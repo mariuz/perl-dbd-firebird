@@ -17,7 +17,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use rsfbclient_core::{
-    charset, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
+    charset, ArrayId, BlobFetchMode, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
     FreeStmtOp, SqlType, StmtType, TrOp,
 };
 use rsfbclient_rust::{
@@ -346,6 +346,85 @@ pub extern "C" fn fbr_cancel_events(conn: *mut Conn, id: u32) -> i32 {
     status(c.client.connection().and_then(|w| w.cancel_event_id(&c.db, id)), |_| 0) as i32
 }
 
+// ---- BLOBs piece by piece: a handle is a number of the server's ----
+
+/// Create a BLOB in the open transaction: its handle, and its id (8 bytes)
+/// through the pointers; or -1.
+#[no_mangle]
+pub extern "C" fn fbr_blob_create(conn: *mut Conn, out: *mut *const u8, len: *mut usize) -> i64 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        c.client.connection()?.blob_create(tr)
+    })();
+    status(r, |(handle, id)| {
+        c.buf = id.to_be_bytes().to_vec();
+        give(&c.buf, out, len);
+        handle as i64
+    })
+}
+
+/// Open the BLOB with this id (8 bytes) in the open transaction: its handle,
+/// or -1.
+#[no_mangle]
+pub extern "C" fn fbr_blob_open(conn: *mut Conn, id: *const u8, len: usize) -> i64 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let id = bytes(id, len).try_into().map_err(|_| FbError::from("not the id of a BLOB"))?;
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        c.client.connection()?.blob_open(tr, u64::from_be_bytes(id))
+    })();
+    status(r, |handle| handle as i64)
+}
+
+/// The next bytes of the BLOB through the pointers: 1 when they are the last
+/// ones, 0 when not, or -1.
+#[no_mangle]
+pub extern "C" fn fbr_blob_get(conn: *mut Conn, handle: u32, out: *mut *const u8, len: *mut usize) -> i32 {
+    let c = conn!(conn, -1);
+    let r = c.client.connection().and_then(|w| w.blob_get(handle));
+    status(r, |(data, end)| {
+        c.buf.clear();
+        c.buf.extend_from_slice(&data);
+        give(&c.buf, out, len);
+        end as i64
+    }) as i32
+}
+
+/// Write to the BLOB.
+#[no_mangle]
+pub extern "C" fn fbr_blob_put(conn: *mut Conn, handle: u32, data: *const u8, len: usize) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().and_then(|w| w.blob_put(handle, bytes(data, len))), |_| 0) as i32
+}
+
+/// Close the BLOB, or drop it (cancel != 0).
+#[no_mangle]
+pub extern "C" fn fbr_blob_end(conn: *mut Conn, handle: u32, cancel: i32) -> i32 {
+    let c = conn!(conn, -1);
+    status(c.client.connection().and_then(|w| w.blob_end(handle, cancel != 0)), |_| 0) as i32
+}
+
+/// The reply of a BLOB info call, through the pointers.
+#[no_mangle]
+pub extern "C" fn fbr_blob_info(
+    conn: *mut Conn,
+    handle: u32,
+    items: *const u8,
+    items_len: usize,
+    size: u32,
+    out: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let c = conn!(conn, -1);
+    let r = c.client.connection().and_then(|w| w.info(InfoKind::Blob, handle, bytes(items, items_len), size));
+    status(r, |v| {
+        c.buf = v;
+        give(&c.buf, out, out_len);
+        0
+    }) as i32
+}
+
 // ---- the services API ----
 
 pub struct Service {
@@ -483,6 +562,8 @@ pub struct Stmt {
     params: Vec<Desc>,
     cols: Vec<Desc>,
     pending: Option<Vec<Column>>,
+    fetched: bool, // since the last execute
+    blobs: BlobFetchMode,
     buf: Vec<u8>,
 }
 
@@ -538,6 +619,8 @@ pub extern "C" fn fbr_prepare(conn: *mut Conn, sql: *const u8, len: usize, diale
                 })
                 .collect(),
             pending: None,
+            fetched: false,
+            blobs: BlobFetchMode::Eager,
             buf: Vec::new(),
         })
     })())
@@ -605,7 +688,11 @@ fn read_params(s: &Stmt, buf: &[u8]) -> Result<Vec<SqlType>, FbError> {
         let v = &rest[4..4 + len];
         rest = &rest[4 + len..];
         if nulls[i] != 0 {
-            out.push(SqlType::Null);
+            // 1: NULL; 2: the id of a BLOB (which goes as that of an array)
+            out.push(match (nulls[i], v.try_into()) {
+                (2, Ok(id)) => SqlType::Array(ArrayId::from_u64(u64::from_be_bytes(id))),
+                _ => SqlType::Null,
+            });
             continue;
         }
         let t = p.out[0] as u32;
@@ -628,6 +715,11 @@ pub extern "C" fn fbr_execute(s: *mut Stmt, buf: *const u8, len: usize, cursor: 
     let r = (|| {
         let params = read_params(s, bytes(buf, len))?;
         s.pending = None;
+        s.fetched = false;
+        // (each execute gives the statement the mode of the client)
+        if let Some(blobs) = c.client.blob_ops() {
+            blobs.set_fetch_mode(s.blobs);
+        }
         let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
         if cursor == 0 && !s.cols.is_empty() {
             s.pending = Some(c.client.execute2(&mut c.db, tr, &mut s.handle, params)?);
@@ -896,6 +988,7 @@ fn push_value(out: &mut Vec<u8>, d: &Desc, v: &SqlType) {
     match v {
         SqlType::Text(t) | SqlType::TextBlob(t) => push_latin1(out, t),
         SqlType::Binary(b) | SqlType::Octets(b) => out.extend_from_slice(b),
+        SqlType::BlobRef(b) => out.extend_from_slice(&b.id().to_be_bytes()),
         SqlType::Integer(i) => text(i.to_string()),
         SqlType::Int128(i) => text(i.to_string()),
         SqlType::Decimal(x) => text(numeric(x.coefficient(), x.scale())),
@@ -918,6 +1011,7 @@ fn push_value(out: &mut Vec<u8>, d: &Desc, v: &SqlType) {
 #[no_mangle]
 pub extern "C" fn fbr_fetch(s: *mut Stmt, row: *mut *const u8, len: *mut usize) -> i32 {
     let (s, c) = stmt!(s, -1);
+    s.fetched = true;
     let next = match s.pending.take() {
         Some(r) => Ok(Some(r)),
         None if !s.cols.is_empty() && matches!(s.kind, StmtType::Select | StmtType::SelectForUpd) => {
@@ -974,6 +1068,21 @@ pub extern "C" fn fbr_set_scrollable(s: *mut Stmt) -> i32 {
     0
 }
 
+/// Fetch the BLOBs as their ids (8 bytes), or (on == 0) their contents: for
+/// the next execute, or (open != 0) for the rows of the cursor that is open.
+/// 1, or 0 when it is too late for that: rows were fetched, and more of them
+/// than Perl has seen.
+#[no_mangle]
+pub extern "C" fn fbr_set_blob_ids(s: *mut Stmt, on: i32, open: i32) -> i32 {
+    let (s, _c) = stmt!(s, -1);
+    if open != 0 && s.fetched {
+        return 0;
+    }
+    s.blobs = if on != 0 { BlobFetchMode::Deferred } else { BlobFetchMode::Eager };
+    s.handle.set_blob_fetch(s.blobs); // (for the cursor that is open)
+    1
+}
+
 /// Move the scrollable cursor and fetch the row there: op 0 next, 1 prior,
 /// 2 first, 3 last, 4 absolute or 5 relative to n. As fbr_fetch.
 #[no_mangle]
@@ -985,6 +1094,7 @@ pub extern "C" fn fbr_fetch_scroll(
     len: *mut usize,
 ) -> i32 {
     let (s, c) = stmt!(s, -1);
+    s.fetched = true;
     let next = match c.tr.as_mut() {
         Some(tr) => c.client.connection().and_then(|w| w.fetch_scroll(tr, &mut s.handle, op, n)),
         None => Err(FbError::Other("no transaction".into())),

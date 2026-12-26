@@ -57,6 +57,7 @@ pub enum InfoKind {
     Database,
     Transaction,
     Sql,
+    Blob,
 }
 
 impl DbHandle {
@@ -95,6 +96,12 @@ impl StmtHandleData {
     pub fn set_scrollable(&mut self, on: bool) {
         self.scrollable = on;
         self.batch = if on { 1 } else { 0 };
+    }
+
+    /// How the next fetch gets the BLOBs. An execute sets it to the mode of
+    /// the client (`FirebirdClientBlobOps::set_fetch_mode`).
+    pub fn set_blob_fetch(&mut self, mode: BlobFetchMode) {
+        self.blob_fetch = mode;
     }
 }
 
@@ -142,6 +149,47 @@ impl FirebirdWireConnection {
             Some(error) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// Create a BLOB to write piece by piece: its handle and its id.
+    pub fn blob_create(&mut self, tr_handle: &mut TrHandle) -> Result<(u32, u64), FbError> {
+        let (handle, id) = self.create_blob(tr_handle)?;
+        Ok((handle.0, id.0))
+    }
+
+    /// Open a BLOB to read piece by piece: its handle.
+    pub fn blob_open(&mut self, tr_handle: &mut TrHandle, id: u64) -> Result<u32, FbError> {
+        Ok(self.open_blob(tr_handle, BlobId(id))?.0)
+    }
+
+    /// The next bytes of a BLOB (at most 64 kB), and whether they are the
+    /// last ones.
+    pub fn blob_get(&mut self, handle: u32) -> Result<(Bytes, bool), FbError> {
+        self.get_segment(BlobHandle(handle))
+    }
+
+    /// Add to a BLOB, in segments as long as they can be.
+    pub fn blob_put(&mut self, handle: u32, data: &[u8]) -> Result<(), FbError> {
+        for segment in data.chunks(65535) {
+            self.socket.write_all(&put_segment(handle, segment))?;
+            self.socket.flush()?;
+            self.read_response()?;
+        }
+        Ok(())
+    }
+
+    /// Close a BLOB, or drop it (op_cancel_blob).
+    pub fn blob_end(&mut self, handle: u32, cancel: bool) -> Result<(), FbError> {
+        if !cancel {
+            return self.close_blob(BlobHandle(handle));
+        }
+        let mut req = BytesMut::with_capacity(8);
+        req.put_u32(WireOp::CancelBlob as u32);
+        req.put_u32(handle);
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+        self.read_response()?;
+        Ok(())
     }
 
     /// The version of the wire protocol (13: Firebird 3.0, 16: 4.0 ...).
@@ -382,6 +430,7 @@ impl FirebirdWireConnection {
             InfoKind::Database => WireOp::InfoDatabase,
             InfoKind::Transaction => WireOp::InfoTransaction,
             InfoKind::Sql => WireOp::InfoSql,
+            InfoKind::Blob => WireOp::InfoBlob,
         };
         self.socket.write_all(&info_request(op, handle, items, size))?;
         self.socket.flush()?;
