@@ -12,9 +12,9 @@
 //! length and its bytes.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rsfbclient_core::{
     charset, ArrayId, BlobFetchMode, Charset, Column, Dialect, FbError, FirebirdClientDbOps, FirebirdClientSqlOps,
@@ -67,6 +67,18 @@ pub extern "C" fn fbr_error_status(out: *mut *const u8, len: *mut usize) {
 
 fn fail<T>(msg: &str) -> Result<T, FbError> {
     Err(FbError::Other(msg.into()))
+}
+
+/// The release of DBD::Firebird this library was built for, when it is one of
+/// the prebuilt ones ($DBD_FIREBIRD_RELEASE of the build), or an empty string.
+/// Makefile.PL --rust-lib compares it: the calls below change with the Perl
+/// side.
+#[no_mangle]
+pub extern "C" fn fbr_release() -> *const c_char {
+    static RELEASE: OnceLock<CString> = OnceLock::new();
+    RELEASE
+        .get_or_init(|| CString::new(option_env!("DBD_FIREBIRD_RELEASE").unwrap_or("")).unwrap_or_default())
+        .as_ptr()
 }
 
 /// The message of the last error of this thread, its SQLCODE and SQLSTATE.

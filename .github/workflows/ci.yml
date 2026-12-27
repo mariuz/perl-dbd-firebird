@@ -168,6 +168,26 @@ jobs:
         test ! -e blib/lib/DBD/FirebirdFFI.pm
         make test
 
+    # the driver in Perl and DBD::FirebirdRust with a library that was built
+    # before, as the releases have it: no cargo, compiler or client library
+    - name: Install only DBD::FirebirdPP and a prebuilt DBD::FirebirdRust
+      if: matrix.perl == '5.40' && matrix.firebird == '5'
+      env:
+        FIREBIRD_HOME: ''
+        LD_LIBRARY_PATH: ''
+        CARGO: no-cargo
+        DBD_FIREBIRD_TEST_RUST: 1
+      run: |
+        env -u CARGO .github/scripts/build-rust-lib.sh "$RUNNER_TEMP/rust-lib"
+        tar -xzf "$RUNNER_TEMP"/rust-lib/*.tar.gz -C "$RUNNER_TEMP/rust-lib" --strip-components=1
+        mkdir "$RUNNER_TEMP/pp-rust"
+        tar -xzf DBD-Firebird-*.tar.gz -C "$RUNNER_TEMP/pp-rust" --strip-components=1
+        cd "$RUNNER_TEMP/pp-rust"
+        perl Makefile.PL --pp --rust-lib="$RUNNER_TEMP/rust-lib/libfbrust.so" CC=no-cc LD=no-ld
+        make
+        cmp "$RUNNER_TEMP/rust-lib/libfbrust.so" blib/arch/auto/DBD/FirebirdRust/libfbrust.so
+        make test
+
     - name: Show Firebird log on failure
       if: failure()
       run: |
@@ -370,6 +390,46 @@ jobs:
         make
         make test
 
+    - name: Install only DBD::FirebirdPP and a prebuilt DBD::FirebirdRust
+      env:
+        DBD_FIREBIRD_TEST_RUST: 1
+      run: |
+        make realclean > /dev/null
+        .github/scripts/build-rust-lib.sh "$RUNNER_TEMP/rust-lib"
+        tar -xzf "$RUNNER_TEMP"/rust-lib/*.tar.gz -C "$RUNNER_TEMP/rust-lib" --strip-components=1
+        perl Makefile.PL --pp --rust-lib="$RUNNER_TEMP/rust-lib/libfbrust.dylib"
+        make
+        cmp "$RUNNER_TEMP/rust-lib/libfbrust.dylib" blib/arch/auto/DBD/FirebirdRust/libfbrust.dylib
+        make test
+
     - name: Show Firebird log on failure
       if: failure()
       run: sudo tail -n 100 /Library/Frameworks/Firebird.framework/Resources/firebird.log || true
+
+  # the prebuilt library of DBD::FirebirdRust for Linux on ARM, as the
+  # releases have it: it builds, and the driver loads it (no server here)
+  rust-lib-arm:
+    name: Prebuilt Rust library / Linux aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Perl 5.40
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: '5.40'
+
+    - name: Install Perl dependencies
+      run: cpanm --notest DBI File::Which FFI::Platypus
+
+    - name: Build the library
+      run: .github/scripts/build-rust-lib.sh "$RUNNER_TEMP/rust-lib"
+
+    - name: Install it with DBD::FirebirdPP, and load it
+      run: |
+        tar -xzf "$RUNNER_TEMP"/rust-lib/*.tar.gz -C "$RUNNER_TEMP/rust-lib" --strip-components=1
+        perl Makefile.PL --pp --rust-lib="$RUNNER_TEMP/rust-lib/libfbrust.so"
+        make
+        perl -Mblib -MDBD::FirebirdRust -e 'print DBD::FirebirdRust::API::version(), "\n"'

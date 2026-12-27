@@ -12,7 +12,7 @@ use File::Which ();
 use Config;
 use File::Spec;
 
-our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl cpp_missing rust_missing
+our @EXPORT_OK = qw( WriteMakefile1 setup_for_ms_gcc setup_for_ms_cl cpp_missing rust_missing use_rust_lib
     setup_for_cygwin
     locate_firebird check_and_set_devlibs alternative_locations
     search_fb_home_dirs search_fb_inc_dirs search_fb_lib_dirs
@@ -248,7 +248,8 @@ sub rust_missing {
         unless eval { require FFI::Platypus; FFI::Platypus->VERSION('2.00'); 1 };
     my $cargo = $ENV{CARGO} || 'cargo';
     my $version = `$cargo --version 2>&1`;
-    return "cargo was not found (install Rust: https://rustup.rs)" if $? || $version !~ /^cargo /;
+    return 'cargo was not found (install Rust, https://rustup.rs, or use a prebuilt library:'
+      . ' --rust-lib, see README.md)' if $? || $version !~ /^cargo /;
     for my $offline ( '', ' --offline' ) {
         `$cargo fetch --locked$offline --manifest-path rust/Cargo.toml 2>&1`;
         next if $?;
@@ -256,6 +257,41 @@ sub rust_missing {
         return;
     }
     return "cargo cannot fetch the crates of rust/Cargo.lock";
+}
+
+=head2 use_rust_lib
+
+  my $why = use_rust_lib( $^O, $file );
+
+Takes F<$file>, a library of DBD::FirebirdRust that was built before (those of
+the releases on GitHub), for C<$FB::RUST_LIB>: F<rust/Makefile.PL> installs it
+and needs no cargo. Returns why it cannot, when it does not load here or was
+built for another release than this one.
+
+=cut
+
+sub use_rust_lib {
+    my ( $os, $file ) = @_;
+    return "DBD::FirebirdRust is not on $os yet"
+        unless $os =~ /^(?:linux|freebsd|gnukfreebsd|netbsd|openbsd|darwin)\z/;
+    return 'no such file' unless -f $file;
+    return 'it needs FFI::Platypus 2.00 or later'
+        unless eval { require FFI::Platypus; FFI::Platypus->VERSION('2.00'); require FFI::Platypus::DL; 1 };
+    $file = File::Spec->rel2abs($file);
+    my $dl = FFI::Platypus::DL::dlopen( $file, FFI::Platypus::DL::RTLD_PLATYPUS_DEFAULT() )
+        or return 'it does not load here: ' . ( FFI::Platypus::DL::dlerror() || 'unknown error' );
+    my $release = FFI::Platypus::DL::dlsym( $dl, 'fbr_release' )
+        or return 'not a library of DBD::FirebirdRust, or one of an older release';
+    $release = FFI::Platypus->new( api => 2 )->function( $release => [] => 'string' )->call;
+    my $version = MM->parse_version('Firebird.pm');
+    if ( $release eq '' ) {
+        print "$file does not say which release it was built for: it must be this one ($version).\n";
+    }
+    elsif ( $release ne $version ) {
+        return "it was built for DBD::Firebird $release, and this is $version";
+    }
+    $FB::RUST_LIB = $file;
+    return;
 }
 
 =head2 missing_for_pp
@@ -315,7 +351,8 @@ sub offer_perl_driver {
   write_perl_makefile('ffi');    # or 'pp'
 
 The Makefile of an installation of DBD::FirebirdFFI or DBD::FirebirdPP only:
-Perl modules, nothing to compile.
+Perl modules, nothing to compile. DBD::FirebirdRust comes along with the
+library of C<--rust-lib>.
 
 =cut
 
@@ -331,6 +368,7 @@ sub write_perl_makefile {
     print $pp
       ? "Installing only DBD::FirebirdPP, the driver in Perl only\n"
       : "Installing only DBD::FirebirdFFI, the driver through FFI::Platypus\n";
+    print "and DBD::FirebirdRust, with $FB::RUST_LIB\n" if $FB::RUST_LIB;
 
     # DBD::FirebirdPP needs nothing else, so it comes along with DBD::FirebirdFFI
     my @modules = map { "lib/DBD/$_.pm" } 'FirebirdPP',
@@ -359,7 +397,7 @@ sub write_perl_makefile {
         C         => [],
         H         => [],
         OBJECT    => '',
-        DIR       => [],
+        DIR       => [ $FB::RUST_LIB ? 'rust' : () ],
         test      => { TESTS => "@tests" },
         realclean => { FILES => "$test_conf $test_mark" },
         PREREQ_PM => {
@@ -862,6 +900,12 @@ FFI::Platypus 2.00 or later is installed (on Linux, the BSDs and macOS); to
 leave it out:
 
 % perl Makefile.PL --no-rust
+
+Without cargo, with a library that was built before for this release (from
+https://github.com/mariuz/perl-dbd-firebird/releases, unpacked); --pp or --ffi
+with it needs no C compiler either:
+
+% perl Makefile.PL --rust-lib=/path/to/libfbrust.so
 
 The tests requires the path to the test database, the user name and
 the password.  All options have defaults: DBI_USER = 'SYSDBA',

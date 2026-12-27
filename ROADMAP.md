@@ -217,8 +217,9 @@ the Rust Firebird client, which can talk to the server either through
       [FFI::Platypus](https://metacpan.org/pod/FFI::Platypus)
       (`FFI::Platypus::Lang::Rust`): in `rust/` (not installed), on the
       pure-Rust client and FFI::Platypus; the results are in `rust/README.md`
-- [ ] In pure-Rust mode the backend needs no Firebird client library at
-      all; consider prebuilt binaries so users need no Rust toolchain
+- [x] In pure-Rust mode the backend needs no Firebird client library at
+      all; prebuilt libraries for Linux and macOS come with each release, so
+      that users need no Rust toolchain (`perl Makefile.PL --rust-lib=FILE`)
 - [x] Ship it as an optional backend, `DBD::FirebirdRust` /
       `dbi:FirebirdRust:`, sharing the Perl side with DBD::FirebirdCpp: built
       when cargo can fetch the crates, with rsfbclient's wire client in

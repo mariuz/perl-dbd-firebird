@@ -5,7 +5,8 @@
 #
 #   The Makefile.PL of DBD::Firebird runs this one when cargo is there and
 #   can fetch the crates of Cargo.lock, with the cargo it found in
-#   $FB::CARGO. It also works on its own:
+#   $FB::CARGO, or with a library that was built before (--rust-lib) in
+#   $FB::RUST_LIB, which needs no cargo. It also works on its own, with cargo:
 #
 #     perl Makefile.PL
 #     make && make install
@@ -23,6 +24,20 @@ my $cargo = $FB::CARGO || $ENV{CARGO} || 'cargo';
 my $lib   = $^O eq 'darwin' ? 'libfbrust.dylib' : 'libfbrust.so';
 
 sub MY::postamble {
+    if ( my $built = $FB::RUST_LIB ) {
+        # for the shell, and for make
+        $built =~ s/'/'\\''/g;
+        $built =~ s/\$/\$\$/g;
+        return <<"MAKE";
+pure_all :: \$(INST_ARCHAUTODIR)/$lib
+\t\$(NOECHO) \$(NOOP)
+
+\$(INST_ARCHAUTODIR)/$lib : Makefile
+\t\$(NOECHO) \$(MKPATH) \$(INST_ARCHAUTODIR)
+\t\$(CP) '$built' \$(INST_ARCHAUTODIR)/$lib
+\t\$(CHMOD) \$(PERM_RWX) \$(INST_ARCHAUTODIR)/$lib
+MAKE
+    }
     my $sources = join ' ', 'Cargo.toml', 'Cargo.lock', 'src/lib.rs',
         map { glob "vendor/$_/src/*.rs" } qw(rsfbclient-core rsfbclient-rust);
     return <<"MAKE";

@@ -1,5 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust can be installed without a Rust toolchain: the releases
+   on GitHub have its library for Linux (x86-64, ARM64) and macOS, and
+   "perl Makefile.PL --rust-lib=/path/to/libfbrust.so" installs it, also with
+   --pp or --ffi. A library of another release is refused
  * DBD::FirebirdRust reads and writes ARRAY columns, as nested array
    references, and knows the schemas of the columns (fb_schema, Firebird 6.0)
  * DBD::FirebirdRust reads and writes BLOBs piece by piece (fb_blob_stream,
