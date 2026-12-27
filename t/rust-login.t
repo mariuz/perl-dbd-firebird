@@ -97,7 +97,10 @@ for ( [ 'a database', $connect, ATTACH ], [ 'the services manager', $service, SE
     # Srp asks for the public key
     @p = $serve->( $client, $accept->('Srp'), $cont_auth->('Srp'), $error->($LOGIN) );
     is_deeply $ops->(@p), [ CONNECT, $attach, CONT_AUTH ], "$what: Srp";
-    like $p[2], qr/^.{4}\0\0\x01\0[0-9a-f]{256}\0\0\0\x03Srp/s, 'Srp gets the public key';
+    # (a random number of up to 128 bytes, in hex without leading zero bytes)
+    my ( $key, $plugin ) = unpack 'x4 N/a* x![N] N/a*', $p[2];
+    is $plugin, 'Srp', '... in the packet too';
+    like $key, qr/^(?:[0-9a-f]{2}){100,128}\z/, 'Srp gets the public key';
 
     # Legacy_Auth at once
     @p = $serve->( $client, $accept->('Legacy_Auth'), $error->($LOGIN) );
