@@ -1,5 +1,8 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust: a wrong password on a server with several plugins in
+   AuthServer (as in "Srp256, Srp, Legacy_Auth") is the login error of
+   Firebird, not "Connection rejected with code 92"
  * DBD::FirebirdRust can be installed without a Rust toolchain: the releases
    on GitHub have its library for Linux (x86-64, ARM64) and macOS, and
    "perl Makefile.PL --rust-lib=/path/to/libfbrust.so" installs it, also with
