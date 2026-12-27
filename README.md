@@ -66,7 +66,7 @@ client written in Rust, in its own implementation of the wire protocol: it
 needs no Firebird client library. It is built too when `cargo` can fetch the
 crates it needs and FFI::Platypus is installed (Linux, the BSDs, macOS);
 `perl Makefile.PL --no-rust` leaves it out. It has what DBD::FirebirdCpp
-has, events, the services API and streaming BLOBs; see
+has, events, the services API, arrays and streaming BLOBs; see
 `perldoc DBD::FirebirdRust` and
 [rust/README.md](rust/README.md).
 

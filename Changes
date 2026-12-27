@@ -1,5 +1,7 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust reads and writes ARRAY columns, as nested array
+   references, and knows the schemas of the columns (fb_schema, Firebird 6.0)
  * DBD::FirebirdRust reads and writes BLOBs piece by piece (fb_blob_stream,
    fb_blob_create)
  * DBD::FirebirdRust has the services API (DBD::FirebirdRust->service):

@@ -425,6 +425,70 @@ pub extern "C" fn fbr_blob_info(
     }) as i32
 }
 
+// ---- ARRAY columns: the elements of an array (an id: 8 bytes) that a slice
+// description (SDL) names ----
+
+/// The elements of an array, through the pointers: `count` ones, of `bytes`
+/// in the server's memory. wire: the bytes of each on the wire, as which they
+/// come; or 0: text, each a 32-bit length and its bytes.
+#[no_mangle]
+pub extern "C" fn fbr_slice_get(
+    conn: *mut Conn,
+    id: *const u8,
+    id_len: usize,
+    sdl: *const u8,
+    sdl_len: usize,
+    size: u32,
+    count: u32,
+    wire: u32,
+    out: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let id = bytes(id, id_len).try_into().map_err(|_| FbError::from("not the id of an array"))?;
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        c.client.connection()?.slice_get(
+            tr,
+            u64::from_be_bytes(id),
+            bytes(sdl, sdl_len),
+            size,
+            count as usize,
+            wire as usize,
+        )
+    })();
+    status(r, |v| {
+        c.buf = v;
+        give(&c.buf, out, len);
+        0
+    }) as i32
+}
+
+/// Store a new array, of these elements (as on the wire; `size` bytes in the
+/// server's memory): its id (8 bytes) through the pointers.
+#[no_mangle]
+pub extern "C" fn fbr_slice_put(
+    conn: *mut Conn,
+    sdl: *const u8,
+    sdl_len: usize,
+    size: u32,
+    data: *const u8,
+    data_len: usize,
+    out: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
+    let c = conn!(conn, -1);
+    let r = (|| {
+        let tr = c.tr.as_mut().ok_or_else(|| FbError::from("no transaction is active"))?;
+        c.client.connection()?.slice_put(tr, bytes(sdl, sdl_len), size, bytes(data, data_len))
+    })();
+    status(r, |id| {
+        c.buf = id.to_be_bytes().to_vec();
+        give(&c.buf, out, len);
+        0
+    }) as i32
+}
+
 // ---- the services API ----
 
 pub struct Service {
@@ -688,7 +752,8 @@ fn read_params(s: &Stmt, buf: &[u8]) -> Result<Vec<SqlType>, FbError> {
         let v = &rest[4..4 + len];
         rest = &rest[4 + len..];
         if nulls[i] != 0 {
-            // 1: NULL; 2: the id of a BLOB (which goes as that of an array)
+            // 1: NULL; 2: the id of an array, or of a BLOB (which goes the
+            // same way)
             out.push(match (nulls[i], v.try_into()) {
                 (2, Ok(id)) => SqlType::Array(ArrayId::from_u64(u64::from_be_bytes(id))),
                 _ => SqlType::Null,
@@ -982,13 +1047,15 @@ fn numeric(v: i128, scale: i8) -> String {
 
 /// A value as Perl takes it: the bytes of text and BLOBs; numbers as text;
 /// a date as its days, a time as its ticks, a timestamp as both, a value
-/// with a time zone as days, ticks (in UTC), zone and offset.
+/// with a time zone as days, ticks (in UTC), zone and offset; an array as its
+/// id (8 bytes).
 fn push_value(out: &mut Vec<u8>, d: &Desc, v: &SqlType) {
     let mut text = |s: String| out.extend_from_slice(s.as_bytes());
     match v {
         SqlType::Text(t) | SqlType::TextBlob(t) => push_latin1(out, t),
         SqlType::Binary(b) | SqlType::Octets(b) => out.extend_from_slice(b),
         SqlType::BlobRef(b) => out.extend_from_slice(&b.id().to_be_bytes()),
+        SqlType::Array(id) => out.extend_from_slice(&id.as_u64().to_be_bytes()),
         SqlType::Integer(i) => text(i.to_string()),
         SqlType::Int128(i) => text(i.to_string()),
         SqlType::Decimal(x) => text(numeric(x.coefficient(), x.scale())),

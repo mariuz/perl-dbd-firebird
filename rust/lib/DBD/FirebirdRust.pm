@@ -688,12 +688,30 @@ use constant {
 use constant { stmt_select => 1, stmt_insert => 2, stmt_update => 3, stmt_delete => 4,
     stmt_ddl => 5, stmt_exec_procedure => 8, stmt_select_for_upd => 12 };
 
+my $BOOL = $] >= 5.036;    # there are booleans
+
 # the types that fb-cpp gives as text
 my %AS_TEXT = ( SQL_INT128() => 1, SQL_DEC16() => 1, SQL_DEC34() => 1 );
 
 # the types whose values Perl finishes (_values)
 my %FINISH = map { $_ => 1 } SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TIMESTAMP, SQL_TIME_TZ,
-    SQL_TIME_TZ_EX, SQL_TIMESTAMP_TZ, SQL_TIMESTAMP_TZ_EX, SQL_BLOB, keys %AS_TEXT;
+    SQL_TIME_TZ_EX, SQL_TIMESTAMP_TZ, SQL_TIMESTAMP_TZ_EX, SQL_BLOB, SQL_ARRAY, keys %AS_TEXT;
+
+# the elements of an array on the wire (XDR), those that do not come as text,
+# by the type of a column that is converted like them: [ bytes, format ]
+my %ELEMENT = (
+    SQL_SHORT()        => [ 4,  'l>' ],
+    SQL_LONG()         => [ 4,  'l>' ],
+    SQL_INT64()        => [ 8,  'q>' ],
+    482                => [ 4,  'f>' ],    # FLOAT
+    480                => [ 8,  'd>' ],    # DOUBLE PRECISION
+    SQL_BOOLEAN()      => [ 4,  'C x3' ],
+    SQL_TYPE_DATE()    => [ 4,  'l>' ],
+    SQL_TYPE_TIME()    => [ 4,  'N' ],
+    SQL_TIMESTAMP()    => [ 8,  'l> N' ],
+    SQL_TIME_TZ()      => [ 8,  'N N' ],
+    SQL_TIMESTAMP_TZ() => [ 12, 'l> N N' ],
+);
 
 # bytes per character of the multi-byte character sets (RDB$CHARACTER_SETS)
 my %BYTES_PER_CHAR = ( 3 => 3, 4 => 4, 5 => 2, 6 => 2, 44 => 2, 56 => 2, 57 => 2,
@@ -717,8 +735,48 @@ sub _sql_info_item {
     return @$items && $items->[0][0] == $item ? $items->[0][1] : undef;
 }
 
-# the schemas of the columns (Firebird 6.0): not read yet
-sub _load_names { return }
+# what the library does not say of the columns, their schemas (Firebird 6.0),
+# or of the parameters, their tables, columns and schemas: read once, when it
+# is needed
+my %NAME_ITEM = ( 16 => 'name', 17 => 'relname', 33 => 'schema' );
+
+sub _load_names {
+    my ( $sth, $input ) = @_;
+    return if $sth->{ $input ? 'fbrs_names_in' : 'fbrs_names' }++;
+    my $dbh  = $sth->{fbrs_dbh} or return;
+    my $st   = $sth->{fbrs_st}  or return;
+    my $vars = $sth->{ $input ? 'fbrs_params' : 'fbrs_cols' };
+    my @ask  = ( $input ? ( 16, 17 ) : (), DBD::FirebirdRust::db::_ods($dbh) >= 14 ? 33 : () );
+    return unless @$vars && @ask;
+    eval {
+        local $SIG{__DIE__};
+        my $seen = 0;
+        while ( $seen < @$vars ) {    # (a reply may be cut: go on from there)
+            # sqlda_start, bind or select, describe_vars, sqlda_seq ... describe_end
+            my $reply = $st->info( pack( 'C2 v C*', 20, 2, $seen + 1, $input ? 5 : 4, 7, 9, @ask, 8 ), 32000 );
+            my ( $pos, $seq, $before, %name ) = ( 0, 0, $seen );
+            while ( $pos < length $reply ) {
+                my $item = ord substr $reply, $pos++, 1;
+                next if $item == 4 || $item == 5;
+                if ( $item == 8 ) {
+                    if ( $seq > 0 && $seq <= @$vars ) {
+                        length $name{$_} and $vars->[ $seq - 1 ]{$_} = $name{$_} for keys %name;
+                        $seen = $seq;
+                    }
+                    ( $seq, %name ) = (0);
+                    next;
+                }
+                last unless $item == 7 || $item == 9 || $NAME_ITEM{$item};    # the end, or cut
+                my $value = unpack "x$pos v/a*", $reply;
+                $pos += 2 + length $value;
+                if    ( $item == 9 ) { $seq = DBD::Firebird::Driver::vax_int($value) }
+                elsif ( $item != 7 ) { $name{ $NAME_ITEM{$item} } = $value }
+            }
+            last if $seen == $before;
+        }
+    };
+    return;
+}
 
 # the description of a column or parameter, as DBD::Firebird::Driver has it
 # (and as Firebird describes it to the other drivers: the scale of a text
@@ -815,8 +873,6 @@ sub _bind {
         return 1;
     }
     my $type = $p->{type};
-    return $sth->set_err( 2, 'ARRAY parameters: not in DBD::FirebirdRust yet', 'HY000' )
-        if $type == SQL_ARRAY;
     if ( $type == SQL_BLOB && Scalar::Util::blessed($value) && $value->isa('DBD::FirebirdRust::Blob') ) {
         # a streamed BLOB: bind its id (and do not keep the object, which
         # would keep the connection)
@@ -826,6 +882,10 @@ sub _bind {
         return 1;
     }
     $sth->{fbrs_values}{ $i + 1 } = $value;
+    if ( $type == SQL_ARRAY ) {    # (execute stores it)
+        $sth->{fbrs_bind}[$i] = $value;
+        return 1;
+    }
     my $list = ref $value eq 'ARRAY';
     $value = _date_value( $type, $value );    # (a list as localtime() gives it)
     return $sth->set_err( 2, $DBD::Firebird::Driver::st::SHORT_DATE, 'HY000' )
@@ -845,6 +905,51 @@ sub _bind {
     }
     $sth->{fbrs_bind}[$i] = $value;
     return 1;
+}
+
+# store the ARRAY parameters: the values to execute with, in which they are
+# references to the ids of the arrays, or nothing with the error set
+sub _write_arrays {
+    my ( $sth, $dbh ) = @_;
+    my $params = $sth->{fbrs_params};
+    my $bind   = $sth->{fbrs_bind};
+    my @arrays = grep { $params->[$_]{type} == SQL_ARRAY && defined $bind->[$_] } 0 .. $#$params;
+    return $bind unless @arrays;
+    $bind = [@$bind];
+    for my $i (@arrays) {
+        my ( $sdl, $flat, $size ) = _array_param( $sth, $dbh, $params->[$i], $bind->[$i] );
+        return unless defined $sdl;
+        my $id = DBD::FirebirdRust::_call( $sth,
+            sub { $dbh->{fbrs_att}->put_slice( $sdl, $flat, $size ) } ) // return;
+        $bind->[$i] = \$id;
+    }
+    return $bind;
+}
+
+# the array with this id as nested array references
+sub _read_array {
+    my ( $sth, $dbh, $c, $id ) = @_;
+    my ( $d, $sdl, $type, $size ) = _array_request( $sth, $dbh, $c );
+    return unless $d;
+    my ( $wire, $format ) = $type ? @{ $ELEMENT{$type} } : (0);
+    my $data = DBD::FirebirdRust::_call( $sth,
+        sub { $dbh->{fbrs_att}->get_slice( $id, $sdl, $size, $d->{count}, $wire ) } ) // return;
+    if ( !$type ) {
+        my @flat = unpack '(V/a*)*', $data;
+        _array_text( $sth, $dbh, $d, \@flat );
+        return _array_nest( $d, @flat );
+    }
+    my @flat = $type == SQL_TIMESTAMP || $type == SQL_TIME_TZ || $type == SQL_TIMESTAMP_TZ
+        ? map { [ unpack $format, substr $data, $_ * $wire, $wire ] } 0 .. $d->{count} - 1
+        : unpack "($format)*", $data;
+    if ( $type == SQL_BOOLEAN ) { $_ = $BOOL ? !!$_ : $_ ? 1 : 0 for @flat }
+    elsif ( $d->{scale} < 0 && ( $type == SQL_SHORT || $type == SQL_LONG || $type == SQL_INT64 ) ) {
+        $_ = DBD::Firebird::Common::_scaled( $_, $d->{scale} ) for @flat;
+    }
+    elsif ( $FINISH{$type} ) {
+        _values( $sth, $dbh, \@flat, [ ( { type => $type } ) x @flat ], [ 0 .. $#flat ] ) or return;
+    }
+    return _array_nest( $d, @flat );
 }
 
 sub execute {
@@ -879,13 +984,20 @@ sub execute {
     $sth->{fbrs_blob_max} = $sth->FETCH('LongReadLen') + 1;
     _set_stream($sth);
 
+    my $values = _write_arrays( $sth, $dbh );
+    if ( !$values ) {
+        my @err = ( $sth->err, $sth->errstr, $sth->state );
+        DBD::FirebirdRust::db::_auto_commit( $dbh, $sth );
+        return $sth->set_err(@err);
+    }
+
     my $tr = $dbh->{fbrs_tr};
     my ( $row, $rows );
     my $ok = eval {
         local $SIG{__DIE__};
         $st->set_timeout( $sth->{ib_timeout} || 0 ) if $sth->{ib_timeout} || $sth->{fbrs_timed};
         $sth->{fbrs_timed} = $sth->{ib_timeout};
-        $st->execute( $tr, $sth->{fbrs_bind} );
+        $st->execute( $tr, $values );
         $rows = $sth->{fbrs_returning} || $sth->{fbrs_dml_cursor} ? $st->affected(1)
             : $type == stmt_insert || $type == stmt_update || $type == stmt_delete ? $st->affected(0) : -1;
         $row = _shape( $sth, $st->fetch ) if !$cursor && @$cols;
@@ -998,9 +1110,8 @@ my %SHAPE = (
     480 => 'num', 482 => 'num', 530 => 'num', SQL_BOOLEAN() => 'bool',
     SQL_TEXT() => 'text', SQL_VARYING() => 'text', SQL_TIMESTAMP() => 'list',
     SQL_TIME_TZ() => 'time_tz', SQL_TIME_TZ_EX() => 'time_tz',
-    SQL_TIMESTAMP_TZ() => 'list', SQL_TIMESTAMP_TZ_EX() => 'list', SQL_ARRAY() => 'none',
+    SQL_TIMESTAMP_TZ() => 'list', SQL_TIMESTAMP_TZ_EX() => 'list',
 );
-my $BOOL = $] >= 5.036;
 
 sub _shapes {
     my ($cols) = @_;
@@ -1025,19 +1136,19 @@ sub _shape {
         elsif ( $kind eq 'num' )  { $row->[$i] = 0 + $v }
         elsif ( $kind eq 'bool' ) { $row->[$i] = $BOOL ? !!$v : $v ? 1 : 0 }
         elsif ( $kind eq 'list' ) { $row->[$i] = [ split / /, $v ] }
-        elsif ( $kind eq 'time_tz' ) { my @v = split / /, $v; shift @v; $row->[$i] = \@v }
-        else                      { $row->[$i] = undef }
+        else { my @v = split / /, $v; shift @v; $row->[$i] = \@v }    # time_tz
     }
     return $row;
 }
 
 # make the values of the columns that need it those of the XS driver: the
 # dates and times in their formats, CHAR in a character set of several bytes
-# cut to its characters, LongReadLen, fb_bignum
+# cut to its characters, LongReadLen, fb_bignum, arrays. ($cols and $finish:
+# of values that are not a row's, the elements of an array.)
 sub _values {
-    my ( $sth, $dbh, $row ) = @_;
-    my $cols = $sth->{fbrs_cols};
-    for my $i ( @{ $sth->{fbrs_finish} } ) {
+    my ( $sth, $dbh, $row, $cols, $finish ) = @_;
+    $cols ||= $sth->{fbrs_cols};
+    for my $i ( @{ $finish || $sth->{fbrs_finish} } ) {
         my $v = $row->[$i];
         next unless defined $v;
         my $c = $cols->[$i];
@@ -1080,6 +1191,9 @@ sub _values {
                 $v = substr $v, 0, $max;
             }
             utf8::decode($v) if $chars;
+        }
+        elsif ( $t == SQL_ARRAY ) {
+            $v = _read_array( $sth, $dbh, $c, $v ) // return;
         }
         else {    # INT128, DECFLOAT
             next unless $dbh->{ib_bignum};
@@ -1313,6 +1427,10 @@ $ffi->attach( [ fbr_blob_get   => '_blob_get' ]   => [qw(opaque uint32 opaque* s
 $ffi->attach( [ fbr_blob_put   => '_blob_put' ]   => [qw(opaque uint32 opaque size_t)] => 'int' );
 $ffi->attach( [ fbr_blob_end   => '_blob_end' ]   => [qw(opaque uint32 int)] => 'int' );
 $ffi->attach( [ fbr_blob_info  => '_blob_info' ]  => [qw(opaque uint32 opaque size_t uint32 opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_slice_get  => '_slice_get' ]
+    => [qw(opaque opaque size_t opaque size_t uint32 uint32 uint32 opaque* size_t*)] => 'int' );
+$ffi->attach( [ fbr_slice_put  => '_slice_put' ]
+    => [qw(opaque opaque size_t uint32 opaque size_t opaque* size_t*)] => 'int' );
 $ffi->attach( [ fbr_fetch_scroll => '_fetch_scroll' ] => [qw(opaque uint32 sint32 opaque* size_t*)] => 'int' );
 
 # a call that talks to the server is running (in this thread): fb_cancel,
@@ -1324,7 +1442,8 @@ our @LATER;    # what waits for the end of that call (see Att::when_idle)
 for my $name (qw(_detach _drop _info _start _end _prepare2 _prepare _execute _affected _fetch _close
     _stmt_info _set_cursor _fetch_scroll _batch
     _event_port _que_events _cancel_events
-    _blob_create _blob_open _blob_get _blob_put _blob_end _blob_info))
+    _blob_create _blob_open _blob_get _blob_put _blob_end _blob_info
+    _slice_get _slice_put))
 {
     no strict 'refs';
     no warnings 'redefine';
@@ -1528,6 +1647,30 @@ sub blob_info {
     my ( $out, $len );
     DBD::FirebirdRust::API::_ok(
         DBD::FirebirdRust::API::_blob_info( $att->{h}, $blob, $p, $n, $size, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
+# ---- ARRAY columns (an id: 8 bytes), with a slice description (SDL)
+
+# the $count elements of an array, of $size bytes each in the SDL's type: as
+# they are on the wire, $wire bytes each, or (0) text, each with its length
+sub get_slice {
+    my ( $att, $id, $sdl, $size, $count, $wire ) = @_;
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_slice_get( $att->{h},
+        FFI::Platypus::Buffer::scalar_to_buffer($id), FFI::Platypus::Buffer::scalar_to_buffer($sdl),
+        $count * $size, $count, $wire, \$out, \$len ) );
+    return DBD::FirebirdRust::API::_out( $out, $len );
+}
+
+# store a new array of text elements; returns its id
+sub put_slice {
+    my ( $att, $sdl, $elements, $size ) = @_;
+    my $data = pack '(N/a* x!4)*', @$elements;
+    my ( $out, $len );
+    DBD::FirebirdRust::API::_ok( DBD::FirebirdRust::API::_slice_put( $att->{h},
+        FFI::Platypus::Buffer::scalar_to_buffer($sdl), @$elements * $size,
+        FFI::Platypus::Buffer::scalar_to_buffer($data), \$out, \$len ) );
     return DBD::FirebirdRust::API::_out( $out, $len );
 }
 
@@ -1793,8 +1936,10 @@ methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
 the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
-Not in it yet: ARRAY columns, the schemas of the columns (Firebird 6.0), and
-the embedded engine.
+Not in it: the embedded engine.
+
+ARRAY columns are nested array references, both ways: see
+L<DBD::Firebird/ARRAYS>.
 
 BLOBs can be read and written L<piece by piece|DBD::Firebird/STREAMING BLOBS>
 (C<fb_blob_stream>, C<fb_blob_create>), with objects of the class
