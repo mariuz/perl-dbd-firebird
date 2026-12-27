@@ -22,6 +22,34 @@ Otherwise it says why and leaves it out; `perl Makefile.PL --no-rust` or
 `cargo build --release --locked` (about a minute the first time) and puts
 the library next to the module, in `auto/DBD/FirebirdRust`.
 
+### Prebuilt library
+
+The [releases](https://github.com/mariuz/perl-dbd-firebird/releases) after
+1.86 have the library already built, for those without a Rust toolchain:
+
+| File                                    | For                              |
+|-----------------------------------------|----------------------------------|
+| `libfbrust-VERSION-linux-x86_64.tar.gz`  | Linux on x86-64, glibc 2.17 or later |
+| `libfbrust-VERSION-linux-aarch64.tar.gz` | Linux on ARM64, glibc 2.17 or later  |
+| `libfbrust-VERSION-macos-universal.tar.gz` | macOS 11 or later, both processors |
+
+Unpack the one of the same version as the distribution (`sha256sum -c` with
+its `.sha256` checks the download), and give it to `Makefile.PL`:
+
+    perl Makefile.PL --rust-lib=/path/to/libfbrust.so
+
+FFI::Platypus is still needed, cargo is not. With `--pp` (or `--ffi`) too, only
+the drivers without a C compiler are installed: `DBD::FirebirdPP` and
+`DBD::FirebirdRust` need neither a compiler nor the Firebird client library.
+With cpanm: `cpanm --configure-args="--pp --rust-lib=/path/to/libfbrust.so"
+DBD::Firebird`.
+
+`Makefile.PL` downloads nothing itself, and refuses a library that does not
+load or was built for another release. `.github/scripts/build-rust-lib.sh`
+builds the files (the release workflow runs it); `LICENSES` in them has the
+licenses of the crates. There is none for musl (Alpine) or the BSDs: cargo
+builds it there.
+
 `rsfbclient-rust` is in `vendor/`, with the changes the driver needs (see
 [vendor/README.md](vendor/README.md)); the other crates (101 in all, with
 `rsfbclient-core`) come from crates.io, as `Cargo.lock` pins them.

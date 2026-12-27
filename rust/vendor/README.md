@@ -61,6 +61,12 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   server with WireCrypt=Disabled) is made for the user's name in upper case,
   unless it is quoted, as the one of an encrypted login: a name in lower
   case was refused
+- Fix, `src/client.rs`, `src/wire.rs`: a server with more than one plugin in
+  its `AuthServer` goes on with the next one when it does not take a proof of
+  the password, in the login (`op_cont_auth`) or, without wire encryption, in
+  the reply to the attach. The client goes on too, so a wrong password is the
+  server's login error, not "Connection rejected with code 92 (ContAuth)".
+  After a refused proof it does not go on to `Legacy_Auth`
 
 The changes could go to rsfbclient upstream.
 

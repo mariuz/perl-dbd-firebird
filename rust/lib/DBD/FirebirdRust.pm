@@ -1928,7 +1928,11 @@ authentication and wire encryption. It is built with L<DBD::Firebird> when
 C<cargo> is found and can fetch the crates of F<rust/Cargo.lock>, on Linux,
 the BSDs and macOS, and L<FFI::Platypus> 2.00 or later is installed, which
 calls its library. C<perl Makefile.PL --no-rust> (or
-C<DBD_FIREBIRD_NO_RUST=1>) leaves it out.
+C<DBD_FIREBIRD_NO_RUST=1>) leaves it out. C<perl Makefile.PL
+--rust-lib=/path/to/libfbrust.so> takes a library that was built before, and
+needs no C<cargo>: the releases on
+L<GitHub|https://github.com/mariuz/perl-dbd-firebird/releases> have one for
+Linux (x86-64 and ARM64) and macOS, see F<rust/README.md>.
 
 The values of a row are read in Rust; the rest is the Perl of the other
 drivers (L<DBD::Firebird::Driver>): the DSN, the attributes, the catalog

@@ -412,7 +412,7 @@ pub fn legacy_auth_data(pass: &str) -> String {
 /// to it (`op_accept_data` with `authenticated = 0`): the SRP proof, or the
 /// legacy hash. `None` when there is nothing to send (no SRP data from the
 /// server).
-fn auth_proof(
+pub(crate) fn auth_proof(
     auth: &AuthPlugin,
     user: &str,
     pass: &str,
@@ -2284,6 +2284,54 @@ pub fn parse_cont_auth(resp: &mut Bytes) -> Result<AuthPlugin, FbError> {
     })
 }
 
+/// (DBD::FirebirdRust) What the server says to the data of a plugin: its
+/// answer to the request, or that the login goes on, with this plugin.
+pub enum AuthReply {
+    Done(Response),
+    Next(AuthPlugin),
+}
+
+/// (DBD::FirebirdRust) Parse the reply to an `op_cont_auth`, or to an attach
+/// that carried the data of a plugin. `refused`: the server has had a proof of
+/// the password. When it asks for more it did not take it, and goes on to the
+/// next plugin of its AuthServer: with Srp the proof is made again; with
+/// Legacy_Auth, which was not offered and would send a weak hash of the
+/// password, or a plugin this client does not have, the login has failed.
+pub fn parse_auth_reply(resp: &mut Bytes, refused: bool) -> Result<AuthReply, FbError> {
+    let mut peek = resp.clone();
+    let op_code = peek.get_u32()?;
+    if op_code == WireOp::ContAuth as u32 {
+        if refused {
+            peek.get_wire_bytes()?;
+            let name = peek.get_wire_bytes()?;
+            if !matches!(
+                AuthPluginType::parse(&name),
+                Ok(AuthPluginType::Srp | AuthPluginType::Srp256)
+            ) {
+                return Err(login_refused());
+            }
+        }
+        return Ok(AuthReply::Next(parse_cont_auth(resp)?));
+    }
+    resp.advance(4)?;
+    if op_code != WireOp::Response as u32 {
+        return err_conn_rejected(op_code);
+    }
+    Ok(AuthReply::Done(parse_response(resp)?))
+}
+
+/// The error of a wrong user name or password, as the server sends it.
+fn login_refused() -> FbError {
+    let mut status = BytesMut::with_capacity(12);
+    status.put_u32(ibase::isc_arg_gds);
+    status.put_u32(335544472); // isc_login
+    status.put_u32(ibase::isc_arg_end);
+    match parse_status_vector(&mut status.freeze()) {
+        Err(e) => e,
+        Ok(()) => "the login was refused".into(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SrpAuthData {
     pub salt: Box<[u8]>,
@@ -2384,6 +2432,35 @@ mod tests {
 
     /// Expected values from the system crypt(3) (`perl -e 'print crypt("masterkey","9z")'`),
     /// an implementation independent of the pwhash crate.
+    #[test]
+    fn a_refused_proof_goes_on_with_srp_only() {
+        let reply = |plugin: &str| {
+            let mut req = BytesMut::new();
+            req.put_u32(WireOp::ContAuth as u32);
+            for item in ["", plugin, "", ""] {
+                req.put_wire_bytes(item.as_bytes());
+            }
+            req.freeze()
+        };
+        for plugin in ["Srp", "Srp256"] {
+            let next = parse_auth_reply(&mut reply(plugin), true).unwrap_or_else(|e| panic!("{e}"));
+            assert!(matches!(next, AuthReply::Next(p) if p.kind.name() == plugin));
+        }
+        // the login error, for a plugin that this client does not have too
+        for plugin in ["Legacy_Auth", "Win_Sspi"] {
+            match parse_auth_reply(&mut reply(plugin), true) {
+                Err(FbError::Sql { code, diagnostics, .. }) => {
+                    assert_eq!(code, -902);
+                    assert_eq!(diagnostics.sql_state.as_deref(), Some("28000"));
+                }
+                _ => panic!("{plugin}: no login error"),
+            }
+        }
+        // no proof was sent: a user of Legacy_UserManager
+        let next = parse_auth_reply(&mut reply("Legacy_Auth"), false);
+        assert!(matches!(next, Ok(AuthReply::Next(p)) if p.kind.name() == "Legacy_Auth"));
+    }
+
     #[test]
     fn legacy_auth_data_is_des_crypt_with_salt_9z_minus_the_salt() {
         assert_eq!(legacy_auth_data("masterkey"), "QP3LMZ/MJh.");

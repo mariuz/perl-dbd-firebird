@@ -872,8 +872,15 @@ impl FirebirdWireConnection {
             // Every pass after the first follows an op_cont_auth we sent: the
             // server's answer to it arrived as `auth_plugin`.
             let mut round = 0;
+            // (DBD::FirebirdRust) the wire crypt plugins that the server has
+            // named so far, and whether it did not take a proof
+            let mut keys = auth_plugin.keys.to_vec();
+            let mut refused = false;
             loop {
                 round += 1;
+                if round > MAX_AUTH_ROUNDS {
+                    return Err("the server does not end the login".into());
+                }
                 match auth_plugin.kind {
                     AuthPluginType::Legacy => {
                         // Asked on op_cond_accept, or mid-exchange after an SRP
@@ -904,7 +911,8 @@ impl FirebirdWireConnection {
                         if let Some(data) = auth_plugin.data.clone() {
                             if continue_auth {
                                 // Continue autentication if needed
-                                socket = srp_auth(
+                                let next;
+                                (socket, next) = srp_auth(
                                     socket,
                                     &mut buff,
                                     &mut pending,
@@ -913,7 +921,15 @@ impl FirebirdWireConnection {
                                     user,
                                     pass,
                                     &data,
+                                    &mut keys,
                                 )?;
+                                // (DBD::FirebirdRust) not this proof: the
+                                // server goes on with its next plugin
+                                if let Some(next) = next {
+                                    refused = true;
+                                    *auth_plugin = next;
+                                    continue;
+                                }
                             }
 
                             // Authentication Ok
@@ -935,8 +951,12 @@ impl FirebirdWireConnection {
                                 &mut buff,
                                 &mut pending,
                                 &mut 0,
-                                |resp, _| parse_cont_auth(resp),
+                                |resp, _| match parse_auth_reply(resp, refused)? {
+                                    AuthReply::Next(next) => Ok(next),
+                                    AuthReply::Done(_) => err_conn_rejected(WireOp::Response as u32),
+                                },
                             )?;
+                            keys.extend_from_slice(&auth_plugin.keys);
                         }
                     }
                     plugin @ AuthPluginType::Srp256 => {
@@ -945,7 +965,8 @@ impl FirebirdWireConnection {
                         if let Some(data) = auth_plugin.data.clone() {
                             if continue_auth {
                                 // Continue autentication if needed
-                                socket = srp_auth(
+                                let next;
+                                (socket, next) = srp_auth(
                                     socket,
                                     &mut buff,
                                     &mut pending,
@@ -954,7 +975,15 @@ impl FirebirdWireConnection {
                                     user,
                                     pass,
                                     &data,
+                                    &mut keys,
                                 )?;
+                                // (DBD::FirebirdRust) not this proof: the
+                                // server goes on with its next plugin
+                                if let Some(next) = next {
+                                    refused = true;
+                                    *auth_plugin = next;
+                                    continue;
+                                }
                             }
 
                             // Authentication Ok
@@ -976,8 +1005,12 @@ impl FirebirdWireConnection {
                                 &mut buff,
                                 &mut pending,
                                 &mut 0,
-                                |resp, _| parse_cont_auth(resp),
+                                |resp, _| match parse_auth_reply(resp, refused)? {
+                                    AuthReply::Next(next) => Ok(next),
+                                    AuthReply::Done(_) => err_conn_rejected(WireOp::Response as u32),
+                                },
                             )?;
+                            keys.extend_from_slice(&auth_plugin.keys);
                         }
                     }
                 }
@@ -1013,6 +1046,48 @@ impl FirebirdWireConnection {
         })
     }
 
+    /// (DBD::FirebirdRust) The reply to an attach. Without wire encryption it
+    /// carried the proof of the password, and the login may go on from there:
+    /// the server did not take the proof, or has its next plugin.
+    pub(crate) fn read_attach_response(
+        &mut self,
+        user: &str,
+        pass: &str,
+    ) -> Result<Response, FbError> {
+        let Some(sent) = &self.auth_plugin else {
+            return self.read_response();
+        };
+        let mut refused = sent.data.is_some();
+        for _ in 0..MAX_AUTH_ROUNDS {
+            let next = match read_with(
+                &mut self.socket,
+                &mut self.buff,
+                &mut self.pending,
+                &mut self.lazy_count,
+                |resp, _| parse_auth_reply(resp, refused),
+            )? {
+                AuthReply::Done(resp) => return Ok(resp),
+                AuthReply::Next(next) => next,
+            };
+            let answer = match auth_proof(&next, user, pass, &self.srp_key)? {
+                Some(proof) => proof,
+                // it named the plugin only: the public key
+                None => hex::encode(
+                    SrpClient::<sha1::Sha1>::new(&self.srp_key, &SRP_GROUP).get_a_pub(),
+                ),
+            };
+            refused |= next.data.is_some();
+            self.socket.write_all(&cont_auth(
+                answer.as_bytes(),
+                next.kind,
+                AuthPluginType::plugin_list(),
+                &[],
+            ))?;
+            self.socket.flush()?;
+        }
+        Err("the server does not end the login".into())
+    }
+
     /// Attach to the service manager of the connected server. The connection
     /// must have been opened with [`Self::connect_for`] and
     /// `WireOp::ServiceAttach`. `extra_spb` holds further encoded attach
@@ -1033,7 +1108,7 @@ impl FirebirdWireConnection {
         )?)?;
         self.socket.flush()?;
 
-        let resp = self.read_response()?;
+        let resp = self.read_attach_response(user, pass)?;
 
         Ok(SvcHandle(resp.handle))
     }
@@ -1132,7 +1207,7 @@ impl FirebirdWireConnection {
         )?)?;
         self.socket.flush()?;
 
-        let resp = self.read_response()?;
+        let resp = self.read_attach_response(user, pass)?;
 
         Ok(DbHandle(resp.handle))
     }
@@ -1161,7 +1236,7 @@ impl FirebirdWireConnection {
         )?)?;
         self.socket.flush()?;
 
-        let resp = self.read_response()?;
+        let resp = self.read_attach_response(user, pass)?;
 
         Ok(DbHandle(resp.handle))
     }
@@ -2639,7 +2714,14 @@ where
     Ok(verifier)
 }
 
-/// Performs the srp authentication with the server, returning the encrypted stream
+/// (DBD::FirebirdRust) The most steps of a login: a server has a few plugins,
+/// with two steps each
+const MAX_AUTH_ROUNDS: u32 = 20;
+
+/// Performs the srp authentication with the server, returning the encrypted
+/// stream; or the stream as it is and the plugin with which the server goes on
+/// when it did not take the proof
+#[allow(clippy::too_many_arguments)]
 fn srp_auth<D>(
     mut socket: FbStream,
     buff: &mut [u8],
@@ -2649,7 +2731,8 @@ fn srp_auth<D>(
     user: &str,
     pass: &str,
     data: &SrpAuthData,
-) -> Result<FbStream, FbError>
+    keys: &mut Vec<u8>,
+) -> Result<(FbStream, Option<AuthPlugin>), FbError>
 where
     D: digest::Digest,
 {
@@ -2667,10 +2750,18 @@ where
     ))?;
     socket.flush()?;
 
-    let resp = read_response(&mut socket, buff, pending, &mut 0)?;
+    match read_with(&mut socket, buff, pending, &mut 0, |resp, _| {
+        parse_auth_reply(resp, true)
+    })? {
+        AuthReply::Done(resp) => keys.extend_from_slice(&resp.data),
+        AuthReply::Next(next) => {
+            keys.extend_from_slice(&next.keys);
+            return Ok((socket, Some(next)));
+        }
+    }
 
     // Enable wire encryption, with the strongest plugin the server offers
-    let (plugin, cipher) = choose_wire_cipher(&resp.data, &verifier.get_key())?;
+    let (plugin, cipher) = choose_wire_cipher(keys, &verifier.get_key())?;
     socket.write_all(&crypt(plugin, "Symmetric"))?;
     socket.flush()?;
 
@@ -2685,7 +2776,7 @@ where
 
     read_response(&mut socket, buff, pending, &mut 0)?;
 
-    Ok(socket)
+    Ok((socket, None))
 }
 
 /// Picks the wire crypt plugin from the server's answer to `op_cont_auth`.
@@ -2728,6 +2819,7 @@ fn choose_wire_cipher(
     let iv = |name: &str| {
         specific
             .iter()
+            .rev() // the last that came
             .find(|(n, _)| *n == name.as_bytes())
             .map(|(_, data)| *data)
     };

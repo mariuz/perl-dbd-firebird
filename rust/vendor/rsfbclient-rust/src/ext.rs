@@ -505,7 +505,7 @@ impl FirebirdWireConnection {
             extra,
         )?)?;
         self.socket.flush()?;
-        Ok(DbHandle(self.read_response()?.handle))
+        Ok(DbHandle(self.read_attach_response(user, pass)?.handle))
     }
 
     /// Create a database with these DPB items (page size, character set ...).
@@ -532,7 +532,7 @@ impl FirebirdWireConnection {
             extra,
         )?)?;
         self.socket.flush()?;
-        Ok(DbHandle(self.read_response()?.handle))
+        Ok(DbHandle(self.read_attach_response(user, pass)?.handle))
     }
 
     /// The raw reply of an info call (database, transaction or statement

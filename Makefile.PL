@@ -91,6 +91,7 @@ my $ffi;
 my $pp;
 my $no_cpp = $ENV{DBD_FIREBIRD_NO_CPP};
 my $no_rust = $ENV{DBD_FIREBIRD_NO_RUST};
+my $rust_lib;
 my $help;
 my $os = $^O;
 
@@ -100,6 +101,7 @@ GetOptions(
     pp          => \$pp,
     'no-cpp'    => \$no_cpp,
     'no-rust'   => \$no_rust,
+    'rust-lib=s' => \$rust_lib,
     help        => \$help,
 ) unless $EMBEDDED;
 
@@ -111,6 +113,12 @@ if ($help) {
 my $module_name = $EMBEDDED ? 'DBD::FirebirdEmbedded' : 'DBD::Firebird';
 
 print "Configuring $module_name (on $os)\n";
+
+# a library of DBD::FirebirdRust that was built before: for this very release
+if ( defined $rust_lib ) {
+    my $why = $no_rust ? 'not together with --no-rust' : use_rust_lib( $os, $rust_lib );
+    die "--rust-lib=$rust_lib: $why\n" if $why;
+}
 
 $FB::libfbembed_available = 0;
 
@@ -388,15 +396,16 @@ unless ($EMBEDDED) {
     }
 }
 
-# DBD::FirebirdRust (rust/) when cargo can build it; it needs no client library
+# DBD::FirebirdRust (rust/) when cargo can build it, or with the library of
+# --rust-lib; it needs no client library
 my $rust;
 unless ($EMBEDDED) {
-    my $why = $no_rust ? 'not asked for (--no-rust or DBD_FIREBIRD_NO_RUST)' : rust_missing($os);
+    my $why = $FB::RUST_LIB ? undef : $no_rust ? 'not asked for (--no-rust or DBD_FIREBIRD_NO_RUST)' : rust_missing($os);
     if ($why) {
         print "DBD::FirebirdRust will not be built: $why.\n";
     }
     else {
-        print "Will build DBD::FirebirdRust too (with $FB::CARGO).\n";
+        print "Will build DBD::FirebirdRust too (with ", $FB::RUST_LIB || $FB::CARGO, ").\n";
         $rust = 1;
     }
 }

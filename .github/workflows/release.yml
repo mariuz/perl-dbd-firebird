@@ -96,3 +96,33 @@ jobs:
         chmod 600 ~/.pause
         cpan-upload --config ~/.pause "$DIST"
         rm -f ~/.pause
+
+  # The library of DBD::FirebirdRust, for those without cargo
+  # (perl Makefile.PL --rust-lib=FILE), attached to the GitHub release. After
+  # the upload to PAUSE: a failure here does not hold back the release.
+  rust-lib:
+    name: Prebuilt Rust library (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest ]
+
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.TAG }}
+
+    - name: Build the library
+      run: .github/scripts/build-rust-lib.sh "$RUNNER_TEMP/rust-lib"
+
+    - name: Attach it to the GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release upload "$TAG" "$RUNNER_TEMP"/rust-lib/libfbrust-* --clobber
