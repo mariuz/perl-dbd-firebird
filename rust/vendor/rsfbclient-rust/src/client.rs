@@ -881,28 +881,31 @@ impl FirebirdWireConnection {
                 if round > MAX_AUTH_ROUNDS {
                     return Err("the server does not end the login".into());
                 }
+                // (DBD::FirebirdRust) Without wire encryption (op_accept_data)
+                // the login goes on with the attach, also when the server only
+                // names another plugin: before it an op_cont_auth is an error
+                if !continue_auth && auth_plugin.data.is_none() {
+                    break;
+                }
                 match auth_plugin.kind {
                     AuthPluginType::Legacy => {
                         // Asked on op_cond_accept, or mid-exchange after an SRP
-                        // round: answer with op_cont_auth now. On op_accept_data
-                        // (WireCrypt = Disabled) the hash goes in the attach DPB
-                        // instead — Firebird 5 rejects an extra round there.
-                        if continue_auth || round > 1 {
-                            socket.write_all(&cont_auth(
-                                legacy_auth_data(pass).as_bytes(),
-                                AuthPluginType::Legacy,
-                                AuthPluginType::plugin_list(),
-                                &[],
-                            ))?;
-                            socket.flush()?;
+                        // round: answer with op_cont_auth now. (On op_accept_data
+                        // the hash goes in the attach DPB, see above.)
+                        socket.write_all(&cont_auth(
+                            legacy_auth_data(pass).as_bytes(),
+                            AuthPluginType::Legacy,
+                            AuthPluginType::plugin_list(),
+                            &[],
+                        ))?;
+                        socket.flush()?;
 
-                            // op_response: a login error comes back as Err.
-                            // No session key exists, so no wire encryption
-                            // follows; a server with WireCrypt = Required
-                            // refuses this login.
-                            read_response(&mut socket, &mut buff, &mut pending, &mut 0)?;
-                            verified = true;
-                        }
+                        // op_response: a login error comes back as Err.
+                        // No session key exists, so no wire encryption
+                        // follows; a server with WireCrypt = Required
+                        // refuses this login.
+                        read_response(&mut socket, &mut buff, &mut pending, &mut 0)?;
+                        verified = true;
                         break;
                     }
                     plugin @ AuthPluginType::Srp => {

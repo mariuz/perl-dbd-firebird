@@ -1,5 +1,9 @@
 Revision history for Perl extension DBD::Firebird.
 [unreleased]
+ * DBD::FirebirdRust logs in at a server without wire encryption (WireCrypt =
+   Disabled) that does not take the login with Srp256: one with only Srp in
+   AuthServer, or a user of Legacy_UserManager. It failed with "unavailable
+   database"
  * DBD::FirebirdRust: a wrong password on a server with several plugins in
    AuthServer (as in "Srp256, Srp, Legacy_Auth") is the login error of
    Firebird, not "Connection rejected with code 92"
