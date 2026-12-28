@@ -375,17 +375,18 @@ fn build_dpb(
         // 14-19 attach exactly like 13.
         _ => {
             if let Some(auth) = auth_plugin {
+                params.push(DpbData {
+                    tag: ibase::isc_dpb_auth_plugin_name as u8,
+                    data: auth.kind.name().as_bytes().into(),
+                });
+
+                params.push(DpbData {
+                    tag: ibase::isc_dpb_auth_plugin_list as u8,
+                    data: AuthPluginType::plugin_list().into_bytes().into(),
+                });
+
+                // (DBD::FirebirdRust) without data the server asks for it
                 if let Some(proof) = auth_proof(auth, user, pass, srp_key)? {
-                    params.push(DpbData {
-                        tag: ibase::isc_dpb_auth_plugin_name as u8,
-                        data: auth.kind.name().as_bytes().into(),
-                    });
-
-                    params.push(DpbData {
-                        tag: ibase::isc_dpb_auth_plugin_list as u8,
-                        data: AuthPluginType::plugin_list().into_bytes().into(),
-                    });
-
                     params.push(DpbData {
                         tag: ibase::isc_dpb_specific_auth_data as u8,
                         data: proof.into_bytes().into(),
@@ -610,17 +611,18 @@ fn build_spb(
 
         _ => {
             if let Some(auth) = auth_plugin {
+                push_spb_arg(
+                    &mut spb,
+                    ibase::isc_spb_auth_plugin_name,
+                    auth.kind.name().as_bytes(),
+                )?;
+                push_spb_arg(
+                    &mut spb,
+                    ibase::isc_spb_auth_plugin_list,
+                    AuthPluginType::plugin_list().as_bytes(),
+                )?;
+                // (DBD::FirebirdRust) without data the server asks for it
                 if let Some(proof) = auth_proof(auth, user, pass, srp_key)? {
-                    push_spb_arg(
-                        &mut spb,
-                        ibase::isc_spb_auth_plugin_name,
-                        auth.kind.name().as_bytes(),
-                    )?;
-                    push_spb_arg(
-                        &mut spb,
-                        ibase::isc_spb_auth_plugin_list,
-                        AuthPluginType::plugin_list().as_bytes(),
-                    )?;
                     push_spb_arg(
                         &mut spb,
                         ibase::isc_spb_specific_auth_data,

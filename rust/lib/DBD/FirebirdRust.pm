@@ -1940,6 +1940,13 @@ methods and the C<fb_*> methods are those of L<DBD::Firebird>, and it gives
 the same values and errors. The database is C<host[/port]:path>, or a path on
 C<localhost>.
 
+The login uses the authentication plugin C<Srp256> or C<Srp>. A server that has
+C<Legacy_Auth> in its C<AuthServer> goes on to it for a user it does not know
+with these, and the driver then sends the hash of that plugin, as the client
+library does. That hash is weak, and there is no wire encryption after such a
+login: over a network that is not trusted, give the users a password for
+C<Srp> and take C<Legacy_Auth> out of C<AuthServer>.
+
 Not in it: the embedded engine.
 
 ARRAY columns are nested array references, both ways: see

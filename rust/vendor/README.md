@@ -67,6 +67,10 @@ They add to rsfbclient; they change nothing it did, but for the fixes.
   the reply to the attach. The client goes on too, so a wrong password is the
   server's login error, not "Connection rejected with code 92 (ContAuth)".
   After a refused proof it does not go on to `Legacy_Auth`
+- Fix, `src/client.rs`, `src/wire.rs`: without wire encryption, when the
+  server names another plugin than `Srp256` in its accept, the login goes on
+  with the attach, which names that plugin. The client sent an `op_cont_auth`
+  before the attach, which the server refuses ("unavailable database")
 
 The changes could go to rsfbclient upstream.
 
