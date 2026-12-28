@@ -1,29 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
- * DBD::FirebirdRust logs in at a server without wire encryption (WireCrypt =
-   Disabled) that does not take the login with Srp256: one with only Srp in
-   AuthServer, or a user of Legacy_UserManager. It failed with "unavailable
-   database"
- * DBD::FirebirdRust: a wrong password on a server with several plugins in
-   AuthServer (as in "Srp256, Srp, Legacy_Auth") is the login error of
-   Firebird, not "Connection rejected with code 92"
- * DBD::FirebirdRust can be installed without a Rust toolchain: the releases
-   on GitHub have its library for Linux (x86-64, ARM64) and macOS, and
-   "perl Makefile.PL --rust-lib=/path/to/libfbrust.so" installs it, also with
-   --pp or --ffi. A library of another release is refused
- * DBD::FirebirdRust reads and writes ARRAY columns, as nested array
-   references, and knows the schemas of the columns (fb_schema, Firebird 6.0)
- * DBD::FirebirdRust reads and writes BLOBs piece by piece (fb_blob_stream,
-   fb_blob_create)
- * DBD::FirebirdRust has the services API (DBD::FirebirdRust->service):
-   backup, restore, users, statistics, validation, repair, limbo
-   transactions, shutdown and trace sessions. See DBD::Firebird::Service
- * DBD::FirebirdRust has events: fb_init_event, fb_wait_event, and callbacks
-   where DBD::FirebirdPP has them
- * DBD::FirebirdRust sends the rows of execute_array in batches, to a server
-   of Firebird 4.0 or later
- * DBD::FirebirdRust has scrollable cursors (fb_scrollable, fb_scroll; a
-   server of Firebird 5.0 or later) and fb_cancel / $sth->cancel
+1.87 [2026-12-28]
  * New driver DBD::FirebirdRust (dbi:FirebirdRust:), on rsfbclient, the
    Firebird client written in Rust, in its own implementation of the wire
    protocol: it needs no client library. Its library is built with cargo when
@@ -32,9 +8,14 @@ Revision history for Perl extension DBD::Firebird.
    "perl Makefile.PL --no-rust"; rsfbclient's wire client comes with the
    distribution (rust/vendor, MIT license, with the changes listed in
    rust/vendor/README.md). It shares the Perl side of DBD::FirebirdCpp, and
-   has its features but scrollable cursors, batches and fb_cancel.
+   has scrollable cursors, execute_array in batches, fb_cancel, events, the
+   services API, streaming BLOBs and ARRAY columns too.
    DBD_FIREBIRD_TEST_RUST=1 runs the tests through it. rust/README.md
-   compares it with the other drivers (road map, section 11)
+   compares it with the other drivers
+ * DBD::FirebirdRust can be installed without a Rust toolchain: the releases
+   on GitHub have its library for Linux (x86-64, ARM64) and macOS, and
+   "perl Makefile.PL --rust-lib=/path/to/libfbrust.so" installs it, also with
+   --pp or --ffi. A library of another release is refused
  * New driver DBD::FirebirdCpp (dbi:FirebirdCpp:), on fb-cpp, the C++ wrapper
    of the OO API of Firebird, which comes with the distribution (cpp/fb-cpp,
    MIT license). It is built when a compiler of C++20 and the headers of
