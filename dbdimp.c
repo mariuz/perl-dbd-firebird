@@ -3826,6 +3826,18 @@ int dbd_st_execute(SV *sth, imp_sth_t *imp_sth)
 
 unsigned get_charset_bytes_per_char(const ISC_SHORT subtype, SV *sth);
 
+/* 10^n as Perl's number type. NUMERICs are divided by it in that type: a
+ * quotient of doubles has extra digits (1000000.01000000001) in a perl with
+ * -Duselongdouble or -Dusequadmath */
+static NV ib_pow10(int n)
+{
+    NV p = 1;
+
+    while (n-- > 0)
+        p *= 10;
+    return p;
+}
+
 /* from out_sqlda to AV */
 /*
  * One non-NULL value to Perl: a select-list item (i is its index) or an
@@ -3857,26 +3869,16 @@ static void ib_sv_from_var(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
 
         case SQL_SHORT:
             if (var->sqlscale) /* handle NUMERICs */
-            {
-                double numeric;
-
-                numeric = ((double) (*(short *) var->sqldata)) /
-                           pow(10.0, (double) -var->sqlscale);
-                sv_setnv(sv, numeric);
-            }
+                sv_setnv(sv, (NV) (*(short *) var->sqldata) /
+                             ib_pow10(-var->sqlscale));
             else
                 sv_setiv(sv, *(short *) (var->sqldata));
             break;
 
         case SQL_LONG:
             if (var->sqlscale) /* handle NUMERICs */
-            {
-                double numeric;
-
-                numeric = ((double) (*(ISC_LONG *) var->sqldata)) /
-                           pow(10.0, (double) -var->sqlscale);
-                sv_setnv(sv, numeric);
-            }
+                sv_setnv(sv, (NV) (*(ISC_LONG *) var->sqldata) /
+                             ib_pow10(-var->sqlscale));
             else
                 sv_setiv(sv, *(ISC_LONG *) (var->sqldata));
             break;
@@ -3965,11 +3967,9 @@ static void ib_sv_from_var(SV *sth, imp_sth_t *imp_sth, imp_dbh_t *imp_dbh,
                 double d = *(double *)var->sqldata;
                 short  q = -var->sqlscale;
 
-                sv_setnv(sv, d > 0?
-                         floor(d * pow(10.0, (double) q)) /
-                               pow(10.0, (double) q):
-                         ceil(d * pow(10.0, (double) q)) /
-                               pow(10.0, (double) q));
+                sv_setnv(sv, (NV) (d > 0 ? floor(d * pow(10.0, (double) q))
+                                         : ceil(d * pow(10.0, (double) q))) /
+                             ib_pow10(q));
             }
             else
                 sv_setnv(sv, *(double *) (var->sqldata));

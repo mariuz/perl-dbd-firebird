@@ -85,6 +85,9 @@ is $sth->{TYPE}[1], SQL_ARRAY, 'TYPE is SQL_ARRAY';
 my %want = (
     %full,
     N  => [ 1.25, -3.5, 1000000.01 ],
+    # (as the doubles they are stored as: -1e100 is another number in a perl
+    # with -Duselongdouble)
+    D  => [ map { unpack 'd', pack 'd', $_ } @{ $full{D} } ],
     BI => [ '9007199254740993', '-9223372036854775808' ],
     BO => [ 1, 0 ],
 );
@@ -101,6 +104,16 @@ for my $c (@cols) {
     $row->{N} = [ map { $_ + 0 } @{ $row->{N} } ] if $c eq 'N';
     is_deeply $row->{$c}, $want{$c}, "column $c";
 }
+
+# -- a NUMERIC column is the number that Perl reads, as an element of an array
+#    is, whatever the type of Perl's numbers is (GitHub issue #118)
+is_deeply [
+    map { $_ + 0 } $dbh->selectrow_array(
+        "SELECT CAST('1000000.01' AS NUMERIC(9,2)), CAST('-3.27' AS NUMERIC(4,2)), CAST('0.001' AS NUMERIC(9,3))"
+          . ' FROM RDB$DATABASE'
+    )
+  ],
+  [ 1000000.01, -3.27, 0.001 ], 'NUMERIC columns';
 
 # -- NULL, and values that leave elements out
 ok $insert->execute( 2, (undef) x @cols ), 'insert NULL arrays';
