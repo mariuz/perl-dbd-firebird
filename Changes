@@ -1,5 +1,5 @@
 Revision history for Perl extension DBD::Firebird.
-[unreleased]
+1.88 [2026-12-31]
  * t/dbi-last_insert_id.t passes with DBI older than 1.642, which does not
    allow last_insert_id without arguments (issue #137)
  * DBD::FirebirdCpp builds with GCC 12, which has no <format>: cpp/compat has
