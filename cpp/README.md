@@ -10,10 +10,10 @@ distribution, in `fb-cpp/` (see `fb-cpp/VENDORED.md`, MIT license).
 The main `Makefile.PL` builds this driver too, when it finds
 
 - a compiler of C++20: `$CXX`, or the C++ compiler of Perl's C compiler (`gcc`
-  gives `g++`, `clang` gives `clang++`). Its standard library must have
-  `<format>` and `std::from_chars` for floating point: GCC 13 or later, Clang
-  15 or later with the libstdc++ of GCC 13 or later, or Clang with libc++ 20
-  or later (GCC 12 has no `<format>`);
+  gives `g++`, `clang` gives `clang++`): GCC 12 or later, Clang 15 or later
+  with the libstdc++ of GCC 12 or later, or Clang with libc++ 20 or later
+  (older ones have no `std::from_chars` for floating point). GCC 12 has no
+  `<format>`: `compat/format` has what fb-cpp uses of it;
 - the headers of Firebird 4.0 or later (`FIREBIRD_INCLUDE`, or those of
   `FIREBIRD_HOME`);
 - Linux, a BSD or macOS (not Windows yet).

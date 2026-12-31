@@ -2,8 +2,9 @@ Revision history for Perl extension DBD::Firebird.
 [unreleased]
  * t/dbi-last_insert_id.t passes with DBI older than 1.642, which does not
    allow last_insert_id without arguments (issue #137)
- * cpp/README.md: DBD::FirebirdCpp needs GCC 13, not 12, or a Clang whose C++
-   library has <format> and floating-point from_chars (issue #138)
+ * DBD::FirebirdCpp builds with GCC 12, which has no <format>: cpp/compat has
+   what fb-cpp uses of it. cpp/README.md: Clang with libc++ needs libc++ 20
+   (issue #138)
  * DBD::FirebirdCpp is linked with the C++ compiler on Debian and Ubuntu too:
    their MakeMaker passed it the C compiler, and the driver did not load
    ("undefined symbol: _ZTVN10__cxxabiv1...")

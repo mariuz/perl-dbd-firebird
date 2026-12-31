@@ -225,7 +225,7 @@ sub cpp_missing {
         my %cxx = ( gcc => 'g++', clang => 'clang++', cc => 'c++' );
         ( $cxx = $cc ) =~ s{(?:^|(?<=[-/]))(gcc|clang|cc)(-[\d.]+)?\z}{ $cxx{$1} . ( $2 // '' ) }e;
     }
-    my $out  = `$cxx -std=c++20 -fsyntax-only -DFB_CPP_USE_BOOST_DLL=0 -DFB_CPP_USE_BOOST_MULTIPRECISION=0 -DFB_CPP_USE_BOOST_DECIMAL=0 -Icpp/fb-cpp/src/fb-cpp -Icpp/fb-cpp/src "-I$inc" cpp/fb-cpp/src/fb-cpp/Statement.cpp 2>&1`;
+    my $out  = `$cxx -std=c++20 -fsyntax-only -DFB_CPP_USE_BOOST_DLL=0 -DFB_CPP_USE_BOOST_MULTIPRECISION=0 -DFB_CPP_USE_BOOST_DECIMAL=0 -Icpp/compat -Icpp/fb-cpp/src/fb-cpp -Icpp/fb-cpp/src "-I$inc" cpp/fb-cpp/src/fb-cpp/Statement.cpp 2>&1`;
     return "$cxx does not compile fb-cpp (C++20)" . ( $out =~ /^(.*error.*)$/m ? ": $1" : '' ) if $?;
     $FB::CPP_CXX = $cxx;
     return;

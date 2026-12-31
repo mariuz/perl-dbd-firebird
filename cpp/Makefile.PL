@@ -80,7 +80,7 @@ WriteMakefile(
     LD           => $cxx,
     CCFLAGS      => "$Config{ccflags} -std=c++20",
     OPTIMIZE     => $Config{optimize},
-    INC          => qq(-I"$src" -I") . File::Spec->catdir( 'fb-cpp', 'src' ) . qq(" -I"$fbinc"),
+    INC          => qq(-Icompat -I"$src" -I") . File::Spec->catdir( 'fb-cpp', 'src' ) . qq(" -I"$fbinc"),
     DEFINE       => $define,
     OBJECT       => join( ' ', 'FirebirdCpp$(OBJ_EXT)', @objects ),
     XSOPT        => '-C++',
