@@ -55,7 +55,12 @@ my $id1;
     is( $dbh->last_insert_id( undef, undef, $table, undef ), $id1,
         'without field: the identity column is chosen from ID and N' );
     is( $dbh->last_insert_id( undef, undef, $table, 'N' ), 42, 'any returned integer column' );
-    is( $dbh->last_insert_id, $id1, 'no arguments' );
+    SKIP: {
+        # DBI itself refuses the call before 1.642
+        skip 'last_insert_id without arguments needs DBI 1.642', 1
+            unless eval { DBI->VERSION('1.642') };
+        is( $dbh->last_insert_id, $id1, 'no arguments' );
+    }
     is( $dbh->last_insert_id( undef, undef, lc $table, 'id' ), $id1, 'unquoted names in lower case' );
     is( $dbh->last_insert_id( undef, undef, $plain, undef ), undef, 'another table: undef' );
 }

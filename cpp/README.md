@@ -9,8 +9,11 @@ distribution, in `fb-cpp/` (see `fb-cpp/VENDORED.md`, MIT license).
 
 The main `Makefile.PL` builds this driver too, when it finds
 
-- a compiler of C++20 (GCC 12 or Clang 15 and later): `$CXX`, or the C++
-  compiler of Perl's C compiler (`gcc` gives `g++`, `clang` gives `clang++`);
+- a compiler of C++20: `$CXX`, or the C++ compiler of Perl's C compiler (`gcc`
+  gives `g++`, `clang` gives `clang++`): GCC 12 or later, Clang 15 or later
+  with the libstdc++ of GCC 12 or later, or Clang with libc++ 20 or later
+  (older ones have no `std::from_chars` for floating point). GCC 12 has no
+  `<format>`: `compat/format` has what fb-cpp uses of it;
 - the headers of Firebird 4.0 or later (`FIREBIRD_INCLUDE`, or those of
   `FIREBIRD_HOME`);
 - Linux, a BSD or macOS (not Windows yet).
@@ -18,7 +21,7 @@ The main `Makefile.PL` builds this driver too, when it finds
 It tries to compile one file of fb-cpp first, and says which it does:
 
     Will build DBD::FirebirdCpp too (with g++).
-    DBD::FirebirdCpp will not be built: no C++20 compiler (g++).
+    DBD::FirebirdCpp will not be built: g++ does not compile fb-cpp (C++20): [the compiler's first error].
 
 `perl Makefile.PL --no-cpp` (or `DBD_FIREBIRD_NO_CPP=1`) leaves it out.
 fb-cpp is compiled without CMake, vcpkg or Boost, from its 11 source files

@@ -19,7 +19,7 @@ require Exporter;
 require DynaLoader;
 
 @ISA = qw(Exporter DynaLoader);
-$VERSION = '1.87';
+$VERSION = '1.88';
 
 bootstrap DBD::Firebird $VERSION;
 
@@ -458,10 +458,11 @@ so the driver remembers the integer columns returned by the last
 C<INSERT ... RETURNING> executed on the database handle (through
 C<prepare>/C<execute>) and C<last_insert_id> returns one of them:
 C<$column> if given, otherwise the only one, or the table's identity
-column. C<$table> and C<$column> may be omitted; unquoted names may be
-given in lower case. The value belongs to this connection only, so
+column. C<$table> and C<$column> may be C<undef>, and with DBI 1.642 or newer
+the arguments may be left out (an older DBI requires all four); unquoted names
+may be given in lower case. The value belongs to this connection only, so
 concurrent inserts by other connections do not change it. C<$schema>
-(since 1.58) may be omitted too; it is ignored before Firebird 6.0.
+(since 1.58) may be C<undef> too; it is ignored before Firebird 6.0.
 
   my $sth = $dbh->prepare('INSERT INTO orders (item) VALUES (?) RETURNING id');
   $sth->execute('book');

@@ -1,4 +1,13 @@
 Revision history for Perl extension DBD::Firebird.
+1.88 [2026-12-31]
+ * t/dbi-last_insert_id.t passes with DBI older than 1.642, which does not
+   allow last_insert_id without arguments (issue #137)
+ * DBD::FirebirdCpp builds with GCC 12, which has no <format>: cpp/compat has
+   what fb-cpp uses of it. cpp/README.md: Clang with libc++ needs libc++ 20
+   (issue #138)
+ * DBD::FirebirdCpp is linked with the C++ compiler on Debian and Ubuntu too:
+   their MakeMaker passed it the C compiler, and the driver did not load
+   ("undefined symbol: _ZTVN10__cxxabiv1...")
 1.87 [2026-12-28]
  * New driver DBD::FirebirdRust (dbi:FirebirdRust:), on rsfbclient, the
    Firebird client written in Rust, in its own implementation of the wire

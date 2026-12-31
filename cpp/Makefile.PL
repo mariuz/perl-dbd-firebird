@@ -57,6 +57,19 @@ sub MY::postamble {
     return $rules;
 }
 
+# link with the C++ compiler, which adds its standard library: the main
+# Makefile may pass its own LD, the C compiler, to this one (the MakeMaker of
+# Debian and Ubuntu has LD in PASTHRU), but not its CC
+{
+    package MY;    # (for SUPER)
+
+    sub dynamic_lib {
+        my $rules = shift->SUPER::dynamic_lib(@_);
+        $rules =~ s/\$\(LD\)/\$(CC)/g;
+        return $rules;
+    }
+}
+
 WriteMakefile(
     NAME         => 'DBD::FirebirdCpp',
     VERSION_FROM => 'lib/DBD/FirebirdCpp.pm',
@@ -67,7 +80,7 @@ WriteMakefile(
     LD           => $cxx,
     CCFLAGS      => "$Config{ccflags} -std=c++20",
     OPTIMIZE     => $Config{optimize},
-    INC          => qq(-I"$src" -I") . File::Spec->catdir( 'fb-cpp', 'src' ) . qq(" -I"$fbinc"),
+    INC          => qq(-Icompat -I"$src" -I") . File::Spec->catdir( 'fb-cpp', 'src' ) . qq(" -I"$fbinc"),
     DEFINE       => $define,
     OBJECT       => join( ' ', 'FirebirdCpp$(OBJ_EXT)', @objects ),
     XSOPT        => '-C++',

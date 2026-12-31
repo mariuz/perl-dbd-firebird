@@ -1,0 +1,173 @@
+// <format> for fb-cpp with a standard library that has none (libstdc++ of
+// GCC 12). This directory comes before the system's in the include path:
+// where the compiler has <format>, this file only includes it.
+//
+// Otherwise it has the little of std::format that fb-cpp uses: "{}" of a
+// string or an integer, "{:0N}" (N: one digit) of an integer that is not
+// negative, "{:%Y-%m-%d}" of a std::chrono::local_days. Anything else does not
+// compile, so that a new fb-cpp that needs more is noticed at once.
+
+#ifndef DBD_FIREBIRD_COMPAT_FORMAT
+#define DBD_FIREBIRD_COMPAT_FORMAT
+
+#if __has_include_next(<format>)
+
+#include_next <format>
+
+#else
+
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+namespace dbd_firebird_compat
+{
+	enum class Spec
+	{
+		PLAIN,
+		ZERO_PADDED,
+		DATE
+	};
+
+	template <typename T>
+	constexpr bool accepts(Spec spec)
+	{
+		if constexpr (std::same_as<T, std::chrono::local_days>)
+			return spec == Spec::DATE;
+		else if constexpr (std::unsigned_integral<T> && !std::same_as<T, bool> && !std::same_as<T, char>)
+			return spec != Spec::DATE;
+		else
+			return spec == Spec::PLAIN && std::is_convertible_v<const T&, std::string_view>;
+	}
+
+	// one replacement field, after its "{"; pos goes to what follows its "}"
+	struct Field
+	{
+		Spec spec = Spec::PLAIN;
+		std::size_t width = 0;
+	};
+
+	constexpr Field parseField(std::string_view str, std::size_t& pos)
+	{
+		constexpr std::string_view DATE = ":%Y-%m-%d}";
+		const auto rest = str.substr(pos);
+
+		if (rest.starts_with('}'))
+		{
+			++pos;
+			return {};
+		}
+		if (rest.starts_with(DATE))
+		{
+			pos += DATE.size();
+			return {Spec::DATE, 0};
+		}
+		if (rest.size() >= 4 && rest.starts_with(":0") && rest[2] >= '1' && rest[2] <= '9' && rest[3] == '}')
+		{
+			pos += 4;
+			return {Spec::ZERO_PADDED, static_cast<std::size_t>(rest[2] - '0')};
+		}
+		throw "format specification not supported by cpp/compat/format";
+	}
+
+	template <typename... Args>
+	struct FormatString
+	{
+		template <typename S>
+			requires std::convertible_to<const S&, std::string_view>
+		consteval FormatString(const S& s)
+			: str{s}
+		{
+			constexpr std::size_t COUNT = sizeof...(Args);
+			using Check = bool (*)(Spec);
+			constexpr Check checks[COUNT + 1] = {&accepts<Args>..., nullptr};
+			std::size_t arg = 0;
+
+			for (std::size_t pos = 0; pos < str.size();)
+			{
+				const char c = str[pos++];
+				if (c == '}')
+					throw "'}' not supported by cpp/compat/format";
+				if (c != '{')
+					continue;
+				const auto field = parseField(str, pos);
+				if (arg >= COUNT || !checks[arg++](field.spec))
+					throw "argument not supported by cpp/compat/format";
+			}
+		}
+
+		std::string_view str;
+	};
+
+	inline void appendNumber(std::string& out, unsigned long long value, std::size_t width)
+	{
+		const auto digits = std::to_string(value);
+		if (digits.size() < width)
+			out.append(width - digits.size(), '0');
+		out += digits;
+	}
+
+	template <typename T>
+	void appendValue(std::string& out, const Field& field, const T& value)
+	{
+		if constexpr (std::same_as<T, std::chrono::local_days>)
+		{
+			// (the years of Firebird are 1 to 9999)
+			const std::chrono::year_month_day date{value};
+			const int year = static_cast<int>(date.year());
+			if (year < 0)
+				out += '-';
+			appendNumber(out, static_cast<unsigned long long>(year < 0 ? -year : year), 4);
+			out += '-';
+			appendNumber(out, static_cast<unsigned>(date.month()), 2);
+			out += '-';
+			appendNumber(out, static_cast<unsigned>(date.day()), 2);
+		}
+		else if constexpr (std::unsigned_integral<T>)
+			appendNumber(out, value, field.width);
+		else
+			out += std::string_view{value};
+	}
+
+	// the text before the next field, and the field with its value
+	template <typename T>
+	void appendNext(std::string& out, std::string_view str, std::size_t& pos, const T& value)
+	{
+		const auto brace = str.find('{', pos);
+		if (brace == std::string_view::npos)
+			return;
+		out += str.substr(pos, brace - pos);
+		pos = brace + 1;
+		const auto field = parseField(str, pos);
+		appendValue(out, field, value);
+	}
+}  // namespace dbd_firebird_compat
+
+namespace std
+{
+	template <typename... Args>
+	string format(dbd_firebird_compat::FormatString<type_identity_t<remove_cvref_t<Args>>...> fmt, Args&&... args)
+	{
+		string out;
+		size_t pos = 0;
+		(dbd_firebird_compat::appendNext(out, fmt.str, pos, args), ...);
+		out += fmt.str.substr(pos);
+		return out;
+	}
+
+	// named by the formatter of fbcpp::ScaledNumber, which nothing here uses
+	class format_parse_context;
+
+	template <typename T>
+	struct formatter;
+
+	template <typename Out, typename... Args>
+	Out format_to(Out, string_view, Args&&...) = delete;
+}  // namespace std
+
+#endif
+
+#endif  // DBD_FIREBIRD_COMPAT_FORMAT

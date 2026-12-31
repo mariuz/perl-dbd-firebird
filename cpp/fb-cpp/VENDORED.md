@@ -11,5 +11,8 @@ Santos Fernandes, under the MIT license (`LICENSE.md`), for DBD::FirebirdCpp.
 - Added: `src/fb-cpp/fb-cpp-export.generated.h`, which CMake would generate
   (GenerateExportHeader); for a static build it exports everything
 
+A compiler without `<format>` (GCC 12) gets `../compat/format`, which has only
+what this commit uses of it: more does not compile.
+
 To update: replace `src/fb-cpp` with the new commit's, keep the generated
 header, change the commit above, and run the tests of DBD::FirebirdCpp.
