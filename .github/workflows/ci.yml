@@ -10,7 +10,8 @@ jobs:
   test:
     name: Perl ${{ matrix.perl }} / Firebird ${{ matrix.firebird }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # (the tests of Firebird 3 take 10 minutes, or four times that on some runners)
+    timeout-minutes: 60
     # Firebird 6 is not released yet: its snapshot jobs are reported but do
     # not fail the workflow
     continue-on-error: ${{ endsWith(matrix.firebird, '-snapshot') }}
