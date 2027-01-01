@@ -33,39 +33,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Setup FirebirdSQL ${{ matrix.firebird }} container
-      run: |
-        sudo mkdir -p /firebird/data
-        sudo chmod 777 /firebird/data
-
-        IMAGE=firebirdsql/firebird:${{ matrix.firebird }}
-        for i in 1 2 3; do
-          docker pull $IMAGE && break
-          [ "$i" -eq 3 ] && { echo "ERROR: failed to pull $IMAGE"; exit 1; }
-          echo "docker pull failed (attempt $i/3), retrying in 10 seconds..."
-          sleep 10
-        done
-
-        # RemoteAuxPort is pinned and published so that the event tests work
-        docker run -d \
-          --name firebird \
-          -e FIREBIRD_ROOT_PASSWORD="masterkey" \
-          -e FIREBIRD_CONF_WireCrypt="Enabled" \
-          -e FIREBIRD_CONF_AuthServer="Legacy_Auth;Srp;Win_Sspi" \
-          -e FIREBIRD_CONF_RemoteAuxPort="3051" \
-          -p 3050:3050 -p 3051:3051 \
-          -v /firebird/data:/firebird/data \
-          $IMAGE
-
-        echo "Waiting for Firebird to start..."
-        for i in $(seq 1 30); do
-          if docker exec firebird /opt/firebird/bin/isql -user SYSDBA -password masterkey -z 2>&1 | grep -q "ISQL Version"; then
-            echo "Firebird is ready!"
-            break
-          fi
-          [ "$i" -eq 30 ] && { echo "ERROR: Firebird did not start"; docker logs firebird; exit 1; }
-          sleep 2
-        done
-        docker ps -a
+      run: bash .github/scripts/start-firebird.sh ${{ matrix.firebird }}
 
     - name: Install Firebird ${{ matrix.firebird }} client library and headers
       env:
@@ -195,6 +163,96 @@ jobs:
         docker exec firebird tail -n 100 /opt/firebird/firebird.log || \
           docker exec firebird sh -c 'tail -n 100 /var/firebird/log/firebird.log' || true
         docker ps -a
+        docker logs firebird --tail 50
+
+  # What the jobs above do not have: the perl of Ubuntu, whose MakeMaker passes
+  # LD down to cpp/, with GCC 12, which has no <format> (issue #138); and a DBI
+  # older than 1.642, as in EPEL 8 (issue #137)
+  compat:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu's Perl / GCC 12 / Firebird 5
+            cxx: g++-12
+          - name: Perl 5.32 / DBI 1.641 / Firebird 5
+            perl: '5.32'
+            dbi: '1.641'
+
+    env:
+      ISC_USER: SYSDBA
+      ISC_PASSWORD: masterkey
+      DBI_PASS: masterkey
+      FIREBIRD_DATABASE: /firebird/data/dbd-fb-test.fdb
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup FirebirdSQL 5 container
+      run: bash .github/scripts/start-firebird.sh 5
+
+    - name: Install Firebird 5 client library and headers
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        FB=$HOME/firebird
+        bash .github/scripts/install-fbclient.sh 5 $FB
+        sudo apt-get update
+        sudo apt-get install -y libtommath1
+        echo "FIREBIRD_HOME=$FB" >> $GITHUB_ENV
+        echo "LD_LIBRARY_PATH=$FB/lib" >> $GITHUB_ENV
+
+    - name: Install GCC 12 and the Perl modules of Ubuntu
+      if: matrix.cxx
+      run: |
+        sudo apt-get install -y ${{ matrix.cxx }} libdbi-perl libfile-which-perl \
+          libtest-checkdeps-perl libtest-deep-perl libtest-exception-perl
+        test "$(command -v perl)" = /usr/bin/perl
+        # the job is of no use with a compiler that has <format>
+        if echo '#include <format>' | ${{ matrix.cxx }} -std=c++20 -fsyntax-only -x c++ -; then
+          echo "::error::${{ matrix.cxx }} has <format>"
+          exit 1
+        fi
+        echo "CXX=${{ matrix.cxx }}" >> $GITHUB_ENV
+
+    - name: Setup Perl ${{ matrix.perl }}
+      if: matrix.perl
+      uses: shogo82148/actions-setup-perl@v1
+      with:
+        perl-version: ${{ matrix.perl }}
+        multi-thread: true
+
+    - name: Install DBI ${{ matrix.dbi }} and the other Perl modules
+      if: matrix.dbi
+      run: |
+        cpanm --notest TIMB/DBI-${{ matrix.dbi }}.tar.gz
+        cpanm --notest File::Which Test::CheckDeps Test::Deep Test::Exception
+        perl -MDBI -e 'print "DBI $DBI::VERSION\n"; exit($DBI::VERSION ne shift)' ${{ matrix.dbi }}
+
+    - name: Configure
+      run: perl Makefile.PL --no-rust
+
+    - name: Build
+      run: |
+        make
+        test -e blib/arch/auto/DBD/FirebirdCpp
+
+    - name: Test
+      run: make test TEST_VERBOSE=1
+
+    - name: Test the fb-cpp backend
+      env:
+        DBD_FIREBIRD_TEST_CPP: 1
+      run: make test TEST_FILES="$(ls t/*.t | grep -v '^t/embed-' | tr '\n' ' ')"
+
+    - name: Show Firebird log on failure
+      if: failure()
+      run: |
+        docker exec firebird tail -n 100 /opt/firebird/firebird.log || true
         docker logs firebird --tail 50
 
   # Windows: Strawberry Perl (MinGW gcc) and the Firebird zip kit
